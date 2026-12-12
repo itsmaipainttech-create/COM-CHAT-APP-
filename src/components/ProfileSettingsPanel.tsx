@@ -429,8 +429,8 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
                 </button>
               </div>
 
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
-                <div>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800 min-w-0">
+                <div className="min-w-0">
                   <p className="text-sm font-medium">Auto-lock Timing</p>
                   <p className="text-xs text-slate-500">Choose when the app locks after leaving</p>
                 </div>
@@ -442,7 +442,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
                     setLockConfig(updated);
                     onAppLockChanged();
                   }}
-                  className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-medium"
+                  className="w-full sm:w-auto max-w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-medium"
                 >
                   <option value={0}>Immediately when leaving app</option>
                   <option value={60}>After 1 minute</option>

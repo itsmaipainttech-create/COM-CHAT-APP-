@@ -1,0 +1,436 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  Languages,
+  RefreshCw,
+  Send,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import { motion } from 'motion/react';
+import {
+  askZacastAI,
+  clearAIChatHistory,
+  loadAIChatHistory,
+  saveAIChatHistory,
+  type AIChatMessage,
+  type AIMode,
+  type AITargetLanguage,
+} from '../lib/aiAssistant';
+import { FormattedMessageText } from '../lib/textFormatter';
+import { formatTimeShort } from '../lib/supabase';
+import type { Profile } from '../types/database';
+
+interface AIChatPanelProps {
+  currentUser: Profile;
+  prefillPrompt?: string | null;
+  onConsumePrefill?: () => void;
+  onBack?: () => void;
+}
+
+const STARTER_PROMPTS: Array<{
+  label: string;
+  prompt: string;
+  mode: AIMode;
+  lang: AITargetLanguage;
+}> = [
+  {
+    label: 'Translate to Hausa',
+    prompt: 'Welcome to Computer Science ND 2. Our class starts at 9:00 AM.',
+    mode: 'translate',
+    lang: 'Hausa',
+  },
+  {
+    label: 'CS ND 2 Study Help',
+    prompt: 'Explain Stacks and Queues in Data Structures with simple real-life examples.',
+    mode: 'study',
+    lang: 'Auto',
+  },
+  {
+    label: 'Summarize Notes',
+    prompt: 'Summarize this text into short bullet points: ',
+    mode: 'summarize',
+    lang: 'Auto',
+  },
+  {
+    label: 'Draft Class Notice',
+    prompt: 'Write a short polite announcement reminding ND 2 CS students to submit their assignment by Friday.',
+    mode: 'chat',
+    lang: 'Auto',
+  },
+];
+
+const QUICK_MODES: Array<{
+  id: string;
+  label: string;
+  mode: AIMode;
+  lang: AITargetLanguage;
+}> = [
+  { id: 'ask', label: 'Ask Anything', mode: 'chat', lang: 'Auto' },
+  { id: 'hausa', label: 'To Hausa', mode: 'translate', lang: 'Hausa' },
+  { id: 'english', label: 'To English', mode: 'translate', lang: 'English' },
+  { id: 'arabic', label: 'To Arabic', mode: 'translate', lang: 'Arabic' },
+  { id: 'french', label: 'To French', mode: 'translate', lang: 'French' },
+  { id: 'summarize', label: 'Summarize', mode: 'summarize', lang: 'Auto' },
+];
+
+export const AIChatPanel: React.FC<AIChatPanelProps> = ({
+  currentUser,
+  prefillPrompt,
+  onConsumePrefill,
+  onBack,
+}) => {
+  const [messages, setMessages] = useState<AIChatMessage[]>(() => loadAIChatHistory(currentUser.id));
+  const [draft, setDraft] = useState('');
+  const [mode, setMode] = useState<AIMode>('chat');
+  const [targetLang, setTargetLang] = useState<AITargetLanguage>('Auto');
+  const [thinking, setThinking] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    setMessages(loadAIChatHistory(currentUser.id));
+  }, [currentUser.id]);
+
+  useEffect(() => {
+    saveAIChatHistory(currentUser.id, messages);
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [currentUser.id, messages]);
+
+  useEffect(() => {
+    if (!prefillPrompt) return;
+    setDraft(prefillPrompt);
+    onConsumePrefill?.();
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+    });
+  }, [prefillPrompt, onConsumePrefill]);
+
+  const sendMessage = async (overrideText?: string, overrideMode?: AIMode, overrideLang?: AITargetLanguage) => {
+    const text = (overrideText ?? draft).trim();
+    if (!text || thinking) return;
+
+    const activeMode = overrideMode ?? mode;
+    const activeLang = overrideLang ?? targetLang;
+    const userMsg: AIChatMessage = {
+      id: crypto.randomUUID(),
+      role: 'user',
+      text:
+        activeMode === 'translate' && activeLang !== 'Auto'
+          ? `[Translate → ${activeLang}] ${text}`
+          : text,
+      createdAt: new Date().toISOString(),
+    };
+
+    const nextHistory = [...messages, userMsg];
+    setMessages(nextHistory);
+    if (!overrideText) {
+      setDraft('');
+      if (textareaRef.current) textareaRef.current.style.height = 'auto';
+    }
+    setThinking(true);
+
+    try {
+      const reply = await askZacastAI({
+        message: text,
+        history: messages,
+        mode: activeMode,
+        targetLanguage: activeLang,
+      });
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          text: reply,
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+    } catch (err) {
+      const errText = err instanceof Error ? err.message : 'Unable to reach ZACAST AI right now.';
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          text: errText,
+          createdAt: new Date().toISOString(),
+          error: true,
+        },
+      ]);
+    } finally {
+      setThinking(false);
+    }
+  };
+
+  const handleCopy = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard?.writeText(text);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleClear = () => {
+    clearAIChatHistory(currentUser.id);
+    setMessages([]);
+  };
+
+  const activeModeKey =
+    QUICK_MODES.find((q) => q.mode === mode && q.lang === targetLang)?.id || 'ask';
+
+  return (
+    <div className="flex flex-col h-full w-full max-w-full overflow-hidden bg-[#EFEAE2] dark:bg-[#0B141A]">
+      {/* Header */}
+      <div className="h-14 px-2.5 sm:px-4 w-full max-w-full bg-[#0B2348] text-white flex items-center justify-between gap-2 shrink-0 border-b border-white/10">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+          {onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label="Back to chats"
+              className="p-2 -ml-1 rounded-full hover:bg-white/10 lg:hidden cursor-pointer shrink-0"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+          )}
+          <div className="relative w-9 h-9 rounded-full zacast-ai-ring p-[2.5px] shrink-0 shadow-xs">
+            <div className="w-full h-full rounded-full bg-[#0B2348] flex items-center justify-center">
+              <Sparkles className="w-4 h-4 text-emerald-300" />
+            </div>
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-bold truncate leading-tight">ZACAST AI</p>
+            <p className="text-[11px] text-white/75 truncate">
+              Ask anything · Translate · CS ND 2 Study
+            </p>
+          </div>
+        </div>
+
+        {messages.length > 0 && (
+          <button
+            type="button"
+            onClick={handleClear}
+            title="Clear AI chat"
+            aria-label="Clear AI chat"
+            className="min-h-[36px] px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Clear</span>
+          </button>
+        )}
+      </div>
+
+      {/* Mode & Translation Target Bar */}
+      <div className="px-2.5 py-2 bg-white/95 dark:bg-slate-900/95 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
+        <Languages className="w-4 h-4 text-[#087A45] shrink-0 ml-1" />
+        {QUICK_MODES.map((item) => {
+          const active = activeModeKey === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setMode(item.mode);
+                setTargetLang(item.lang);
+              }}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                active
+                  ? 'bg-[#087A45] text-white'
+                  : 'bg-[#F4F6F8] dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Messages */}
+      <div className="flex-1 overflow-y-auto scroll-smooth-touch px-3 sm:px-5 py-4 space-y-3">
+        {messages.length === 0 ? (
+          <div className="max-w-lg mx-auto py-8 text-center space-y-5">
+            <div className="w-16 h-16 mx-auto rounded-full zacast-ai-ring p-[3px] shadow-md">
+              <div className="w-full h-full rounded-full bg-white dark:bg-slate-900 flex items-center justify-center">
+                <Sparkles className="w-7 h-7 text-[#087A45]" />
+              </div>
+            </div>
+            <div className="space-y-1">
+              <h3 className="text-lg font-extrabold text-[#0B2348] dark:text-white">
+                Sannu, {currentUser.full_name.split(' ')[0]}!
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
+                Ask ZACAST AI anything, get ND 2 Computer Science study explanations, summarize class notes, or translate messages into Hausa, English, Arabic, or French.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-left">
+              {STARTER_PROMPTS.map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={() => {
+                    setMode(item.mode);
+                    setTargetLang(item.lang);
+                    if (item.prompt.endsWith(': ')) {
+                      setDraft(item.prompt);
+                      textareaRef.current?.focus();
+                    } else {
+                      void sendMessage(item.prompt, item.mode, item.lang);
+                    }
+                  }}
+                  className="p-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-[#087A45] transition-colors cursor-pointer space-y-1"
+                >
+                  <p className="text-xs font-bold text-[#087A45]">{item.label}</p>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400 line-clamp-2">
+                    {item.prompt}
+                  </p>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          messages.map((msg) => {
+            const isMine = msg.role === 'user';
+            return (
+              <motion.div
+                key={msg.id}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.16 }}
+                className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
+              >
+                <div
+                  className={`max-w-[88%] sm:max-w-[75%] rounded-2xl px-3.5 py-2.5 shadow-2xs ${
+                    msg.error
+                      ? 'bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300'
+                      : isMine
+                        ? 'bg-[#D9FDD3] dark:bg-[#005C4B] text-[#0B2348] dark:text-white rounded-br-sm'
+                        : 'bg-white dark:bg-[#202C33] text-[#0B2348] dark:text-slate-100 rounded-bl-sm'
+                  }`}
+                >
+                  {!isMine && !msg.error && (
+                    <div className="flex items-center gap-1.5 mb-1">
+                      <span className="w-3.5 h-3.5 rounded-full zacast-ai-ring inline-flex items-center justify-center">
+                        <Sparkles className="w-2 h-2 text-white" />
+                      </span>
+                      <span className="text-[10px] font-bold text-[#087A45] dark:text-emerald-400">
+                        ZACAST AI
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="text-[13.5px] leading-relaxed whitespace-pre-wrap break-words">
+                    <FormattedMessageText text={msg.text} />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 mt-1.5">
+                    {!isMine && !msg.error ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(msg.id, msg.text)}
+                        className="text-[10px] font-semibold text-slate-500 hover:text-[#087A45] inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        {copiedId === msg.id ? (
+                          <>
+                            <Check className="w-3 h-3 text-[#087A45]" /> Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" /> Copy
+                          </>
+                        )}
+                      </button>
+                    ) : msg.error ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const lastUser = [...messages]
+                            .reverse()
+                            .find((m) => m.role === 'user');
+                          if (lastUser) void sendMessage(lastUser.text);
+                        }}
+                        className="text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer underline"
+                      >
+                        <RefreshCw className="w-3 h-3" /> Retry
+                      </button>
+                    ) : (
+                      <span />
+                    )}
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {formatTimeShort(msg.createdAt)}
+                    </span>
+                  </div>
+                </div>
+              </motion.div>
+            );
+          })
+        )}
+
+        {thinking && (
+          <div className="flex justify-start">
+            <div className="rounded-2xl rounded-bl-sm bg-white dark:bg-[#202C33] px-4 py-3 flex items-center gap-2 shadow-2xs">
+              <span className="w-4 h-4 rounded-full zacast-ai-ring animate-spin" />
+              <span className="text-xs text-slate-500 dark:text-slate-300 font-medium">
+                ZACAST AI is thinking...
+              </span>
+            </div>
+          </div>
+        )}
+        <div ref={bottomRef} />
+      </div>
+
+      {/* Composer */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void sendMessage();
+        }}
+        className="w-full max-w-full bg-[#F0F2F5] dark:bg-[#111B21] px-2 sm:px-3 py-2 flex items-end gap-1.5 sm:gap-2 shrink-0"
+      >
+        <div className="flex-1 min-w-0 flex items-end bg-white dark:bg-[#2A3942] rounded-[24px] px-3.5 py-2 shadow-2xs">
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={draft}
+            wrap="soft"
+            onChange={(e) => {
+              setDraft(e.target.value);
+              e.target.style.height = 'auto';
+              e.target.style.height = `${Math.min(e.target.scrollHeight, 120)}px`;
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                void sendMessage();
+              }
+            }}
+            placeholder={
+              mode === 'translate' && targetLang !== 'Auto'
+                ? `Type text to translate to ${targetLang}...`
+                : 'Ask ZACAST AI or paste text to translate...'
+            }
+            className="w-full min-w-0 max-h-[120px] overflow-y-auto resize-none bg-transparent text-sm leading-5 text-slate-900 dark:text-white focus:outline-none whitespace-pre-wrap break-words py-0.5"
+          />
+        </div>
+
+        <button
+          type="submit"
+          disabled={thinking || !draft.trim()}
+          aria-label="Send to ZACAST AI"
+          className="w-11 h-11 rounded-full bg-[#087A45] hover:bg-[#066337] disabled:opacity-50 text-white flex items-center justify-center shrink-0 cursor-pointer shadow-xs transition-transform active:scale-95"
+        >
+          <Send className="w-4 h-4" />
+        </button>
+      </form>
+    </div>
+  );
+};

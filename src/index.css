@@ -9,19 +9,30 @@
     --zacast-surface: #FFFFFF;
   }
 
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
   html {
-    font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
     -webkit-tap-highlight-color: transparent;
     scroll-behavior: smooth;
     overflow-x: hidden;
+    max-width: 100%;
   }
 
   body {
     overflow-x: hidden;
+    max-width: 100%;
+    line-height: 1.5;
   }
 
   h1, h2, h3, h4, .font-display {
-    font-family: 'Plus Jakarta Sans', 'DM Sans', sans-serif;
+    font-family: 'Outfit', 'Plus Jakarta Sans', sans-serif;
+    letter-spacing: -0.015em;
   }
 
   .font-mono, .tabular-nums {
@@ -35,6 +46,11 @@
   scroll-behavior: smooth;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
+}
+
+/* Signature Meta-AI-inspired ZACAST AI ring */
+.zacast-ai-ring {
+  background: conic-gradient(from 40deg, #06B6D4, #087A45, #2563EB, #06B6D4);
 }
 
 /* Custom subtle scrollbars */

@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { MessageSquarePlus, Pin, Search, Users, X, Archive } from 'lucide-react';
+import { MessageSquarePlus, Pin, Search, Sparkles, Users, X, Archive } from 'lucide-react';
 import { formatTimeShort, supabase } from '../lib/supabase';
 import { formatMessagePreview } from '../lib/pollCodec';
 import type { ConversationSummary, Profile } from '../types/database';
@@ -12,7 +12,9 @@ interface ChatsPanelProps {
   currentUser: Profile;
   allProfiles: Profile[];
   loading: boolean;
+  isAIOpen?: boolean;
   onSelectConversation: (conv: ConversationSummary) => void;
+  onOpenAI?: () => void;
   onRefresh: () => void;
 }
 
@@ -22,7 +24,9 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
   currentUser,
   allProfiles,
   loading,
+  isAIOpen = false,
   onSelectConversation,
+  onOpenAI,
   onRefresh,
 }) => {
   const [search, setSearch] = useState('');
@@ -31,6 +35,13 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
   const [userSearch, setUserSearch] = useState('');
   const [creating, setCreating] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const showAIRow = useMemo(() => {
+    if (!onOpenAI || filter === 'archived') return false;
+    const q = search.trim().toLowerCase();
+    if (!q) return filter === 'all';
+    return 'zacast ai assistant translate study meta'.includes(q) || q.includes('ai');
+  }, [onOpenAI, filter, search]);
 
   const filteredConversations = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -105,7 +116,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
   };
 
   return (
-    <div className="flex flex-col h-full w-full max-w-full overflow-hidden bg-white dark:bg-slate-900">
+    <div className="relative flex flex-col h-full w-full max-w-full overflow-hidden bg-white dark:bg-slate-900">
       {/* Search + New Chat */}
       <div className="p-3 border-b border-slate-100 dark:border-slate-800 space-y-2.5">
         <div className="flex items-center gap-2 min-w-0">
@@ -149,7 +160,39 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
       </div>
 
       {/* Chat List */}
-      <div className="flex-1 overflow-y-auto scroll-smooth-touch divide-y divide-slate-100 dark:divide-slate-800">
+      <div className="flex-1 overflow-y-auto scroll-smooth-touch pb-20 divide-y divide-slate-100 dark:divide-slate-800">
+        {showAIRow && (
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.99 }}
+            onClick={onOpenAI}
+            className={`w-full px-3.5 py-3 flex items-center gap-3 text-left transition-colors cursor-pointer ${
+              isAIOpen
+                ? 'bg-[#E6F4EC] dark:bg-emerald-950/35'
+                : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
+            }`}
+          >
+            <div className="w-11 h-11 rounded-full zacast-ai-ring p-[2.5px] shrink-0 shadow-xs">
+              <div className="w-full h-full rounded-full bg-white dark:bg-slate-900 flex items-center justify-center">
+                <Sparkles className="w-5 h-5 text-[#087A45]" />
+              </div>
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-bold text-[#0B2348] dark:text-white truncate">
+                  ZACAST AI
+                </span>
+                <span className="text-[10px] font-bold text-[#087A45] shrink-0">
+                  Assistant
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400 truncate mt-0.5">
+                Ask anything · Translate (Hausa / English) · Study help
+              </p>
+            </div>
+          </motion.button>
+        )}
+
         {loading ? (
           <div className="p-6 text-center text-xs text-slate-500">Loading conversations...</div>
         ) : filteredConversations.length === 0 ? (
@@ -226,6 +269,20 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
           })
         )}
       </div>
+
+      {onOpenAI && (
+        <button
+          type="button"
+          onClick={onOpenAI}
+          aria-label="Open ZACAST AI Assistant"
+          title="Ask ZACAST AI"
+          className="absolute bottom-4 right-4 z-10 w-12 h-12 rounded-full zacast-ai-ring p-[3px] shadow-lg hover:scale-105 active:scale-95 transition-transform cursor-pointer"
+        >
+          <span className="w-full h-full rounded-full bg-white dark:bg-slate-900 flex items-center justify-center">
+            <Sparkles className="w-5 h-5 text-[#087A45]" />
+          </span>
+        </button>
+      )}
 
       {/* New Private Chat Directory Modal */}
       <AnimatePresence>

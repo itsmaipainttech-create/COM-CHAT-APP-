@@ -379,7 +379,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
             <select
               value={categoryFilter}
               onChange={(e) => setCategoryFilter(e.target.value)}
-              className="min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-xs font-medium text-slate-800 dark:text-slate-200"
+              className="w-full sm:w-auto min-w-0 max-w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-xs font-medium text-slate-800 dark:text-slate-200"
             >
               <option value="all">All Categories</option>
               {categories.map((cat) => (
@@ -533,7 +533,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1 shrink-0 ml-auto">
+                    <div className="w-full sm:w-auto flex flex-wrap items-center justify-end gap-1 shrink-0 sm:ml-auto">
                       <button
                         type="button"
                         disabled={downloadingId === doc.id}

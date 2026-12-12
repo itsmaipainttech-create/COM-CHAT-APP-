@@ -4,6 +4,7 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,7 +14,20 @@ const SUPABASE_URL = process.env.VITE_SUPABASE_URL || 'https://oprqtnzmufyhibapo
 const SUPABASE_PUBLISHABLE_KEY =
   process.env.VITE_SUPABASE_PUBLISHABLE_KEY || 'sb_publishable_o-xCBLbCx0GWF7UVMczi1A_2ogBsMvq';
 
-// Simple in-memory rate limiter for identity resolution
+function getGeminiClient(): GoogleGenAI | null {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (!key || key.startsWith('YOUR_')) return null;
+  return new GoogleGenAI({
+    apiKey: key,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+// Simple in-memory rate limiter for identity resolution & AI chat
 const rateMap = new Map<string, { count: number; resetAt: number }>();
 function checkRateLimit(ip: string, maxRequests = 20, windowMs = 60_000): boolean {
   const now = Date.now();
@@ -46,6 +60,96 @@ async function createServer() {
       vapidConfigured: Boolean(process.env.VITE_VAPID_PUBLIC_KEY),
       fcmConfigured: Boolean(process.env.FCM_PROJECT_ID),
     });
+  });
+
+  // Server-side ZACAST AI Assistant (Meta AI-style Q&A, study help, & translation)
+  app.post('/api/ai/chat', async (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`ai:${clientIp}`, 30, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many AI requests. Please wait a minute and try again.' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        ok: false,
+        error: 'GEMINI_API_KEY is not configured yet. Add GEMINI_API_KEY in Settings > Secrets to activate ZACAST AI.',
+      });
+      return;
+    }
+
+    const message = String(req.body?.message ?? '').trim();
+    const mode = String(req.body?.mode ?? 'chat');
+    const targetLanguage = String(req.body?.targetLanguage ?? 'Auto').trim();
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+
+    if (!message || message.length > 6000) {
+      res.status(400).json({ ok: false, error: 'Please enter a message (max 6,000 characters).' });
+      return;
+    }
+
+    try {
+      const systemInstruction = [
+        'You are ZACAST AI, an intelligent, friendly academic and communication assistant built into ZACAST CS CONNECT for Computer Science Department (ND 2) students and lecturers at Zamfara College of Arts, Science and Technology (ZACAST).',
+        'Capabilities:',
+        '- Answer questions clearly and concisely in English, Hausa, Arabic, French, or whatever language the user writes in.',
+        '- Translate text accurately between Hausa, English, Arabic, French, Yoruba, Igbo, and Nigerian Pidgin while preserving tone and meaning.',
+        '- Help ND 2 Computer Science students understand programming, algorithms, databases, networking, and assignments, and summarize lecture notes cleanly.',
+        '- You may use *bold* for key headings and _italic_ for emphasis when helpful.',
+        mode === 'translate' && targetLanguage && targetLanguage !== 'Auto'
+          ? `Current task: Translate the user's text cleanly and naturally into ${targetLanguage}. Provide the translated text first, and only add a brief note if helpful.`
+          : mode === 'summarize'
+            ? 'Current task: Summarize the provided text clearly into key bullet points.'
+            : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const historyContents = rawHistory
+        .slice(-10)
+        .filter(
+          (item: { role?: unknown; text?: unknown }) =>
+            item &&
+            (item.role === 'user' || item.role === 'assistant') &&
+            typeof item.text === 'string' &&
+            item.text.trim().length > 0
+        )
+        .map((item: { role: 'user' | 'assistant'; text: string }) => ({
+          role: item.role === 'assistant' ? ('model' as const) : ('user' as const),
+          parts: [{ text: item.text.slice(0, 4000) }],
+        }));
+
+      const userPrompt =
+        mode === 'translate' && targetLanguage && targetLanguage !== 'Auto'
+          ? `Translate this into ${targetLanguage}:\n\n${message}`
+          : message;
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: [...historyContents, { role: 'user', parts: [{ text: userPrompt }] }],
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      const reply = (response.text || '').trim();
+      if (!reply) {
+        res.status(502).json({ ok: false, error: 'ZACAST AI returned an empty response. Please try again.' });
+        return;
+      }
+
+      res.json({ ok: true, reply });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to reach ZACAST AI right now.';
+      const status = msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')
+        ? 403
+        : msg.includes('RESOURCE_EXHAUSTED')
+          ? 429
+          : 500;
+      res.status(status).json({ ok: false, error: msg });
+    }
   });
 
   // Trusted server-side identity resolution (Admission Number OR Full Name -> Auth email handle)

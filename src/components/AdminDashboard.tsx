@@ -168,15 +168,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
       <div className="max-w-5xl mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
+          <div className="min-w-0">
             <h2 className="text-lg font-bold text-[#0B2348] dark:text-white">Admin Dashboard</h2>
             <p className="text-xs text-slate-500">
               Manage users, roles, approvals, reports, and department settings
             </p>
           </div>
-          <label className="flex items-center gap-2 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-3.5 py-2 rounded-xl cursor-pointer">
-            <input type="checkbox" checked={requireApproval} onChange={() => void toggleApprovalSetting()} />
-            Require admin approval for new signups
+          <label className="max-w-full min-w-0 flex items-center gap-2 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-3.5 py-2 rounded-xl cursor-pointer">
+            <input type="checkbox" className="shrink-0" checked={requireApproval} onChange={() => void toggleApprovalSetting()} />
+            <span className="leading-snug">Require admin approval for new signups</span>
           </label>
         </div>
 

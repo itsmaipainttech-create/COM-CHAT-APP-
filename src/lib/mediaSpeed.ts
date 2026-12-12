@@ -102,10 +102,17 @@ const MAX_IMAGE_DIMENSION = 1600;
  * Fast client-side image optimization before upload.
  * Keeps PDFs, videos, audio, and small images (< 350 KB) untouched.
  */
-export async function compressImageForFastUpload(file: File): Promise<File> {
+export async function compressImageForFastUpload(
+  file: File,
+  options?: { maxDimension?: number; quality?: number; skipBelowBytes?: number }
+): Promise<File> {
+  const maxDimension = options?.maxDimension ?? MAX_IMAGE_DIMENSION;
+  const quality = options?.quality ?? 0.82;
+  const skipBelow = options?.skipBelowBytes ?? SKIP_IMAGE_THRESHOLD_BYTES;
+
   if (!file.type.startsWith('image/')) return file;
   if (file.type === 'image/gif' || file.type === 'image/svg+xml') return file;
-  if (file.size <= SKIP_IMAGE_THRESHOLD_BYTES) return file;
+  if (file.size <= skipBelow) return file;
   if (typeof document === 'undefined') return file;
 
   try {
@@ -142,7 +149,7 @@ export async function compressImageForFastUpload(file: File): Promise<File> {
       return file;
     }
 
-    const scale = Math.min(1, MAX_IMAGE_DIMENSION / Math.max(sourceWidth, sourceHeight));
+    const scale = Math.min(1, maxDimension / Math.max(sourceWidth, sourceHeight));
     const targetW = Math.max(1, Math.round(sourceWidth * scale));
     const targetH = Math.max(1, Math.round(sourceHeight * scale));
 
@@ -160,7 +167,7 @@ export async function compressImageForFastUpload(file: File): Promise<File> {
 
     const outputMime = file.type === 'image/png' ? 'image/webp' : 'image/jpeg';
     const blob = await new Promise<Blob | null>((resolve) => {
-      canvas.toBlob((b) => resolve(b), outputMime, 0.82);
+      canvas.toBlob((b) => resolve(b), outputMime, quality);
     });
 
     if (!blob || blob.size >= file.size) {
@@ -176,6 +183,17 @@ export async function compressImageForFastUpload(file: File): Promise<File> {
   } catch {
     return file;
   }
+}
+
+/**
+ * Extra-fast lightweight preset specifically for 24-hour Status photos so uploads finish quickly even on 3G.
+ */
+export async function compressStatusImageFast(file: File): Promise<File> {
+  return compressImageForFastUpload(file, {
+    maxDimension: 1080,
+    quality: 0.72,
+    skipBelowBytes: 200 * 1024,
+  });
 }
 
 export function triggerFastDownloadLink(url: string, fileName: string): void {

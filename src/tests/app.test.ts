@@ -28,6 +28,7 @@ import {
 import {
   clearSignedUrlCache,
   compressImageForFastUpload,
+  compressStatusImageFast,
   getCachedSignedUrl,
   setCachedSignedUrl,
 } from '../lib/mediaSpeed';
@@ -40,6 +41,13 @@ import {
 } from '../lib/pollCodec';
 import { EMOJI_CATEGORIES } from '../lib/emojiCatalog';
 import { formatStatusExpiryRemaining, isStatusActive } from '../components/StatusPanel';
+import { applyMarkdownFormat, parseFormattedSegments } from '../lib/textFormatter';
+import {
+  buildVoiceWaveform,
+  formatVoiceDuration,
+  VoiceMessagePlayer,
+} from '../components/VoiceMessagePlayer';
+import { AIChatPanel } from '../components/AIChatPanel';
 
 describe('ZACAST CS CONNECT Core Functionality', () => {
   beforeEach(() => {
@@ -281,6 +289,100 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
       expect(isStatusActive({ expires_at: expiredAt }, baseNow)).toBe(false);
       expect(formatStatusExpiryRemaining(activeExpiry, baseNow)).toBe('3h left');
       expect(formatStatusExpiryRemaining(expiredAt, baseNow)).toBe('Expired');
+    });
+
+    it('keeps small status images untouched in fast compression mode', async () => {
+      const smallStatusImg = new File([new Uint8Array(1024)], 'status.jpg', { type: 'image/jpeg' });
+      expect(await compressStatusImageFast(smallStatusImg)).toBe(smallStatusImg);
+    });
+  });
+
+  describe('Text Selection Formatting & Safe Segment Parsing', () => {
+    it('wraps and unwraps highlighted text with bold, italic, strike, and code markers', () => {
+      const boldRes = applyMarkdownFormat('Hello ZACAST friends', 6, 12, 'bold');
+      expect(boldRes.nextText).toBe('Hello *ZACAST* friends');
+
+      // Toggling bold again on the inner range unwraps cleanly
+      const unwrapRes = applyMarkdownFormat(
+        boldRes.nextText,
+        boldRes.nextSelectionStart,
+        boldRes.nextSelectionEnd,
+        'bold'
+      );
+      expect(unwrapRes.nextText).toBe('Hello ZACAST friends');
+
+      const italicRes = applyMarkdownFormat('Note important ', 5, 15, 'italic');
+      expect(italicRes.nextText).toBe('Note _important_ ');
+
+      const codeRes = applyMarkdownFormat('Run npm test', 4, 12, 'code');
+      expect(codeRes.nextText).toBe('Run `npm test`');
+    });
+
+    it('parses formatted segments safely without HTML injection', () => {
+      const segs = parseFormattedSegments(
+        'Check *COM 211* _notes_ and ~old~ `print()` at https://zacast.edu.ng'
+      );
+      expect(segs.some((s) => s.type === 'bold' && s.value === 'COM 211')).toBe(true);
+      expect(segs.some((s) => s.type === 'italic' && s.value === 'notes')).toBe(true);
+      expect(segs.some((s) => s.type === 'strike' && s.value === 'old')).toBe(true);
+      expect(segs.some((s) => s.type === 'code' && s.value === 'print()')).toBe(true);
+      expect(segs.some((s) => s.type === 'link' && s.value === 'https://zacast.edu.ng')).toBe(true);
+    });
+  });
+
+  describe('WhatsApp-style Voice Message Waveform Player', () => {
+    it('generates deterministic waveform heights and formats durations accurately', () => {
+      const barsA = buildVoiceWaveform('msg-voice-1', 28);
+      const barsB = buildVoiceWaveform('msg-voice-1', 28);
+      expect(barsA).toHaveLength(28);
+      expect(barsA).toEqual(barsB);
+      expect(formatVoiceDuration(0)).toBe('0:00');
+      expect(formatVoiceDuration(7)).toBe('0:07');
+      expect(formatVoiceDuration(75)).toBe('1:15');
+    });
+
+    it('renders voice note controls and avatar badge cleanly', () => {
+      render(
+        React.createElement(VoiceMessagePlayer, {
+          src: 'https://example.com/voice.webm',
+          seedKey: 'voice-1',
+          senderName: 'Ubaidullah Zacast',
+          isMine: false,
+        })
+      );
+      expect(screen.getByRole('button', { name: /play voice message/i })).toBeInTheDocument();
+      expect(screen.getByRole('slider', { name: /voice note progress/i })).toBeInTheDocument();
+    });
+  });
+
+  describe('ZACAST AI Assistant Panel', () => {
+    it('renders ZACAST AI header, quick translation pills, and starter prompts', () => {
+      Element.prototype.scrollIntoView = vi.fn();
+      render(
+        React.createElement(AIChatPanel, {
+          currentUser: {
+            id: 'u-ai-1',
+            full_name: 'Usman Abubakar',
+            admission_number: 'ND2/CS/24/001',
+            phone_number: '09133584293',
+            avatar_url: null,
+            about: '',
+            department: 'Computer Science',
+            programme_level: 'ND 2',
+            is_verified: true,
+            account_status: 'active',
+            is_online: true,
+            last_seen_at: null,
+            created_at: '2026-12-12T10:00:00Z',
+            updated_at: '2026-12-12T10:00:00Z',
+          },
+        })
+      );
+
+      expect(screen.getByText('ZACAST AI')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'To Hausa' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'To English' })).toBeInTheDocument();
+      expect(screen.getByText(/Translate to Hausa/i)).toBeInTheDocument();
     });
   });
 });

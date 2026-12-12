@@ -38,6 +38,7 @@ import { OfflineScreen } from './components/OfflineScreen';
 import { AuthScreen } from './components/AuthScreen';
 import { ChatsPanel } from './components/ChatsPanel';
 import { ChatRoom } from './components/ChatRoom';
+import { AIChatPanel } from './components/AIChatPanel';
 import { GroupsPanel } from './components/GroupsPanel';
 import { StatusPanel } from './components/StatusPanel';
 import { CallsPanel } from './components/CallsPanel';
@@ -75,6 +76,8 @@ export default function App() {
     }
   });
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
+  const [aiChatOpen, setAiChatOpen] = useState(false);
+  const [aiPrefillPrompt, setAiPrefillPrompt] = useState<string | null>(null);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [allProfiles, setAllProfiles] = useState<Profile[]>([]);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
@@ -124,6 +127,8 @@ export default function App() {
         await CapApp.addListener('backButton', ({ canGoBack }) => {
           if (selectedConvId) {
             setSelectedConvId(null);
+          } else if (aiChatOpen) {
+            setAiChatOpen(false);
           } else if (activeTab !== 'chats') {
             setActiveTab('chats');
           } else if (canGoBack) {
@@ -136,7 +141,7 @@ export default function App() {
         // Ignore
       }
     })();
-  }, [activeTab, selectedConvId]);
+  }, [activeTab, aiChatOpen, selectedConvId]);
 
   // Auth listener & initial app-lock check
   useEffect(() => {
@@ -554,7 +559,7 @@ export default function App() {
     { id: 'documents', label: 'Docs', icon: FileText },
   ];
 
-  const hideMobileChrome = activeTab === 'chats' && Boolean(selectedConversation);
+  const hideMobileChrome = activeTab === 'chats' && (Boolean(selectedConversation) || aiChatOpen);
 
   return (
     <MotionConfig reducedMotion="user">
@@ -742,7 +747,9 @@ export default function App() {
                   <div className="h-full flex">
                     <div
                       className={`${
-                        selectedConversation ? 'hidden lg:block lg:w-96 border-r border-slate-200 dark:border-slate-800' : 'w-full lg:w-96 lg:border-r lg:border-slate-200 dark:lg:border-slate-800'
+                        selectedConversation || aiChatOpen
+                          ? 'hidden lg:block lg:w-96 border-r border-slate-200 dark:border-slate-800'
+                          : 'w-full lg:w-96 lg:border-r lg:border-slate-200 dark:lg:border-slate-800'
                       } h-full shrink-0`}
                     >
                       <ChatsPanel
@@ -751,12 +758,24 @@ export default function App() {
                         currentUser={profile}
                         allProfiles={allProfiles}
                         loading={loadingChats}
-                        onSelectConversation={(conv) => setSelectedConvId(conv.id)}
+                        isAIOpen={aiChatOpen && !selectedConversation}
+                        onSelectConversation={(conv) => {
+                          setAiChatOpen(false);
+                          setSelectedConvId(conv.id);
+                        }}
+                        onOpenAI={() => {
+                          setSelectedConvId(null);
+                          setAiChatOpen(true);
+                        }}
                         onRefresh={() => void loadConversations(profile.id)}
                       />
                     </div>
 
-                    <div className={`${selectedConversation ? 'flex-1' : 'hidden lg:flex lg:flex-1'} h-full min-w-0`}>
+                    <div
+                      className={`${
+                        selectedConversation || aiChatOpen ? 'flex-1' : 'hidden lg:flex lg:flex-1'
+                      } h-full min-w-0`}
+                    >
                       {selectedConversation ? (
                         <ChatRoom
                           conversation={selectedConversation}
@@ -770,7 +789,19 @@ export default function App() {
                             setSelectedGroupId(gid);
                             setActiveTab('groups');
                           }}
+                          onAskAI={(promptText) => {
+                            setSelectedConvId(null);
+                            setAiPrefillPrompt(promptText);
+                            setAiChatOpen(true);
+                          }}
                           onRefreshConversations={() => void loadConversations(profile.id)}
+                        />
+                      ) : aiChatOpen ? (
+                        <AIChatPanel
+                          currentUser={profile}
+                          prefillPrompt={aiPrefillPrompt}
+                          onConsumePrefill={() => setAiPrefillPrompt(null)}
+                          onBack={() => setAiChatOpen(false)}
                         />
                       ) : (
                         <div className="w-full h-full flex flex-col items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-8 text-center">
@@ -781,7 +812,7 @@ export default function App() {
                           />
                           <h3 className="text-lg font-bold text-[#0B2348] dark:text-white">ZACAST CS CONNECT</h3>
                           <p className="mt-1 text-xs text-slate-500 max-w-xs">
-                            Select a conversation on the left or tap New to message any ND 2 Computer Science member.
+                            Select a conversation on the left, ask ZACAST AI, or tap New to message any ND 2 Computer Science member.
                           </p>
                         </div>
                       )}
