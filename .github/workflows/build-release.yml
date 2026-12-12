@@ -80,8 +80,54 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Setup Android SDK & Licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            SDK_ROOT="$HOME/Android/Sdk"
+            mkdir -p "$SDK_ROOT"
+          elif [ ! -w "$SDK_ROOT" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$SDK_ROOT" 2>/dev/null || true
+          fi
+
+          mkdir -p "$SDK_ROOT/licenses"
+          printf '%s\n' \
+            "24333f8a63b6825ea9c5514f83c2829b004d1fee" \
+            "8933bad161af4178b1185d1a37fbf41ea5269c55" \
+            "d56f5187479451eabf01fb78af6dfcb131a6481e" > "$SDK_ROOT/licenses/android-sdk-license"
+          printf '%s\n' "84831b9409646a918e30573bab4c9c91346d8abd" > "$SDK_ROOT/licenses/android-sdk-preview-license"
+          printf '%s\n' "33b6a2b64607f11b759f320ef9dff4ae5c47d97a" > "$SDK_ROOT/licenses/google-gdk-license"
+
+          if [ ! -d "$SDK_ROOT/platforms/android-35" ] || [ ! -d "$SDK_ROOT/build-tools/35.0.0" ]; then
+            SDKMANAGER=""
+            for cand in \
+              "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+              "$(command -v sdkmanager 2>/dev/null || true)" \
+              "$(find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"; do
+              if [ -n "$cand" ] && [ -x "$cand" ]; then
+                SDKMANAGER="$cand"
+                break
+              fi
+            done
+
+            if [ -z "$SDKMANAGER" ]; then
+              mkdir -p "$SDK_ROOT/cmdline-tools"
+              curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdline-tools.zip
+              unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-extract
+              rm -rf "$SDK_ROOT/cmdline-tools/latest"
+              mv /tmp/cmdline-extract/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+              rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-extract
+              SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            fi
+
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK_ROOT" > android/local.properties
+          echo "Android SDK ready at $SDK_ROOT"
 
       - name: Configure Optional FCM google-services.json
         env:
@@ -110,6 +156,7 @@ jobs:
             echo "SIGNING_MODE=owner_keystore" >> "$GITHUB_ENV"
             echo "Using repository ANDROID_KEYSTORE_BASE64 signing key."
           else
+            rm -f /tmp/zacast-ci-release.jks
             CI_PASS="zacast-ci-build-$(date +%s)"
             keytool -genkeypair -v \
               -keystore /tmp/zacast-ci-release.jks \
@@ -141,6 +188,24 @@ jobs:
           cp android/app/build/outputs/bundle/release/app-release.aab release-outputs/ZACAST-CS-CONNECT.aab
           (cd dist && zip -r ../release-outputs/ZACAST-CS-CONNECT-PWA-dist.zip .)
           rm -f /tmp/zacast-ci-release.jks android/app/release.jks
+
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          {
+            echo "## ZACAST CS CONNECT — Build v1.0.${GITHUB_RUN_NUMBER}"
+            echo ""
+            echo "### Android Downloads (Assets below)"
+            echo '- **`ZACAST-CS-CONNECT.apk`** — Direct installable Android APK for Android phones.'
+            echo '- **`ZACAST-CS-CONNECT-debug.apk`** — Debug Android APK for developer testing.'
+            echo '- **`ZACAST-CS-CONNECT.aab`** — Android App Bundle.'
+            echo '- **`ZACAST-CS-CONNECT-PWA-dist.zip`** — Standalone PWA static build archive.'
+            echo ""
+            echo "### Live PWA Web App Link"
+            echo "- **GitHub Pages URL**: https://${GITHUB_REPOSITORY_OWNER}.github.io/${REPO_NAME}/"
+            echo ""
+            echo "### Signing Status"
+            echo "- Mode: \`${SIGNING_MODE}\`"
+            echo '- Note: `owner_keystore` is suitable for Play Store upload; `ci_ephemeral` is signed with a per-build CI key for direct phone installation.'
+          } > release-notes.md
           ls -lh release-outputs/
 
       - name: Upload Build Artifacts
@@ -154,21 +219,7 @@ jobs:
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: ZACAST CS CONNECT v1.0.${{ github.run_number }}
-          body: |
-            ## ZACAST CS CONNECT — Build v1.0.${{ github.run_number }}
-
-            ### Android Downloads (Assets below)
-            - **`ZACAST-CS-CONNECT.apk`** — Direct installable Android APK for Android phones.
-            - **`ZACAST-CS-CONNECT-debug.apk`** — Debug Android APK for developer testing.
-            - **`ZACAST-CS-CONNECT.aab`** — Android App Bundle.
-            - **`ZACAST-CS-CONNECT-PWA-dist.zip`** — Standalone PWA static build archive.
-
-            ### Live PWA Web App Link
-            - **GitHub Pages URL**: `https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/`
-
-            ### Signing Status
-            - Mode: `${{ env.SIGNING_MODE }}`
-            - Note: `owner_keystore` is suitable for Play Store upload; `ci_ephemeral` is signed with a per-build CI key for direct phone installation. Add `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` secrets in GitHub for Play Store releases.
+          body_path: release-notes.md
           files: release-outputs/*
 
       - name: Write Summary Links
