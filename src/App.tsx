@@ -1,0 +1,760 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Bell,
+  CircleDot,
+  FileText,
+  MessageSquare,
+  Phone,
+  Shield,
+  User,
+  Users,
+  WifiOff,
+  LogOut,
+  RefreshCw,
+} from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { getHighestRole, supabase } from './lib/supabase';
+import type {
+  AppRole,
+  CallType,
+  ConversationSummary,
+  MainTab,
+  NotificationRecord,
+  Profile,
+  UserPreferences,
+} from './types/database';
+import { SplashScreen } from './components/SplashScreen';
+import { OfflineScreen } from './components/OfflineScreen';
+import { AuthScreen } from './components/AuthScreen';
+import { ChatsPanel } from './components/ChatsPanel';
+import { ChatRoom } from './components/ChatRoom';
+import { GroupsPanel } from './components/GroupsPanel';
+import { StatusPanel } from './components/StatusPanel';
+import { CallsPanel } from './components/CallsPanel';
+import { CallOverlay, type ActiveCallSession } from './components/CallOverlay';
+import { DocumentsPanel } from './components/DocumentsPanel';
+import { NotificationsPanel } from './components/NotificationsPanel';
+import { ProfileSettingsPanel } from './components/ProfileSettingsPanel';
+import { AdminDashboard } from './components/AdminDashboard';
+import { Avatar } from './components/Avatar';
+import { PWAInstallButton } from './components/PWAInstallButton';
+
+const CACHED_CONVERSATIONS_KEY = 'zacast_cached_conversations_v1';
+
+export default function App() {
+  const [showSplash, setShowSplash] = useState(true);
+  const { isOnline, isChecking, recheckConnection } = useOnlineStatus();
+  const [viewCachedOffline, setViewCachedOffline] = useState(false);
+
+  const [authUserId, setAuthUserId] = useState<string | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [roles, setRoles] = useState<AppRole[]>(['user']);
+  const [preferences, setPreferences] = useState<UserPreferences | null>(null);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    return (localStorage.getItem('zacast_theme') as 'light' | 'dark') || 'light';
+  });
+
+  const [activeTab, setActiveTab] = useState<MainTab>('chats');
+  const [conversations, setConversations] = useState<ConversationSummary[]>(() => {
+    try {
+      const raw = localStorage.getItem(CACHED_CONVERSATIONS_KEY);
+      return raw ? (JSON.parse(raw) as ConversationSummary[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
+  const [allProfiles, setAllProfiles] = useState<Profile[]>([]);
+  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [loadingChats, setLoadingChats] = useState(false);
+  const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
+
+  const globalRole = useMemo(() => getHighestRole(roles), [roles]);
+  const isAdmin = globalRole === 'super_admin' || globalRole === 'admin';
+
+  // Apply light/dark class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') root.classList.add('dark');
+    else root.classList.remove('dark');
+    localStorage.setItem('zacast_theme', theme);
+  }, [theme]);
+
+  // Native Android Capacitor initialization
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    void (async () => {
+      try {
+        const { SplashScreen: CapSplash } = await import('@capacitor/splash-screen');
+        await CapSplash.hide();
+      } catch {
+        // Not running in native shell
+      }
+      try {
+        const { StatusBar, Style } = await import('@capacitor/status-bar');
+        await StatusBar.setBackgroundColor({ color: '#0B2348' });
+        await StatusBar.setStyle({ style: Style.Dark });
+      } catch {
+        // Ignore
+      }
+      try {
+        const { App: CapApp } = await import('@capacitor/app');
+        await CapApp.addListener('backButton', ({ canGoBack }) => {
+          if (selectedConvId) {
+            setSelectedConvId(null);
+          } else if (activeTab !== 'chats') {
+            setActiveTab('chats');
+          } else if (canGoBack) {
+            window.history.back();
+          } else {
+            void CapApp.exitApp();
+          }
+        });
+      } catch {
+        // Ignore
+      }
+    })();
+  }, [activeTab, selectedConvId]);
+
+  // Auth listener
+  useEffect(() => {
+    void supabase.auth.getSession().then(({ data }) => {
+      setAuthUserId(data.session?.user?.id || null);
+      setAuthReady(true);
+    });
+
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+      setAuthUserId(session?.user?.id || null);
+      setAuthReady(true);
+    });
+    return () => sub.subscription.unsubscribe();
+  }, []);
+
+  const loadUserContext = useCallback(async (uid: string) => {
+    const [{ data: prof }, { data: roleRows }, { data: prefRow }, { data: dirProfiles }] = await Promise.all([
+      supabase.from('profiles').select('*').eq('id', uid).maybeSingle(),
+      supabase.from('user_roles').select('role').eq('user_id', uid),
+      supabase.from('user_preferences').select('*').eq('user_id', uid).maybeSingle(),
+      supabase.from('profiles').select('*').eq('account_status', 'active').order('full_name'),
+    ]);
+
+    if (prof) setProfile(prof as Profile);
+    setRoles((roleRows || []).map((r) => r.role as AppRole));
+    if (prefRow) {
+      const p = prefRow as UserPreferences;
+      setPreferences(p);
+      if (p.theme === 'dark' || p.theme === 'light') {
+        setTheme(p.theme);
+      }
+    }
+    if (dirProfiles) setAllProfiles(dirProfiles as Profile[]);
+  }, []);
+
+  const loadConversations = useCallback(async (uid: string) => {
+    setLoadingChats(true);
+    try {
+      const { data: memberships, error: memErr } = await supabase
+        .from('conversation_members')
+        .select('conversation_id, member_role, muted_until, is_archived, is_pinned, cleared_at')
+        .eq('user_id', uid);
+
+      if (memErr) throw memErr;
+      if (!memberships || memberships.length === 0) {
+        setConversations([]);
+        localStorage.setItem(CACHED_CONVERSATIONS_KEY, '[]');
+        return;
+      }
+
+      const convIds = memberships.map((m) => m.conversation_id);
+      const [
+        { data: convRows },
+        { data: allMembers },
+        { data: groupRows },
+        { data: lastMsgs },
+      ] = await Promise.all([
+        supabase.from('conversations').select('*').in('id', convIds),
+        supabase
+          .from('conversation_members')
+          .select('conversation_id, user_id, profile:profiles!conversation_members_user_id_fkey(*)')
+          .in('conversation_id', convIds),
+        supabase.from('groups').select('*').in('conversation_id', convIds),
+        supabase
+          .from('messages')
+          .select('*, receipts:message_receipts(*)')
+          .in('conversation_id', convIds)
+          .order('created_at', { ascending: false })
+          .limit(200),
+      ]);
+
+      const groupByConv = new Map((groupRows || []).map((g) => [g.conversation_id, g]));
+      const memByConv = new Map(memberships.map((m) => [m.conversation_id, m]));
+
+      const summaries: ConversationSummary[] = (convRows || []).map((c) => {
+        const myMem = memByConv.get(c.id);
+        const membersForConv = (allMembers || []).filter((m) => m.conversation_id === c.id);
+        const otherMember = membersForConv.find((m) => m.user_id !== uid);
+        const otherProfile = (otherMember?.profile as unknown as Profile) || null;
+        const convMsgs = (lastMsgs || []).filter((m) => m.conversation_id === c.id);
+        const latestMsg = convMsgs[0] || null;
+        const unreadCount = convMsgs.filter(
+          (m) =>
+            m.sender_id !== uid &&
+            (!myMem?.cleared_at || m.created_at > myMem.cleared_at) &&
+            !(m.receipts || []).some((r: { user_id: string; read_at: string | null }) => r.user_id === uid && r.read_at)
+        ).length;
+
+        const grp = groupByConv.get(c.id);
+        return {
+          ...c,
+          other_user: otherProfile,
+          group: grp ? { ...grp, member_count: membersForConv.length } : null,
+          last_message: latestMsg,
+          member_state: myMem
+            ? {
+                is_pinned: myMem.is_pinned,
+                is_archived: myMem.is_archived,
+                muted_until: myMem.muted_until,
+                cleared_at: myMem.cleared_at,
+                member_role: myMem.member_role as 'member' | 'moderator' | 'owner',
+              }
+            : undefined,
+          unread_count: unreadCount,
+        };
+      });
+
+      setConversations(summaries);
+      try {
+        localStorage.setItem(CACHED_CONVERSATIONS_KEY, JSON.stringify(summaries));
+      } catch {
+        // Ignore cache write errors
+      }
+    } finally {
+      setLoadingChats(false);
+    }
+  }, []);
+
+  const loadNotifications = useCallback(async (uid: string) => {
+    const { data } = await supabase
+      .from('notifications')
+      .select('*')
+      .eq('recipient_id', uid)
+      .order('created_at', { ascending: false })
+      .limit(60);
+    setNotifications((data || []) as NotificationRecord[]);
+  }, []);
+
+  // Load initial data when signed in
+  useEffect(() => {
+    if (!authUserId) {
+      setProfile(null);
+      return;
+    }
+    void loadUserContext(authUserId);
+    void loadConversations(authUserId);
+    void loadNotifications(authUserId);
+  }, [authUserId, loadConversations, loadNotifications, loadUserContext]);
+
+  // Online presence heartbeat & Realtime subscriptions
+  useEffect(() => {
+    if (!authUserId || !isOnline) return;
+
+    void supabase
+      .from('profiles')
+      .update({ is_online: true, last_seen_at: new Date().toISOString() })
+      .eq('id', authUserId);
+
+    const handleBeforeUnload = () => {
+      void supabase
+        .from('profiles')
+        .update({ is_online: false, last_seen_at: new Date().toISOString() })
+        .eq('id', authUserId);
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    const convChannel = supabase
+      .channel(`user-sync:${authUserId}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, () => {
+        void loadConversations(authUserId);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversation_members' }, () => {
+        void loadConversations(authUserId);
+      })
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'notifications', filter: `recipient_id=eq.${authUserId}` },
+        () => {
+          void loadNotifications(authUserId);
+        }
+      )
+      .subscribe();
+
+    const incomingCallsChannel = supabase
+      .channel(`incoming-calls:${authUserId}`)
+      .on('broadcast', { event: 'incoming-call' }, ({ payload }) => {
+        if (!payload?.callId || !payload?.caller) return;
+        setActiveCall({
+          callId: payload.callId,
+          direction: 'incoming',
+          callType: payload.callType || 'voice',
+          peer: payload.caller as Profile,
+          offerSdp: payload.offer,
+        });
+      })
+      .subscribe();
+
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      void supabase.removeChannel(convChannel);
+      void supabase.removeChannel(incomingCallsChannel);
+    };
+  }, [authUserId, isOnline, loadConversations, loadNotifications]);
+
+  // Service worker deep-link listener
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    const handler = (event: MessageEvent) => {
+      if (event.data?.type === 'NOTIFICATION_DEEP_LINK' && typeof event.data.url === 'string') {
+        const url = new URL(event.data.url, window.location.origin);
+        const chatParam = url.searchParams.get('chat');
+        const tabParam = url.searchParams.get('tab') as MainTab | null;
+        if (chatParam) {
+          setActiveTab('chats');
+          setSelectedConvId(chatParam);
+        } else if (tabParam) {
+          setActiveTab(tabParam);
+        }
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handler);
+    return () => navigator.serviceWorker.removeEventListener('message', handler);
+  }, []);
+
+  const handleStartCall = async (
+    targetUser: Profile,
+    callType: CallType,
+    conversationId: string | null
+  ) => {
+    if (!profile) return;
+    const { data, error } = await supabase
+      .from('calls')
+      .insert({
+        conversation_id: conversationId,
+        caller_id: profile.id,
+        callee_id: targetUser.id,
+        call_type: callType,
+        call_status: 'ringing',
+      })
+      .select('id')
+      .single();
+
+    if (!error && data) {
+      setActiveCall({
+        callId: data.id,
+        direction: 'outgoing',
+        callType,
+        peer: targetUser,
+      });
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (authUserId) {
+      await supabase
+        .from('profiles')
+        .update({ is_online: false, last_seen_at: new Date().toISOString() })
+        .eq('id', authUserId);
+    }
+    await supabase.auth.signOut();
+    localStorage.removeItem(CACHED_CONVERSATIONS_KEY);
+    setSelectedConvId(null);
+    setConversations([]);
+  };
+
+  const selectedConversation = useMemo(
+    () => conversations.find((c) => c.id === selectedConvId) || null,
+    [conversations, selectedConvId]
+  );
+
+  const totalUnreadChats = useMemo(
+    () => conversations.reduce((sum, c) => sum + (c.unread_count || 0), 0),
+    [conversations]
+  );
+  const totalUnreadNotifications = useMemo(
+    () => notifications.filter((n) => !n.is_read).length,
+    [notifications]
+  );
+
+  // 1. Splash screen
+  if (showSplash) {
+    return <SplashScreen onComplete={() => setShowSplash(false)} />;
+  }
+
+  // 2. Offline screen (matches reference design with orange Retry button)
+  if (!isOnline && !viewCachedOffline) {
+    return (
+      <OfflineScreen
+        isChecking={isChecking}
+        onRetry={() => void recheckConnection()}
+        hasCachedSession={Boolean(authUserId)}
+        onViewCached={() => setViewCachedOffline(true)}
+      />
+    );
+  }
+
+  // 3. Auth gate
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A]">
+        <div className="w-8 h-8 rounded-full border-2 border-[#087A45] border-t-transparent animate-spin" />
+      </div>
+    );
+  }
+
+  if (!authUserId) {
+    return <AuthScreen onSignedIn={() => void recheckConnection()} />;
+  }
+
+  // 4. Account status gate (pending / suspended)
+  if (profile && profile.account_status !== 'active') {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-6">
+        <div className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-4">
+          <img src="/zacast-logo.png" alt="ZACAST Logo" className="w-16 h-16 mx-auto object-contain" />
+          <h1 className="text-xl font-bold text-[#0B2348] dark:text-white">
+            {profile.account_status === 'pending' ? 'Account Pending Approval' : 'Account Suspended'}
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400">
+            {profile.account_status === 'pending'
+              ? 'Your registration is awaiting administrator approval. Once approved, tap Refresh Status.'
+              : 'Your account has been suspended by a department administrator.'}
+          </p>
+          <div className="flex gap-3 justify-center pt-2">
+            <button
+              type="button"
+              onClick={() => void loadUserContext(authUserId)}
+              className="min-h-[42px] px-4 rounded-xl bg-[#087A45] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-4 h-4" /> Refresh Status
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" /> Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const navItems: Array<{ id: MainTab; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }> = [
+    { id: 'chats', label: 'Chats', icon: MessageSquare, badge: totalUnreadChats },
+    { id: 'groups', label: 'Groups', icon: Users },
+    { id: 'status', label: 'Status', icon: CircleDot },
+    { id: 'calls', label: 'Calls', icon: Phone },
+    { id: 'documents', label: 'Docs', icon: FileText },
+  ];
+
+  const hideMobileChrome = activeTab === 'chats' && Boolean(selectedConversation);
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#F4F6F8] dark:bg-[#0B111A] text-[#0B2348] dark:text-slate-100">
+      {/* Cached Offline Banner */}
+      {!isOnline && viewCachedOffline && (
+        <div className="bg-amber-600 text-white px-4 py-1.5 text-xs font-medium flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2">
+            <WifiOff className="w-3.5 h-3.5 shrink-0" />
+            <span>Offline mode — showing cached chats. New text messages are queued until online.</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void recheckConnection()}
+            className="underline font-semibold cursor-pointer shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {/* Top App Bar (Hidden on mobile inside active ChatRoom so header doesn't double up) */}
+      <header
+        className={`${
+          hideMobileChrome ? 'hidden lg:flex' : 'flex'
+        } items-center justify-between gap-4 px-4 h-14 bg-[#0B2348] text-white shrink-0 border-b border-white/10`}
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-white p-0.5 flex items-center justify-center shrink-0">
+            <img src="/zacast-logo.png" alt="ZACAST Logo" className="w-full h-full object-contain" />
+          </div>
+          <span className="text-sm sm:text-base font-extrabold tracking-tight whitespace-nowrap truncate">
+            ZACAST CS CONNECT
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="hidden sm:block">
+            <PWAInstallButton compact />
+          </div>
+
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('admin');
+                setSelectedConvId(null);
+              }}
+              className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                activeTab === 'admin' ? 'bg-[#087A45] text-white' : 'bg-white/10 hover:bg-white/20 text-white'
+              }`}
+            >
+              <Shield className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Admin</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('notifications');
+              setSelectedConvId(null);
+            }}
+            aria-label="Notifications"
+            className="relative p-2 rounded-full hover:bg-white/10 min-w-[40px] min-h-[40px] flex items-center justify-center cursor-pointer"
+          >
+            <Bell className="w-5 h-5" />
+            {totalUnreadNotifications > 0 && (
+              <span className="absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#087A45] text-[10px] font-bold flex items-center justify-center tabular-nums">
+                {totalUnreadNotifications}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('profile');
+              setSelectedConvId(null);
+            }}
+            aria-label="Profile and Settings"
+            className="p-0.5 rounded-full hover:ring-2 hover:ring-[#087A45] cursor-pointer"
+          >
+            <Avatar src={profile?.avatar_url} name={profile?.full_name || 'User'} size="sm" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Content Area */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {/* Desktop Navigation Rail */}
+        <aside className="hidden lg:flex flex-col justify-between w-20 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 py-3 shrink-0">
+          <nav className="flex flex-col items-center gap-1.5 px-2">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`relative w-full py-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-emerald-400'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Icon className="w-5 h-5" />
+                  <span>{item.label}</span>
+                  {item.badge && item.badge > 0 ? (
+                    <span className="absolute top-1.5 right-2 min-w-[18px] h-4 px-1 rounded-full bg-[#087A45] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                      {item.badge}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="flex flex-col items-center gap-1.5 px-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab('profile')}
+              className={`w-full py-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                activeTab === 'profile'
+                  ? 'bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-emerald-400'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <User className="w-5 h-5" />
+              <span>Profile</span>
+            </button>
+          </div>
+        </aside>
+
+        {/* Active View */}
+        <main className="flex-1 min-w-0 h-full overflow-hidden">
+          {!profile ? (
+            <div className="h-full flex items-center justify-center text-xs text-slate-500">
+              Loading profile...
+            </div>
+          ) : activeTab === 'chats' ? (
+            <div className="h-full flex">
+              <div
+                className={`${
+                  selectedConversation ? 'hidden lg:block lg:w-96 border-r border-slate-200 dark:border-slate-800' : 'w-full lg:w-96 lg:border-r lg:border-slate-200 dark:lg:border-slate-800'
+                } h-full shrink-0`}
+              >
+                <ChatsPanel
+                  conversations={conversations}
+                  selectedConversationId={selectedConvId}
+                  currentUser={profile}
+                  allProfiles={allProfiles}
+                  loading={loadingChats}
+                  onSelectConversation={(conv) => setSelectedConvId(conv.id)}
+                  onRefresh={() => void loadConversations(profile.id)}
+                />
+              </div>
+
+              <div className={`${selectedConversation ? 'flex-1' : 'hidden lg:flex lg:flex-1'} h-full min-w-0`}>
+                {selectedConversation ? (
+                  <ChatRoom
+                    conversation={selectedConversation}
+                    currentUser={profile}
+                    globalRole={globalRole}
+                    isOnline={isOnline}
+                    conversations={conversations}
+                    onBack={() => setSelectedConvId(null)}
+                    onStartCall={(peer, callType, convId) => void handleStartCall(peer, callType, convId)}
+                    onOpenGroupInfo={(gid) => {
+                      setSelectedGroupId(gid);
+                      setActiveTab('groups');
+                    }}
+                    onRefreshConversations={() => void loadConversations(profile.id)}
+                  />
+                ) : (
+                  <div className="w-full h-full flex flex-col items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-8 text-center">
+                    <img
+                      src="/zacast-logo.png"
+                      alt="ZACAST Logo"
+                      className="w-28 h-28 object-contain opacity-30 mb-4"
+                    />
+                    <h3 className="text-lg font-bold text-[#0B2348] dark:text-white">ZACAST CS CONNECT</h3>
+                    <p className="mt-1 text-xs text-slate-500 max-w-xs">
+                      Select a conversation on the left or tap New to message any ND 2 Computer Science member.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : activeTab === 'groups' ? (
+            <GroupsPanel
+              currentUser={profile}
+              globalRole={globalRole}
+              allProfiles={allProfiles}
+              conversations={conversations}
+              initialSelectedGroupId={selectedGroupId}
+              onOpenGroupChat={(convId) => {
+                setSelectedGroupId(null);
+                setActiveTab('chats');
+                setSelectedConvId(convId);
+              }}
+              onRefresh={() => void loadConversations(profile.id)}
+            />
+          ) : activeTab === 'status' ? (
+            <StatusPanel currentUser={profile} allProfiles={allProfiles} />
+          ) : activeTab === 'calls' ? (
+            <CallsPanel
+              currentUser={profile}
+              allProfiles={allProfiles}
+              onStartCall={(peer, type, cid) => void handleStartCall(peer, type, cid)}
+            />
+          ) : activeTab === 'documents' ? (
+            <DocumentsPanel currentUser={profile} globalRole={globalRole} isOnline={isOnline} />
+          ) : activeTab === 'notifications' ? (
+            <NotificationsPanel
+              currentUser={profile}
+              notifications={notifications}
+              onRefresh={() => void loadNotifications(profile.id)}
+              onNavigateEntity={(n) => {
+                if (n.entity_type === 'conversation' && n.entity_id) {
+                  setActiveTab('chats');
+                  setSelectedConvId(n.entity_id);
+                } else if (n.entity_type === 'document') {
+                  setActiveTab('documents');
+                }
+              }}
+            />
+          ) : activeTab === 'profile' ? (
+            <ProfileSettingsPanel
+              currentUser={profile}
+              globalRole={globalRole}
+              preferences={preferences}
+              theme={theme}
+              onToggleTheme={setTheme}
+              onProfileUpdated={() => void loadUserContext(profile.id)}
+              onSignOut={() => void handleSignOut()}
+            />
+          ) : activeTab === 'admin' && isAdmin ? (
+            <AdminDashboard
+              currentUser={profile}
+              globalRole={globalRole}
+              onRefreshProfiles={() => void loadUserContext(profile.id)}
+            />
+          ) : null}
+        </main>
+      </div>
+
+      {/* Mobile Bottom Navigation Bar */}
+      <nav
+        className={`${
+          hideMobileChrome ? 'hidden' : 'grid lg:hidden'
+        } grid-cols-5 items-center h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 pb-safe shrink-0`}
+        aria-label="Main navigation"
+      >
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setActiveTab(item.id);
+                setSelectedConvId(null);
+              }}
+              className={`relative h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold cursor-pointer ${
+                active ? 'text-[#087A45] dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <Icon className="w-5 h-5" />
+              <span>{item.label}</span>
+              {item.badge && item.badge > 0 ? (
+                <span className="absolute top-1.5 right-3 min-w-[16px] h-4 px-1 rounded-full bg-[#087A45] text-white text-[9px] font-bold flex items-center justify-center tabular-nums">
+                  {item.badge}
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Active WebRTC Call Overlay */}
+      {activeCall && profile && (
+        <CallOverlay
+          session={activeCall}
+          currentUser={profile}
+          onClose={() => setActiveCall(null)}
+        />
+      )}
+    </div>
+  );
+}

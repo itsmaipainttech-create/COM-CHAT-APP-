@@ -1,0 +1,781 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Check,
+  Copy,
+  KeyRound,
+  LogOut,
+  Plus,
+  Search,
+  Settings,
+  Shield,
+  Trash2,
+  UserMinus,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import { getRoleDisplayLabel, supabase } from '../lib/supabase';
+import type {
+  AppRole,
+  ConversationSummary,
+  GroupInfo,
+  GroupMemberRow,
+  Profile,
+} from '../types/database';
+import { Avatar } from './Avatar';
+
+interface GroupsPanelProps {
+  currentUser: Profile;
+  globalRole: AppRole;
+  allProfiles: Profile[];
+  conversations: ConversationSummary[];
+  initialSelectedGroupId?: string | null;
+  onOpenGroupChat: (conversationId: string) => void;
+  onRefresh: () => void;
+}
+
+interface JoinRequestRow {
+  id: string;
+  group_id: string;
+  user_id: string;
+  request_status: string;
+  profile?: Profile;
+}
+
+export const GroupsPanel: React.FC<GroupsPanelProps> = ({
+  currentUser,
+  globalRole,
+  allProfiles,
+  conversations,
+  initialSelectedGroupId,
+  onOpenGroupChat,
+  onRefresh,
+}) => {
+  const [groups, setGroups] = useState<GroupInfo[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const [selectedGroup, setSelectedGroup] = useState<GroupInfo | null>(null);
+  const [members, setMembers] = useState<GroupMemberRow[]>([]);
+  const [joinRequests, setJoinRequests] = useState<JoinRequestRow[]>([]);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [joinOpen, setJoinOpen] = useState(false);
+  const [inviteCodeInput, setInviteCodeInput] = useState('');
+  const [newName, setNewName] = useState('');
+  const [newDesc, setNewDesc] = useState('');
+  const [newAnnouncementOnly, setNewAnnouncementOnly] = useState(false);
+  const [newApprovalRequired, setNewApprovalRequired] = useState(false);
+  const [addMemberId, setAddMemberId] = useState('');
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  const isGlobalAdmin = globalRole === 'super_admin' || globalRole === 'admin';
+
+  const loadGroups = useCallback(async () => {
+    setLoading(true);
+    try {
+      const { data: groupRows, error } = await supabase
+        .from('groups')
+        .select('*')
+        .eq('is_active', true)
+        .order('created_at', { ascending: false });
+
+      if (error) throw error;
+
+      const { data: myMembership } = await supabase
+        .from('group_members')
+        .select('group_id, group_role')
+        .eq('user_id', currentUser.id);
+
+      const roleMap = new Map<string, 'leader' | 'member'>();
+      for (const m of myMembership || []) {
+        roleMap.set(m.group_id, m.group_role as 'leader' | 'member');
+      }
+
+      const enriched = ((groupRows || []) as GroupInfo[]).map((g) => ({
+        ...g,
+        my_group_role: roleMap.get(g.id) ?? null,
+      }));
+      setGroups(enriched);
+
+      if (initialSelectedGroupId) {
+        const match = enriched.find((g) => g.id === initialSelectedGroupId);
+        if (match) setSelectedGroup(match);
+      }
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to load groups.');
+    } finally {
+      setLoading(false);
+    }
+  }, [currentUser.id, initialSelectedGroupId]);
+
+  useEffect(() => {
+    void loadGroups();
+  }, [loadGroups]);
+
+  const loadGroupDetails = useCallback(async (group: GroupInfo) => {
+    const [{ data: memberData }, { data: reqData }] = await Promise.all([
+      supabase
+        .from('group_members')
+        .select('*, profile:profiles!group_members_user_id_fkey(*)')
+        .eq('group_id', group.id)
+        .order('group_role', { ascending: true }),
+      supabase
+        .from('group_join_requests')
+        .select('*, profile:profiles!group_join_requests_user_id_fkey(*)')
+        .eq('group_id', group.id)
+        .eq('request_status', 'pending'),
+    ]);
+    setMembers((memberData || []) as GroupMemberRow[]);
+    setJoinRequests((reqData || []) as JoinRequestRow[]);
+  }, []);
+
+  useEffect(() => {
+    if (selectedGroup) {
+      void loadGroupDetails(selectedGroup);
+    }
+  }, [selectedGroup, loadGroupDetails]);
+
+  const canManageSelected = Boolean(
+    selectedGroup && (isGlobalAdmin || selectedGroup.my_group_role === 'leader')
+  );
+
+  const handleCreateGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isGlobalAdmin || !newName.trim()) return;
+    setFeedback(null);
+    try {
+      const { data: conv, error: convErr } = await supabase
+        .from('conversations')
+        .insert({
+          conversation_type: 'group',
+          title: newName.trim(),
+          created_by: currentUser.id,
+        })
+        .select('id')
+        .single();
+      if (convErr || !conv) throw convErr || new Error('Failed to create conversation.');
+
+      const { data: grp, error: grpErr } = await supabase
+        .from('groups')
+        .insert({
+          conversation_id: conv.id,
+          name: newName.trim(),
+          description: newDesc.trim(),
+          created_by: currentUser.id,
+          is_announcement_group: newAnnouncementOnly,
+          join_approval_required: newApprovalRequired,
+        })
+        .select('*')
+        .single();
+      if (grpErr || !grp) throw grpErr || new Error('Failed to create group.');
+
+      await Promise.all([
+        supabase.from('group_members').insert({
+          group_id: grp.id,
+          user_id: currentUser.id,
+          group_role: 'leader',
+          added_by: currentUser.id,
+        }),
+        supabase.from('conversation_members').insert({
+          conversation_id: conv.id,
+          user_id: currentUser.id,
+          member_role: 'owner',
+        }),
+      ]);
+
+      setCreateOpen(false);
+      setNewName('');
+      setNewDesc('');
+      onRefresh();
+      await loadGroups();
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to create group.');
+    }
+  };
+
+  const handleJoinByCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    const { data, error } = await supabase.rpc('join_group_by_invite_code', {
+      p_code: inviteCodeInput.trim(),
+    });
+    if (error) {
+      setFeedback(error.message);
+      return;
+    }
+    if (!data?.ok) {
+      setFeedback(data?.error || 'Invalid invite code.');
+      return;
+    }
+    setJoinOpen(false);
+    setInviteCodeInput('');
+    if (data.status === 'pending_approval') {
+      setFeedback('Join request sent. A Group Leader or Admin will review it.');
+    } else {
+      setFeedback('Joined group successfully.');
+    }
+    onRefresh();
+    await loadGroups();
+  };
+
+  const handleAddMember = async () => {
+    if (!selectedGroup || !addMemberId) return;
+    await supabase.from('group_members').upsert(
+      {
+        group_id: selectedGroup.id,
+        user_id: addMemberId,
+        group_role: 'member',
+        added_by: currentUser.id,
+      },
+      { onConflict: 'group_id,user_id' }
+    );
+    if (selectedGroup.conversation_id) {
+      await supabase.from('conversation_members').upsert(
+        {
+          conversation_id: selectedGroup.conversation_id,
+          user_id: addMemberId,
+          member_role: 'member',
+        },
+        { onConflict: 'conversation_id,user_id' }
+      );
+    }
+    setAddMemberId('');
+    await loadGroupDetails(selectedGroup);
+    onRefresh();
+  };
+
+  const handleToggleLeader = async (member: GroupMemberRow) => {
+    if (!selectedGroup || !canManageSelected) return;
+    const nextRole = member.group_role === 'leader' ? 'member' : 'leader';
+    await supabase.from('group_members').update({ group_role: nextRole }).eq('id', member.id);
+    await loadGroupDetails(selectedGroup);
+  };
+
+  const handleRemoveMember = async (member: GroupMemberRow) => {
+    if (!selectedGroup || !canManageSelected) return;
+    await supabase.from('group_members').delete().eq('id', member.id);
+    if (selectedGroup.conversation_id) {
+      await supabase
+        .from('conversation_members')
+        .delete()
+        .eq('conversation_id', selectedGroup.conversation_id)
+        .eq('user_id', member.user_id);
+    }
+    await loadGroupDetails(selectedGroup);
+    onRefresh();
+  };
+
+  const handleJoinRequestDecision = async (req: JoinRequestRow, approve: boolean) => {
+    if (!selectedGroup || !canManageSelected) return;
+    await supabase
+      .from('group_join_requests')
+      .update({ request_status: approve ? 'approved' : 'rejected', reviewed_by: currentUser.id })
+      .eq('id', req.id);
+    if (approve) {
+      await supabase.from('group_members').upsert({
+        group_id: selectedGroup.id,
+        user_id: req.user_id,
+        group_role: 'member',
+        added_by: currentUser.id,
+      });
+      if (selectedGroup.conversation_id) {
+        await supabase.from('conversation_members').upsert({
+          conversation_id: selectedGroup.conversation_id,
+          user_id: req.user_id,
+          member_role: 'member',
+        });
+      }
+    }
+    await loadGroupDetails(selectedGroup);
+  };
+
+  const handleLeaveGroup = async (group: GroupInfo) => {
+    await supabase
+      .from('group_members')
+      .delete()
+      .eq('group_id', group.id)
+      .eq('user_id', currentUser.id);
+    if (group.conversation_id) {
+      await supabase
+        .from('conversation_members')
+        .delete()
+        .eq('conversation_id', group.conversation_id)
+        .eq('user_id', currentUser.id);
+    }
+    setSelectedGroup(null);
+    onRefresh();
+    await loadGroups();
+  };
+
+  const handleCloseGroup = async (group: GroupInfo) => {
+    if (!isGlobalAdmin) return;
+    await supabase.from('groups').update({ is_active: false }).eq('id', group.id);
+    setSelectedGroup(null);
+    onRefresh();
+    await loadGroups();
+  };
+
+  const filteredGroups = groups.filter((g) =>
+    g.name.toLowerCase().includes(search.trim().toLowerCase())
+  );
+
+  return (
+    <div className="flex flex-col lg:flex-row h-full bg-white dark:bg-slate-900">
+      {/* Left Group List */}
+      <div className={`flex flex-col ${selectedGroup ? 'hidden lg:flex lg:w-96 border-r border-slate-200 dark:border-slate-800' : 'flex-1'}`}>
+        <div className="p-4 border-b border-slate-100 dark:border-slate-800 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-lg font-bold text-[#0B2348] dark:text-white">Groups</h2>
+              <p className="text-xs text-slate-500">ND 2 class, lab, and announcement groups</p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setJoinOpen(true)}
+                className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-[#0B2348] dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-[#087A45]" />
+                <span>Join</span>
+              </button>
+              {isGlobalAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setCreateOpen(true)}
+                  className="min-h-[40px] px-3 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Create</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search groups..."
+              className="w-full min-h-[40px] pl-9 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+            />
+          </div>
+
+          {feedback && (
+            <div className="text-xs rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-[#087A45] dark:text-emerald-300 px-3 py-2 flex items-center justify-between">
+              <span>{feedback}</span>
+              <button type="button" onClick={() => setFeedback(null)} className="cursor-pointer">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+          {loading ? (
+            <div className="p-6 text-center text-xs text-slate-500">Loading groups...</div>
+          ) : filteredGroups.length === 0 ? (
+            <div className="p-8 text-center">
+              <Users className="w-10 h-10 text-slate-300 mx-auto mb-2" />
+              <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">No groups yet</p>
+              <p className="text-xs text-slate-500 mt-1">
+                Join a group using an invite code from your Group Leader or Admin.
+              </p>
+            </div>
+          ) : (
+            filteredGroups.map((g) => {
+              const conv = conversations.find((c) => c.id === g.conversation_id);
+              const roleText = getRoleDisplayLabel(globalRole, g.my_group_role);
+              return (
+                <div
+                  key={g.id}
+                  className={`p-3.5 flex items-center gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors ${
+                    selectedGroup?.id === g.id ? 'bg-[#E6F4EC] dark:bg-emerald-950/30' : ''
+                  }`}
+                >
+                  <Avatar src={g.avatar_url} name={g.name} size="md" />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (g.conversation_id) onOpenGroupChat(g.conversation_id);
+                          else setSelectedGroup(g);
+                        }}
+                        className="text-sm font-bold text-[#0B2348] dark:text-white truncate hover:underline text-left cursor-pointer"
+                      >
+                        {g.name}
+                      </button>
+                      {conv && conv.unread_count > 0 && (
+                        <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#087A45] text-white text-[11px] font-bold flex items-center justify-center tabular-nums">
+                          {conv.unread_count}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                      {g.my_group_role === 'leader' || isGlobalAdmin ? `${roleText} · ` : ''}
+                      {g.is_announcement_group ? 'Announcements only' : g.description || 'Department group'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedGroup(g)}
+                    aria-label={`Manage ${g.name}`}
+                    className="p-2 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                  >
+                    <Settings className="w-4 h-4" />
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+
+      {/* Right Group Details & Management */}
+      {selectedGroup ? (
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-[#F4F6F8] dark:bg-[#0B111A]">
+          <div className="max-w-2xl mx-auto space-y-5">
+            <div className="flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => setSelectedGroup(null)}
+                className="text-xs font-semibold text-[#0B2348] dark:text-slate-200 lg:hidden cursor-pointer"
+              >
+                ← Back to Groups
+              </button>
+              {selectedGroup.conversation_id && (
+                <button
+                  type="button"
+                  onClick={() => onOpenGroupChat(selectedGroup.conversation_id!)}
+                  className="ml-auto px-4 py-2 rounded-xl bg-[#087A45] text-white text-xs font-semibold hover:bg-[#066337] cursor-pointer"
+                >
+                  Open Group Chat
+                </button>
+              )}
+            </div>
+
+            {/* Group Header Card */}
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 text-center">
+              <div className="flex justify-center">
+                <Avatar src={selectedGroup.avatar_url} name={selectedGroup.name} size="xl" />
+              </div>
+              <h3 className="mt-3 text-lg font-bold text-[#0B2348] dark:text-white">
+                {selectedGroup.name}
+              </h3>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {members.length} members ·{' '}
+                {selectedGroup.is_announcement_group ? 'Announcement Group' : 'Open Discussion'}
+              </p>
+              {selectedGroup.description && (
+                <p className="mt-3 text-sm text-slate-700 dark:text-slate-300">
+                  {selectedGroup.description}
+                </p>
+              )}
+
+              {selectedGroup.invite_code && (
+                <div className="mt-4 inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-xs">
+                  <span className="text-slate-500">Invite Code:</span>
+                  <span className="font-mono font-semibold text-[#0B2348] dark:text-white">
+                    {selectedGroup.invite_code}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(selectedGroup.invite_code || '');
+                      setCopiedCode(true);
+                      setTimeout(() => setCopiedCode(false), 1800);
+                    }}
+                    className="p-1 text-[#087A45] cursor-pointer"
+                    aria-label="Copy invite code"
+                  >
+                    {copiedCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Group Settings for Leaders & Admins */}
+            {canManageSelected && (
+              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+                <h4 className="text-sm font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
+                  <Shield className="w-4 h-4 text-[#087A45]" /> Group Leadership Settings
+                </h4>
+                <div className="flex flex-wrap gap-4 text-xs">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={selectedGroup.is_announcement_group}
+                      onChange={async (e) => {
+                        const val = e.target.checked;
+                        await supabase
+                          .from('groups')
+                          .update({ is_announcement_group: val })
+                          .eq('id', selectedGroup.id);
+                        setSelectedGroup({ ...selectedGroup, is_announcement_group: val });
+                        void loadGroups();
+                      }}
+                    />
+                    Announcement-only posting (leaders &amp; admins only)
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={selectedGroup.join_approval_required}
+                      onChange={async (e) => {
+                        const val = e.target.checked;
+                        await supabase
+                          .from('groups')
+                          .update({ join_approval_required: val })
+                          .eq('id', selectedGroup.id);
+                        setSelectedGroup({ ...selectedGroup, join_approval_required: val });
+                        void loadGroups();
+                      }}
+                    />
+                    Require leader/admin approval to join
+                  </label>
+                </div>
+
+                {/* Add Member */}
+                <div className="flex gap-2">
+                  <select
+                    value={addMemberId}
+                    onChange={(e) => setAddMemberId(e.target.value)}
+                    className="flex-1 min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+                  >
+                    <option value="">Select student to add...</option>
+                    {allProfiles
+                      .filter((p) => !members.some((m) => m.user_id === p.id))
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.full_name} ({p.admission_number})
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!addMemberId}
+                    onClick={() => void handleAddMember()}
+                    className="px-4 py-2 rounded-xl bg-[#0B2348] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" /> Add
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Pending Join Requests */}
+            {canManageSelected && joinRequests.length > 0 && (
+              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                <h4 className="text-sm font-bold text-[#0B2348] dark:text-white">
+                  Pending Join Requests ({joinRequests.length})
+                </h4>
+                {joinRequests.map((req) => (
+                  <div key={req.id} className="flex items-center justify-between gap-2 text-xs">
+                    <span>{req.profile?.full_name || 'Student'}</span>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleJoinRequestDecision(req, true)}
+                        className="px-3 py-1.5 rounded-lg bg-[#087A45] text-white font-semibold cursor-pointer"
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleJoinRequestDecision(req, false)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold cursor-pointer"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Members List */}
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800">
+                <h4 className="text-sm font-bold text-[#0B2348] dark:text-white">
+                  Members ({members.length})
+                </h4>
+              </div>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {members.map((m) => (
+                  <div key={m.id} className="px-5 py-3 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <Avatar
+                        src={m.profile?.avatar_url}
+                        name={m.profile?.full_name || 'Member'}
+                        size="sm"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-[#0B2348] dark:text-white truncate">
+                          {m.profile?.full_name || 'Student'}
+                        </p>
+                        <p className="text-[11px] text-slate-500 font-mono truncate">
+                          {m.profile?.admission_number} ·{' '}
+                          <span className={m.group_role === 'leader' ? 'text-[#087A45] font-semibold' : ''}>
+                            {m.group_role === 'leader' ? 'Group Leader' : 'Member'}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+                    {canManageSelected && m.user_id !== currentUser.id && (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleLeader(m)}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-medium hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          {m.group_role === 'leader' ? 'Revoke Leader' : 'Make Leader'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveMember(m)}
+                          aria-label="Remove member"
+                          className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                        >
+                          <UserMinus className="w-4 h-4" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Leave / Delete Group */}
+            <div className="flex flex-wrap gap-3">
+              <button
+                type="button"
+                onClick={() => void handleLeaveGroup(selectedGroup)}
+                className="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-red-600 inline-flex items-center gap-2 cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" /> Leave Group
+              </button>
+              {isGlobalAdmin && (
+                <button
+                  type="button"
+                  onClick={() => void handleCloseGroup(selectedGroup)}
+                  className="px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" /> Close Group
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="hidden lg:flex flex-1 flex-col items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-8 text-center">
+          <img src="/zacast-logo.png" alt="ZACAST Logo" className="w-24 h-24 object-contain opacity-40 mb-4" />
+          <p className="text-sm font-semibold text-[#0B2348] dark:text-slate-200">
+            Select a group to inspect members, leadership, and settings
+          </p>
+        </div>
+      )}
+
+      {/* Create Group Modal (Admins Only) */}
+      {createOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
+          <form
+            onSubmit={handleCreateGroup}
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-[#0B2348] dark:text-white">Create Department Group</h3>
+              <button type="button" onClick={() => setCreateOpen(false)} className="cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Group Name *</label>
+              <input
+                type="text"
+                required
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="e.g. Computer Science ND2"
+                className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Description</label>
+              <textarea
+                rows={2}
+                value={newDesc}
+                onChange={(e) => setNewDesc(e.target.value)}
+                placeholder="Official class group for ND 2 Computer Science"
+                className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+              />
+            </div>
+            <label className="flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={newAnnouncementOnly}
+                onChange={(e) => setNewAnnouncementOnly(e.target.checked)}
+              />
+              Announcement-only (only Group Leaders &amp; Admins can post)
+            </label>
+            <label className="flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={newApprovalRequired}
+                onChange={(e) => setNewApprovalRequired(e.target.checked)}
+              />
+              Require approval when joining with invite code
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setCreateOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-5 py-2.5 rounded-xl bg-[#087A45] text-white text-xs font-semibold cursor-pointer"
+              >
+                Create Group
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Join by Invite Code Modal */}
+      {joinOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
+          <form
+            onSubmit={handleJoinByCode}
+            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-[#0B2348] dark:text-white">Join Group</h3>
+              <button type="button" onClick={() => setJoinOpen(false)} className="cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <input
+              type="text"
+              required
+              value={inviteCodeInput}
+              onChange={(e) => setInviteCodeInput(e.target.value)}
+              placeholder="Paste group invite code..."
+              className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono"
+            />
+            <button
+              type="submit"
+              className="w-full min-h-[44px] rounded-xl bg-[#087A45] text-white text-sm font-semibold cursor-pointer"
+            >
+              Join Group
+            </button>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

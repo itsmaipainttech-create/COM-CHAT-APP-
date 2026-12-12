@@ -1,0 +1,654 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Download,
+  Edit3,
+  Eye,
+  EyeOff,
+  FileSpreadsheet,
+  FileText,
+  Image as ImageIcon,
+  Pin,
+  PinOff,
+  Plus,
+  Search,
+  Trash2,
+  Upload,
+  X,
+  AlertCircle,
+} from 'lucide-react';
+import {
+  formatFileSize,
+  formatTimeShort,
+  getAllowedDocumentExtensions,
+  isAllowedDocumentFile,
+  supabase,
+  triggerRemotePush,
+} from '../lib/supabase';
+import type { AppRole, DocumentCategory, DocumentRecord, Profile } from '../types/database';
+
+interface DocumentsPanelProps {
+  currentUser: Profile;
+  globalRole: AppRole;
+  isOnline: boolean;
+}
+
+type FormatFilter = 'all' | 'pdf' | 'doc' | 'ppt' | 'xls' | 'image';
+
+export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
+  currentUser,
+  globalRole,
+  isOnline,
+}) => {
+  const [documents, setDocuments] = useState<DocumentRecord[]>([]);
+  const [categories, setCategories] = useState<DocumentCategory[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const [formatFilter, setFormatFilter] = useState<FormatFilter>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Admin upload / edit modal
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [editingDoc, setEditingDoc] = useState<DocumentRecord | null>(null);
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [categoryId, setCategoryId] = useState('');
+  const [isPinned, setIsPinned] = useState(false);
+  const [isPublished, setIsPublished] = useState(true);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [uploading, setUploading] = useState(false);
+
+  const isAdmin = globalRole === 'super_admin' || globalRole === 'admin';
+
+  const loadDocuments = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const [{ data: docs, error: docErr }, { data: cats }] = await Promise.all([
+        supabase
+          .from('documents')
+          .select(
+            `*,
+             category:document_categories(*),
+             uploader:profiles!documents_uploaded_by_fkey(id, full_name, admission_number)`
+          )
+          .order('is_pinned', { ascending: false })
+          .order('created_at', { ascending: false }),
+        supabase.from('document_categories').select('*').order('name'),
+      ]);
+
+      if (docErr) throw docErr;
+      setDocuments((docs || []) as DocumentRecord[]);
+      setCategories((cats || []) as DocumentCategory[]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to load department documents.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadDocuments();
+    const channel = supabase
+      .channel('department-documents-live')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'documents' }, () => {
+        void loadDocuments();
+      })
+      .subscribe();
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [loadDocuments]);
+
+  const handleOpenOrDownload = async (doc: DocumentRecord) => {
+    if (!isOnline) {
+      setErrorMsg('Connect to the internet to download department documents.');
+      return;
+    }
+    setDownloadingId(doc.id);
+    setErrorMsg(null);
+    try {
+      const { data, error } = await supabase.storage
+        .from('documents')
+        .createSignedUrl(doc.storage_path, 300);
+
+      if (error || !data?.signedUrl) {
+        throw error || new Error('Could not generate secure download URL.');
+      }
+
+      await supabase.rpc('increment_document_download', { p_doc_id: doc.id });
+      setDocuments((prev) =>
+        prev.map((d) => (d.id === doc.id ? { ...d, download_count: d.download_count + 1 } : d))
+      );
+
+      const link = document.createElement('a');
+      link.href = data.signedUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.download = doc.original_file_name;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Download failed.');
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
+  const openUploadModal = (docToEdit?: DocumentRecord) => {
+    if (docToEdit) {
+      setEditingDoc(docToEdit);
+      setTitle(docToEdit.title);
+      setDescription(docToEdit.description);
+      setCategoryId(docToEdit.category_id || '');
+      setIsPinned(docToEdit.is_pinned);
+      setIsPublished(docToEdit.is_published);
+      setSelectedFile(null);
+    } else {
+      setEditingDoc(null);
+      setTitle('');
+      setDescription('');
+      setCategoryId(categories[0]?.id || '');
+      setIsPinned(false);
+      setIsPublished(true);
+      setSelectedFile(null);
+    }
+    setUploadOpen(true);
+  };
+
+  const handleSubmitDocument = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdmin) return;
+    setErrorMsg(null);
+
+    if (!editingDoc && !selectedFile) {
+      setErrorMsg('Please choose a document file to upload.');
+      return;
+    }
+    if (selectedFile && !isAllowedDocumentFile(selectedFile)) {
+      setErrorMsg('Unsupported file type or size over 100 MB. Allowed: PDF, DOC/DOCX, PPT/PPTX, XLS/XLSX, PNG/JPG.');
+      return;
+    }
+
+    setUploading(true);
+    try {
+      if (editingDoc) {
+        const { error } = await supabase
+          .from('documents')
+          .update({
+            title: title.trim(),
+            description: description.trim(),
+            category_id: categoryId || null,
+            is_pinned: isPinned,
+            is_published: isPublished,
+          })
+          .eq('id', editingDoc.id);
+        if (error) throw error;
+      } else if (selectedFile) {
+        const safeExt = selectedFile.name.split('.').pop() || 'pdf';
+        const storagePath = `dept/${Date.now()}-${crypto.randomUUID().slice(0, 8)}.${safeExt}`;
+
+        const { error: uploadErr } = await supabase.storage
+          .from('documents')
+          .upload(storagePath, selectedFile, {
+            contentType: selectedFile.type || 'application/octet-stream',
+          });
+        if (uploadErr) throw uploadErr;
+
+        const { data: inserted, error: insErr } = await supabase
+          .from('documents')
+          .insert({
+            title: title.trim() || selectedFile.name,
+            description: description.trim(),
+            category_id: categoryId || null,
+            storage_path: storagePath,
+            original_file_name: selectedFile.name,
+            mime_type: selectedFile.type || null,
+            file_size_bytes: selectedFile.size,
+            uploaded_by: currentUser.id,
+            is_pinned: isPinned,
+            is_published: isPublished,
+          })
+          .select('id')
+          .single();
+        if (insErr) throw insErr;
+
+        await supabase.from('audit_logs').insert({
+          actor_id: currentUser.id,
+          action: 'document_uploaded',
+          target_type: 'document',
+          target_id: inserted?.id || null,
+          details: { title: title.trim(), file: selectedFile.name },
+        });
+
+        if (isPublished) {
+          const { data: activeUsers } = await supabase
+            .from('profiles')
+            .select('id')
+            .eq('account_status', 'active');
+          const ids = (activeUsers || []).map((u) => u.id);
+          void triggerRemotePush({
+            recipientIds: ids,
+            title: 'New Department Document',
+            body: title.trim() || selectedFile.name,
+            url: '/?tab=documents',
+            notificationType: 'document',
+          });
+        }
+      }
+
+      setUploadOpen(false);
+      await loadDocuments();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to save document.');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleTogglePin = async (doc: DocumentRecord) => {
+    if (!isAdmin) return;
+    await supabase.from('documents').update({ is_pinned: !doc.is_pinned }).eq('id', doc.id);
+    await loadDocuments();
+  };
+
+  const handleTogglePublish = async (doc: DocumentRecord) => {
+    if (!isAdmin) return;
+    await supabase.from('documents').update({ is_published: !doc.is_published }).eq('id', doc.id);
+    await loadDocuments();
+  };
+
+  const handleDeleteDocument = async (doc: DocumentRecord) => {
+    if (!isAdmin) return;
+    await supabase.storage.from('documents').remove([doc.storage_path]);
+    await supabase.from('documents').delete().eq('id', doc.id);
+    await supabase.from('audit_logs').insert({
+      actor_id: currentUser.id,
+      action: 'document_deleted',
+      target_type: 'document',
+      target_id: doc.id,
+      details: { title: doc.title },
+    });
+    await loadDocuments();
+  };
+
+  const filteredDocs = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return documents.filter((d) => {
+      if (!isAdmin && !d.is_published) return false;
+      if (categoryFilter !== 'all' && d.category_id !== categoryFilter) return false;
+
+      const ext = (d.original_file_name.split('.').pop() || '').toLowerCase();
+      if (formatFilter === 'pdf' && ext !== 'pdf') return false;
+      if (formatFilter === 'doc' && !['doc', 'docx'].includes(ext)) return false;
+      if (formatFilter === 'ppt' && !['ppt', 'pptx'].includes(ext)) return false;
+      if (formatFilter === 'xls' && !['xls', 'xlsx'].includes(ext)) return false;
+      if (formatFilter === 'image' && !['png', 'jpg', 'jpeg'].includes(ext)) return false;
+
+      if (!q) return true;
+      return (
+        d.title.toLowerCase().includes(q) ||
+        d.description.toLowerCase().includes(q) ||
+        d.original_file_name.toLowerCase().includes(q)
+      );
+    });
+  }, [documents, isAdmin, categoryFilter, formatFilter, search]);
+
+  const pinnedDocs = useMemo(() => filteredDocs.filter((d) => d.is_pinned), [filteredDocs]);
+  const regularDocs = useMemo(() => filteredDocs.filter((d) => !d.is_pinned), [filteredDocs]);
+
+  const getFormatBadge = (fileName: string) => {
+    const ext = (fileName.split('.').pop() || 'FILE').toUpperCase();
+    if (ext === 'PDF') return { label: 'PDF', bg: 'bg-red-600 text-white', Icon: FileText };
+    if (ext === 'DOC' || ext === 'DOCX') return { label: 'DOC', bg: 'bg-[#0B2348] text-white', Icon: FileText };
+    if (ext === 'PPT' || ext === 'PPTX') return { label: 'PPT', bg: 'bg-amber-600 text-white', Icon: FileText };
+    if (ext === 'XLS' || ext === 'XLSX') return { label: 'XLS', bg: 'bg-[#087A45] text-white', Icon: FileSpreadsheet };
+    return { label: ext.slice(0, 4), bg: 'bg-slate-700 text-white', Icon: ImageIcon };
+  };
+
+  return (
+    <div className="h-full overflow-y-auto bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
+      <div className="max-w-4xl mx-auto space-y-5">
+        {/* Header */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-bold text-[#0B2348] dark:text-white">Department Documents</h2>
+            <p className="text-xs text-slate-500">
+              Official Computer Science ND 2 handouts, syllabus, past questions, and notices
+            </p>
+          </div>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => openUploadModal()}
+              className="min-h-[42px] px-4 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
+            >
+              <Upload className="w-4 h-4" /> Upload Document
+            </button>
+          )}
+        </div>
+
+        {/* Search & Filters */}
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search documents by title, course code, or filename..."
+                className="w-full min-h-[42px] pl-9 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+              />
+            </div>
+            <select
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-xs font-medium text-slate-800 dark:text-slate-200"
+            >
+              <option value="all">All Categories</option>
+              {categories.map((cat) => (
+                <option key={cat.id} value={cat.id}>
+                  {cat.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                ['all', 'All'],
+                ['pdf', 'PDF'],
+                ['doc', 'DOC'],
+                ['ppt', 'PPT'],
+                ['xls', 'XLS'],
+                ['image', 'Images'],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setFormatFilter(key)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  formatFilter === key
+                    ? 'bg-[#0B2348] text-white'
+                    : 'bg-[#F4F6F8] dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {errorMsg && (
+          <div className="rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 px-4 py-3 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+            <button type="button" onClick={() => setErrorMsg(null)} className="cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Pinned Documents */}
+        {pinnedDocs.length > 0 && (
+          <div className="space-y-2.5">
+            <h3 className="text-xs font-bold text-[#0B2348] dark:text-slate-300 flex items-center gap-1.5">
+              <Pin className="w-3.5 h-3.5 text-[#087A45]" /> Pinned Important Documents
+            </h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {pinnedDocs.map((doc) => {
+                const badge = getFormatBadge(doc.original_file_name);
+                return (
+                  <div
+                    key={doc.id}
+                    className="rounded-2xl bg-white dark:bg-slate-900 border border-[#087A45]/30 p-4 flex items-start gap-3"
+                  >
+                    <div className={`w-11 h-12 rounded-xl ${badge.bg} flex items-center justify-center text-xs font-bold shrink-0`}>
+                      {badge.label}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">{doc.title}</p>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        {formatFileSize(doc.file_size_bytes)} · {formatTimeShort(doc.created_at)}
+                        {!doc.is_published && ' · Unpublished'}
+                      </p>
+                      {doc.description && (
+                        <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 line-clamp-2">
+                          {doc.description}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={downloadingId === doc.id}
+                        onClick={() => void handleOpenOrDownload(doc)}
+                        aria-label={`Download ${doc.title}`}
+                        className="p-2.5 rounded-xl bg-[#E6F4EC] text-[#087A45] hover:bg-[#d1ebd9] cursor-pointer"
+                      >
+                        <Download className={`w-4 h-4 ${downloadingId === doc.id ? 'animate-bounce' : ''}`} />
+                      </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => void handleTogglePin(doc)}
+                          aria-label="Unpin document"
+                          className="p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <PinOff className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* All Documents List */}
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+          {loading ? (
+            <div className="p-8 text-center text-xs text-slate-500">Loading documents...</div>
+          ) : regularDocs.length === 0 && pinnedDocs.length === 0 ? (
+            <div className="p-10 text-center">
+              <FileText className="w-10 h-10 text-slate-300 mx-auto mb-2" />
+              <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">No documents found</p>
+              <p className="text-xs text-slate-500 mt-1">
+                {isAdmin
+                  ? 'Upload the first ND 2 lecture note, syllabus, or notice using Upload Document.'
+                  : 'Published department documents will appear here immediately.'}
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800">
+              {regularDocs.map((doc) => {
+                const badge = getFormatBadge(doc.original_file_name);
+                return (
+                  <div key={doc.id} className="p-4 flex items-center gap-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/50">
+                    <div className={`w-11 h-12 rounded-xl ${badge.bg} flex items-center justify-center text-xs font-bold shrink-0`}>
+                      {badge.label}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2">
+                        <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">{doc.title}</p>
+                        {!doc.is_published && (
+                          <span className="text-[11px] font-semibold text-amber-600">Draft</span>
+                        )}
+                      </div>
+                      {doc.description && (
+                        <p className="text-xs text-slate-600 dark:text-slate-400 truncate mt-0.5">
+                          {doc.description}
+                        </p>
+                      )}
+                      <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                        {doc.category?.name || 'General'} · {formatFileSize(doc.file_size_bytes)} ·{' '}
+                        {formatTimeShort(doc.created_at)} · {doc.uploader?.full_name || 'Admin'} ·{' '}
+                        {doc.download_count} downloads
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={downloadingId === doc.id}
+                        onClick={() => void handleOpenOrDownload(doc)}
+                        aria-label={`Download ${doc.title}`}
+                        className="min-w-[40px] min-h-[40px] px-3 rounded-xl bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-emerald-400 hover:bg-[#d1ebd9] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span className="hidden sm:inline">
+                          {downloadingId === doc.id ? 'Opening...' : 'Download'}
+                        </span>
+                      </button>
+
+                      {isAdmin && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleTogglePin(doc)}
+                            title="Pin document"
+                            className="p-2 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                          >
+                            <Pin className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleTogglePublish(doc)}
+                            title={doc.is_published ? 'Unpublish' : 'Publish'}
+                            className="p-2 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                          >
+                            {doc.is_published ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openUploadModal(doc)}
+                            title="Edit metadata"
+                            className="p-2 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                          >
+                            <Edit3 className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteDocument(doc)}
+                            title="Delete document"
+                            className="p-2 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Admin Upload / Edit Document Modal */}
+      {uploadOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
+          <form
+            onSubmit={handleSubmitDocument}
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-[#0B2348] dark:text-white">
+                {editingDoc ? 'Edit Document' : 'Upload Department Document'}
+              </h3>
+              <button type="button" onClick={() => setUploadOpen(false)} className="cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {!editingDoc && (
+              <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-2xl p-5 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 text-center">
+                <Plus className="w-7 h-7 text-[#087A45] mb-1.5" />
+                <span className="text-xs font-semibold text-[#0B2348] dark:text-white">
+                  {selectedFile ? `${selectedFile.name} (${formatFileSize(selectedFile.size)})` : 'Select PDF, Word, PowerPoint, Excel, or Image'}
+                </span>
+                <input
+                  type="file"
+                  accept={getAllowedDocumentExtensions().join(',')}
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] || null;
+                    setSelectedFile(f);
+                    if (f && !title) setTitle(f.name.replace(/\.[^.]+$/, ''));
+                  }}
+                />
+              </label>
+            )}
+
+            <div>
+              <label className="block text-xs font-semibold mb-1">Document Title *</label>
+              <input
+                type="text"
+                required
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="e.g. COM 211 Data Structures Lecture Notes"
+                className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold mb-1">Description</label>
+              <textarea
+                rows={2}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Brief details for ND 2 students..."
+                className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold mb-1">Category</label>
+              <select
+                value={categoryId}
+                onChange={(e) => setCategoryId(e.target.value)}
+                className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+              >
+                <option value="">General</option>
+                {categories.map((cat) => (
+                  <option key={cat.id} value={cat.id}>
+                    {cat.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex flex-col gap-2 text-xs">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" checked={isPinned} onChange={(e) => setIsPinned(e.target.checked)} />
+                Pin as important document
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" checked={isPublished} onChange={(e) => setIsPublished(e.target.checked)} />
+                Publish immediately to all active students
+              </label>
+            </div>
+
+            <button
+              type="submit"
+              disabled={uploading}
+              className="w-full min-h-[44px] rounded-xl bg-[#087A45] text-white text-sm font-semibold cursor-pointer"
+            >
+              {uploading ? 'Uploading...' : editingDoc ? 'Save Changes' : 'Publish Document'}
+            </button>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

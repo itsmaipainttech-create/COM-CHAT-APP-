@@ -1,0 +1,6 @@
+{
+  "name": "ZACAST CS CONNECT",
+  "description": "Official communication platform for the Computer Science Department, ND 2, Zamfara College of Arts, Science and Technology (ZACAST).",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

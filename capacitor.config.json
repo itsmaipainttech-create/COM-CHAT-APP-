@@ -1,0 +1,18 @@
+{
+  "appId": "ng.edu.zacast.csconnect",
+  "appName": "ZACAST CS CONNECT",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 600,
+      "backgroundColor": "#FFFFFF",
+      "showSpinner": false
+    },
+    "PushNotifications": {
+      "presentationOptions": ["badge", "sound", "alert"]
+    }
+  }
+}

@@ -1,0 +1,193 @@
+import { createClient } from '@supabase/supabase-js';
+import type { AppRole } from '../types/database';
+
+export const SUPABASE_URL =
+  import.meta.env.VITE_SUPABASE_URL || 'https://oprqtnzmufyhibapolxr.supabase.co';
+
+export const SUPABASE_PUBLISHABLE_KEY =
+  import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY || 'sb_publishable_o-xCBLbCx0GWF7UVMczi1A_2ogBsMvq';
+
+export const VAPID_PUBLIC_KEY = import.meta.env.VITE_VAPID_PUBLIC_KEY || '';
+
+export const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+  auth: {
+    persistSession: true,
+    autoRefreshToken: true,
+    detectSessionInUrl: true,
+    storageKey: 'zacast-cs-connect-auth',
+  },
+  realtime: {
+    params: {
+      eventsPerSecond: 10,
+    },
+  },
+});
+
+export function normalizeAdmissionNumber(raw: string): string {
+  return raw.trim().replace(/\s+/g, '').toLowerCase();
+}
+
+export function admissionToAuthEmail(admissionNumber: string): string {
+  const safe = normalizeAdmissionNumber(admissionNumber).replace(/[^a-z0-9._-]/g, '-');
+  return `${safe}@students.zacast.edu.ng`;
+}
+
+export function validateRegistrationFields(input: {
+  fullName: string;
+  admissionNumber: string;
+  phoneNumber: string;
+  password: string;
+  email?: string;
+}): { valid: boolean; errors: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  if (input.fullName.trim().length < 3) {
+    errors.fullName = 'Enter your full name (at least 3 characters).';
+  }
+  const adm = normalizeAdmissionNumber(input.admissionNumber);
+  if (adm.length < 4) {
+    errors.admissionNumber = 'Enter a valid ZACAST admission number.';
+  }
+  const digits = input.phoneNumber.replace(/\D/g, '');
+  if (digits.length < 10 || digits.length > 15) {
+    errors.phoneNumber = 'Enter a valid phone number (10–15 digits).';
+  }
+  if (input.password.length < 8) {
+    errors.password = 'Password must be at least 8 characters long.';
+  }
+  if (input.email && input.email.trim().length > 0 && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.email.trim())) {
+    errors.email = 'Enter a valid recovery email address.';
+  }
+  return { valid: Object.keys(errors).length === 0, errors };
+}
+
+export async function resolveLoginIdentity(identifier: string): Promise<{
+  ok: boolean;
+  email?: string;
+  account_status?: string;
+  ambiguous?: boolean;
+  error?: string;
+}> {
+  const cleaned = identifier.trim();
+  if (cleaned.length < 2) {
+    return { ok: false, error: 'Enter your admission number or full name.' };
+  }
+
+  // Try trusted backend endpoint first (proxies Edge Function / server admin)
+  try {
+    const res = await fetch('/api/auth/resolve-identity', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: cleaned }),
+    });
+    if (res.ok || res.status === 404 || res.status === 409 || res.status === 429) {
+      const json = await res.json();
+      if (json && typeof json.ok === 'boolean') return json;
+    }
+  } catch {
+    // Fallback below if running purely static PWA without local Express server
+  }
+
+  // Try direct Supabase Edge Function
+  try {
+    const { data, error } = await supabase.functions.invoke('resolve-login-identity', {
+      body: { identifier: cleaned },
+    });
+    if (!error && data && typeof data.ok === 'boolean') {
+      return data;
+    }
+  } catch {
+    // Fallback to SECURITY DEFINER RPC
+  }
+
+  const { data: rpcData, error: rpcError } = await supabase.rpc('resolve_login_handle', {
+    p_identifier: cleaned,
+  });
+  if (rpcError) {
+    return {
+      ok: false,
+      error: 'Unable to reach identity lookup service. Ensure Supabase SQL migrations 001 & 002 are applied.',
+    };
+  }
+  return rpcData;
+}
+
+export function getHighestRole(roles: AppRole[]): AppRole {
+  if (roles.includes('super_admin')) return 'super_admin';
+  if (roles.includes('admin')) return 'admin';
+  return 'user';
+}
+
+export function getRoleDisplayLabel(globalRole: AppRole, groupRole?: 'leader' | 'member' | null): string {
+  if (globalRole === 'super_admin') return 'Super Admin';
+  if (globalRole === 'admin') return 'Admin';
+  if (groupRole === 'leader') return 'Group Leader';
+  return 'Member';
+}
+
+export function formatFileSize(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let idx = 0;
+  let value = bytes;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx++;
+  }
+  return `${value >= 10 || idx === 0 ? Math.round(value) : value.toFixed(1)} ${units[idx]}`;
+}
+
+export function formatTimeShort(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const isToday = d.toDateString() === now.toDateString();
+  if (isToday) {
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  const diffDays = Math.floor((now.getTime() - d.getTime()) / (1000 * 60 * 60 * 24));
+  if (diffDays < 7) {
+    return d.toLocaleDateString([], { weekday: 'short' });
+  }
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+export function getAllowedDocumentExtensions(): string[] {
+  return ['.pdf', '.doc', '.docx', '.ppt', '.pptx', '.xls', '.xlsx', '.png', '.jpg', '.jpeg'];
+}
+
+export function isAllowedDocumentFile(file: File): boolean {
+  const allowedMimes = new Set([
+    'application/pdf',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.ms-powerpoint',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'image/jpeg',
+    'image/png',
+  ]);
+  const ext = '.' + (file.name.split('.').pop()?.toLowerCase() || '');
+  return (allowedMimes.has(file.type) || getAllowedDocumentExtensions().includes(ext)) && file.size <= 104_857_600;
+}
+
+export function isAllowedChatFile(file: File): boolean {
+  return file.size <= 52_428_800; // 50 MB matching storage bucket limit
+}
+
+export async function triggerRemotePush(params: {
+  recipientIds: string[];
+  title: string;
+  body: string;
+  url?: string;
+  notificationType?: string;
+  tag?: string;
+}): Promise<void> {
+  if (params.recipientIds.length === 0) return;
+  try {
+    await supabase.functions.invoke('send-push', { body: params });
+  } catch {
+    // Non-blocking: push Edge Function may not have VAPID/FCM secrets configured yet
+  }
+}

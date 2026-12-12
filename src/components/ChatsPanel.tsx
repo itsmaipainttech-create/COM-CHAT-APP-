@@ -1,0 +1,282 @@
+import React, { useMemo, useState } from 'react';
+import { MessageSquarePlus, Pin, Search, Users, X, Archive } from 'lucide-react';
+import { formatTimeShort, supabase } from '../lib/supabase';
+import type { ConversationSummary, Profile } from '../types/database';
+import { Avatar } from './Avatar';
+
+interface ChatsPanelProps {
+  conversations: ConversationSummary[];
+  selectedConversationId: string | null;
+  currentUser: Profile;
+  allProfiles: Profile[];
+  loading: boolean;
+  onSelectConversation: (conv: ConversationSummary) => void;
+  onRefresh: () => void;
+}
+
+export const ChatsPanel: React.FC<ChatsPanelProps> = ({
+  conversations,
+  selectedConversationId,
+  currentUser,
+  allProfiles,
+  loading,
+  onSelectConversation,
+  onRefresh,
+}) => {
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState<'all' | 'unread' | 'archived'>('all');
+  const [newChatOpen, setNewChatOpen] = useState(false);
+  const [userSearch, setUserSearch] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const filteredConversations = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return conversations
+      .filter((c) => {
+        const isArchived = Boolean(c.member_state?.is_archived);
+        if (filter === 'archived') return isArchived;
+        if (isArchived) return false;
+        if (filter === 'unread' && c.unread_count === 0) return false;
+        if (!q) return true;
+        const title =
+          c.conversation_type === 'group'
+            ? c.group?.name || c.title || ''
+            : c.other_user?.full_name || '';
+        const adm = c.other_user?.admission_number || '';
+        return title.toLowerCase().includes(q) || adm.toLowerCase().includes(q);
+      })
+      .sort((a, b) => {
+        const aPin = a.member_state?.is_pinned ? 1 : 0;
+        const bPin = b.member_state?.is_pinned ? 1 : 0;
+        if (aPin !== bPin) return bPin - aPin;
+        const aTime = new Date(a.last_message_at || a.created_at).getTime();
+        const bTime = new Date(b.last_message_at || b.created_at).getTime();
+        return bTime - aTime;
+      });
+  }, [conversations, search, filter]);
+
+  const directoryUsers = useMemo(() => {
+    const q = userSearch.trim().toLowerCase();
+    return allProfiles.filter((p) => {
+      if (p.id === currentUser.id) return false;
+      if (!q) return true;
+      return (
+        p.full_name.toLowerCase().includes(q) ||
+        p.admission_number.toLowerCase().includes(q)
+      );
+    });
+  }, [allProfiles, currentUser.id, userSearch]);
+
+  const handleStartDirectChat = async (targetUser: Profile) => {
+    setCreating(true);
+    setErrorMsg(null);
+    try {
+      const { data: convId, error } = await supabase.rpc('get_or_create_direct_conversation', {
+        p_other_user_id: targetUser.id,
+      });
+      if (error) throw error;
+
+      setNewChatOpen(false);
+      onRefresh();
+      const existing = conversations.find((c) => c.id === convId);
+      if (existing) {
+        onSelectConversation(existing);
+      } else {
+        onSelectConversation({
+          id: convId,
+          conversation_type: 'direct',
+          title: null,
+          avatar_url: null,
+          last_message_id: null,
+          last_message_at: null,
+          created_at: new Date().toISOString(),
+          other_user: targetUser,
+          unread_count: 0,
+        });
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to open chat.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col h-full bg-white dark:bg-slate-900">
+      {/* Search + New Chat */}
+      <div className="p-3 border-b border-slate-100 dark:border-slate-800 space-y-2.5">
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search chats or admission no..."
+              className="w-full min-h-[40px] pl-9 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => setNewChatOpen(true)}
+            aria-label="New private chat"
+            className="min-h-[40px] px-3 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <MessageSquarePlus className="w-4 h-4" />
+            <span>New</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1 p-1 rounded-lg bg-[#F4F6F8] dark:bg-slate-800">
+          {(['all', 'unread', 'archived'] as const).map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => setFilter(tab)}
+              className={`flex-1 py-1.5 rounded-md text-xs font-semibold capitalize transition-colors cursor-pointer ${
+                filter === tab
+                  ? 'bg-white dark:bg-slate-900 text-[#0B2348] dark:text-white shadow-2xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              {tab}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Chat List */}
+      <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+        {loading ? (
+          <div className="p-6 text-center text-xs text-slate-500">Loading conversations...</div>
+        ) : filteredConversations.length === 0 ? (
+          <div className="p-8 text-center">
+            <Users className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-2" />
+            <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">
+              {filter === 'archived' ? 'No archived chats' : 'No conversations yet'}
+            </p>
+            <p className="mt-1 text-xs text-slate-500">
+              Tap New to message a classmate by name or admission number.
+            </p>
+          </div>
+        ) : (
+          filteredConversations.map((conv) => {
+            const isGroup = conv.conversation_type === 'group';
+            const title = isGroup
+              ? conv.group?.name || conv.title || 'Group Chat'
+              : conv.other_user?.full_name || 'Student';
+            const avatar = isGroup ? conv.group?.avatar_url : conv.other_user?.avatar_url;
+            const active = selectedConversationId === conv.id;
+            const preview = conv.last_message
+              ? conv.last_message.is_deleted_for_everyone
+                ? 'Message deleted'
+                : conv.last_message.body || `[${conv.last_message.message_type}]`
+              : 'Tap to start chatting';
+
+            return (
+              <button
+                key={conv.id}
+                type="button"
+                onClick={() => onSelectConversation(conv)}
+                className={`w-full px-3.5 py-3 flex items-center gap-3 text-left transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-[#E6F4EC] dark:bg-emerald-950/35'
+                    : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <Avatar
+                  src={avatar}
+                  name={title}
+                  size="md"
+                  isOnline={conv.other_user?.is_online}
+                  showOnline={!isGroup}
+                />
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-[#0B2348] dark:text-white truncate">
+                      {title}
+                    </span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">
+                      {formatTimeShort(conv.last_message_at || conv.created_at)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 mt-0.5">
+                    <p className="text-xs text-slate-600 dark:text-slate-400 truncate">{preview}</p>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {conv.member_state?.is_pinned && (
+                        <Pin className="w-3 h-3 text-slate-400" aria-label="Pinned" />
+                      )}
+                      {conv.member_state?.is_archived && (
+                        <Archive className="w-3 h-3 text-slate-400" aria-label="Archived" />
+                      )}
+                      {conv.unread_count > 0 && (
+                        <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#087A45] text-white text-[11px] font-bold flex items-center justify-center tabular-nums">
+                          {conv.unread_count}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </button>
+            );
+          })
+        )}
+      </div>
+
+      {/* New Private Chat Directory Modal */}
+      {newChatOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl overflow-hidden flex flex-col max-h-[82vh]">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 dark:border-slate-800">
+              <h3 className="text-base font-bold text-[#0B2348] dark:text-white">Start Private Chat</h3>
+              <button
+                type="button"
+                onClick={() => setNewChatOpen(false)}
+                className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-3 border-b border-slate-100 dark:border-slate-800">
+              <input
+                type="text"
+                value={userSearch}
+                onChange={(e) => setUserSearch(e.target.value)}
+                placeholder="Search by full name or admission number..."
+                autoFocus
+                className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+              />
+              {errorMsg && <p className="mt-2 text-xs text-red-600">{errorMsg}</p>}
+            </div>
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+              {directoryUsers.length === 0 ? (
+                <p className="p-6 text-center text-xs text-slate-500">No active users found.</p>
+              ) : (
+                directoryUsers.map((u) => (
+                  <button
+                    key={u.id}
+                    type="button"
+                    disabled={creating}
+                    onClick={() => void handleStartDirectChat(u)}
+                    className="w-full px-4 py-3 flex items-center gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Avatar src={u.avatar_url} name={u.full_name} size="sm" isOnline={u.is_online} showOnline />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold text-[#0B2348] dark:text-white truncate">
+                        {u.full_name}
+                      </p>
+                      <p className="text-xs text-slate-500 font-mono truncate">
+                        {u.admission_number} · {u.programme_level || 'ND 2'}
+                      </p>
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
