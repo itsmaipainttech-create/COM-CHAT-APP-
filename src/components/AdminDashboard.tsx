@@ -42,8 +42,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const [
       { data: profileRows },
       { data: roleRows },
-      { data: groupCount },
-      { data: docCount },
+      { count: activeGroupCount },
+      { count: docCount },
       { data: reportRows },
       { data: settingRow },
       { data: logs },
@@ -77,8 +77,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setStats({
       totalUsers: combined.length,
       pending: combined.filter((u) => u.account_status === 'pending').length,
-      groups: groupCount ? 0 : (await supabase.from('groups').select('id', { count: 'exact', head: true })).count || 0,
-      docs: docCount ? 0 : (await supabase.from('documents').select('id', { count: 'exact', head: true })).count || 0,
+      groups: activeGroupCount ?? 0,
+      docs: docCount ?? 0,
       openReports: (reportRows || []).filter((r) => r.report_status === 'open').length,
     });
   }, []);
@@ -88,7 +88,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [loadAdminData]);
 
   const setAccountStatus = async (userId: string, status: AccountStatus) => {
-    await supabase.from('profiles').update({ account_status: status }).eq('id', userId);
+    const { error } = await supabase.from('profiles').update({ account_status: status }).eq('id', userId);
+    if (error) {
+      setFeedback(error.message);
+      return;
+    }
     await supabase.from('audit_logs').insert({
       actor_id: currentUser.id,
       action: `account_status_${status}`,
@@ -103,12 +107,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const toggleAdminRole = async (target: UserWithRoles) => {
     if (!isSuperAdmin) return;
     const currentlyAdmin = target.roles.includes('admin');
-    if (currentlyAdmin) {
-      await supabase.from('user_roles').delete().eq('user_id', target.id).eq('role', 'admin');
-    } else {
-      await supabase
-        .from('user_roles')
-        .upsert({ user_id: target.id, role: 'admin', granted_by: currentUser.id }, { onConflict: 'user_id,role' });
+    const { error } = currentlyAdmin
+      ? await supabase.from('user_roles').delete().eq('user_id', target.id).eq('role', 'admin')
+      : await supabase
+          .from('user_roles')
+          .upsert({ user_id: target.id, role: 'admin', granted_by: currentUser.id }, { onConflict: 'user_id,role' });
+    if (error) {
+      setFeedback(error.message);
+      return;
     }
     await supabase.from('audit_logs').insert({
       actor_id: currentUser.id,
@@ -122,11 +128,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const toggleApprovalSetting = async () => {
     const next = !requireApproval;
-    await supabase.from('app_settings').upsert({
+    const { error } = await supabase.from('app_settings').upsert({
       setting_key: 'registration',
       setting_value: { require_admin_approval: next, allow_new_registrations: true },
       updated_by: currentUser.id,
     });
+    if (error) {
+      setFeedback(error.message);
+      return;
+    }
     await supabase.from('audit_logs').insert({
       actor_id: currentUser.id,
       action: next ? 'enabled_registration_approval' : 'disabled_registration_approval',
@@ -137,10 +147,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const resolveReport = async (reportId: string, status: 'resolved' | 'dismissed') => {
-    await supabase
+    const { error } = await supabase
       .from('reports')
       .update({ report_status: status, reviewed_by: currentUser.id, reviewed_at: new Date().toISOString() })
       .eq('id', reportId);
+    if (error) {
+      setFeedback(error.message);
+      return;
+    }
     await loadAdminData();
   };
 
@@ -151,7 +165,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   });
 
   return (
-    <div className="h-full overflow-y-auto bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
+    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
       <div className="max-w-5xl mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>

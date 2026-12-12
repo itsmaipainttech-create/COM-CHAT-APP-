@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { MessageSquarePlus, Pin, Search, Users, X, Archive } from 'lucide-react';
 import { formatTimeShort, supabase } from '../lib/supabase';
+import { formatMessagePreview } from '../lib/pollCodec';
 import type { ConversationSummary, Profile } from '../types/database';
 import { Avatar } from './Avatar';
 
@@ -104,18 +105,18 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
   };
 
   return (
-    <div className="flex flex-col h-full bg-white dark:bg-slate-900">
+    <div className="flex flex-col h-full w-full max-w-full overflow-hidden bg-white dark:bg-slate-900">
       {/* Search + New Chat */}
       <div className="p-3 border-b border-slate-100 dark:border-slate-800 space-y-2.5">
-        <div className="flex items-center gap-2">
-          <div className="relative flex-1">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="relative flex-1 min-w-0">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search chats or admission no..."
-              className="w-full min-h-[40px] pl-9 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+              className="w-full min-w-0 min-h-[40px] pl-9 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
             />
           </div>
           <button
@@ -148,7 +149,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
       </div>
 
       {/* Chat List */}
-      <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+      <div className="flex-1 overflow-y-auto scroll-smooth-touch divide-y divide-slate-100 dark:divide-slate-800">
         {loading ? (
           <div className="p-6 text-center text-xs text-slate-500">Loading conversations...</div>
         ) : filteredConversations.length === 0 ? (
@@ -172,7 +173,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
             const preview = conv.last_message
               ? conv.last_message.is_deleted_for_everyone
                 ? 'Message deleted'
-                : conv.last_message.body || `[${conv.last_message.message_type}]`
+                : formatMessagePreview(conv.last_message.body, conv.last_message.message_type)
               : 'Tap to start chatting';
 
             return (
@@ -264,7 +265,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
               />
               {errorMsg && <p className="mt-2 text-xs text-red-600">{errorMsg}</p>}
             </div>
-            <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+            <div className="flex-1 overflow-y-auto scroll-smooth-touch divide-y divide-slate-100 dark:divide-slate-800">
               {directoryUsers.length === 0 ? (
                 <p className="p-6 text-center text-xs text-slate-500">No active users found.</p>
               ) : (

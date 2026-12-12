@@ -31,6 +31,15 @@ import {
   getCachedSignedUrl,
   setCachedSignedUrl,
 } from '../lib/mediaSpeed';
+import {
+  encodePollPayload,
+  extractPollResults,
+  formatMessagePreview,
+  makePollReactionKey,
+  parsePollPayload,
+} from '../lib/pollCodec';
+import { EMOJI_CATEGORIES } from '../lib/emojiCatalog';
+import { formatStatusExpiryRemaining, isStatusActive } from '../components/StatusPanel';
 
 describe('ZACAST CS CONNECT Core Functionality', () => {
   beforeEach(() => {
@@ -205,6 +214,73 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
 
       expect(await compressImageForFastUpload(pdf)).toBe(pdf);
       expect(await compressImageForFastUpload(smallImg)).toBe(smallImg);
+    });
+  });
+
+  describe('WhatsApp-style Polls, Emoji Catalog, and 24h Status Expiration', () => {
+    it('encodes, parses, previews, and tallies votes accurately', () => {
+      const encoded = encodePollPayload({
+        question: 'When should we hold COM 211 tutorial?',
+        options: ['Monday 10am', 'Wednesday 2pm', '  '],
+        allowMultiple: false,
+      });
+
+      const parsed = parsePollPayload(encoded);
+      expect(parsed).not.toBeNull();
+      expect(parsed?.question).toBe('When should we hold COM 211 tutorial?');
+      expect(parsed?.options).toHaveLength(2);
+      expect(parsed?.allowMultiple).toBe(false);
+      expect(formatMessagePreview(encoded)).toBe('📊 Poll: When should we hold COM 211 tutorial?');
+
+      const reactions = [
+        {
+          id: 'r1',
+          message_id: 'm1',
+          user_id: 'u1',
+          reaction: makePollReactionKey('opt1'),
+          created_at: '2026-12-12T10:00:00Z',
+        },
+        {
+          id: 'r2',
+          message_id: 'm1',
+          user_id: 'u2',
+          reaction: makePollReactionKey('opt2'),
+          created_at: '2026-12-12T10:01:00Z',
+        },
+        {
+          id: 'r3',
+          message_id: 'm1',
+          user_id: 'u1',
+          reaction: '👍',
+          created_at: '2026-12-12T10:02:00Z',
+        },
+      ];
+
+      const summary = extractPollResults(parsed!, reactions, 'u1');
+      expect(summary.uniqueVoterCount).toBe(2);
+      expect(summary.optionStats[0].count).toBe(1);
+      expect(summary.optionStats[0].percent).toBe(50);
+      expect(summary.optionStats[0].votedByMe).toBe(true);
+      expect(summary.optionStats[1].votedByMe).toBe(false);
+      expect(parsePollPayload('normal message')).toBeNull();
+    });
+
+    it('provides categorized emoji catalog with Smileys, Gestures, Hearts, Study & Tech, Symbols', () => {
+      expect(EMOJI_CATEGORIES.length).toBeGreaterThanOrEqual(5);
+      for (const cat of EMOJI_CATEGORIES) {
+        expect(cat.emojis.length).toBeGreaterThanOrEqual(16);
+      }
+    });
+
+    it('marks statuses inactive once 24 hours have elapsed', () => {
+      const baseNow = Date.UTC(2026, 11, 12, 12, 0, 0);
+      const activeExpiry = new Date(baseNow + 3 * 60 * 60 * 1000).toISOString();
+      const expiredAt = new Date(baseNow - 1000).toISOString();
+
+      expect(isStatusActive({ expires_at: activeExpiry }, baseNow)).toBe(true);
+      expect(isStatusActive({ expires_at: expiredAt }, baseNow)).toBe(false);
+      expect(formatStatusExpiryRemaining(activeExpiry, baseNow)).toBe('3h left');
+      expect(formatStatusExpiryRemaining(expiredAt, baseNow)).toBe('Expired');
     });
   });
 });

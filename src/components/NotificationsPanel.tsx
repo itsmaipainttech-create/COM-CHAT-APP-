@@ -68,18 +68,33 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
           setPushStatus('Android notification permission was denied.');
           return;
         }
+        await PushNotifications.removeAllListeners();
         await PushNotifications.addListener('registration', async (token) => {
-          await supabase.from('devices').upsert(
-            {
+          const { data: existingDev } = await supabase
+            .from('devices')
+            .select('id')
+            .eq('user_id', currentUser.id)
+            .eq('platform', 'android')
+            .maybeSingle();
+
+          if (existingDev?.id) {
+            await supabase
+              .from('devices')
+              .update({
+                push_token: token.value,
+                last_active_at: new Date().toISOString(),
+              })
+              .eq('id', existingDev.id);
+          } else {
+            await supabase.from('devices').insert({
               user_id: currentUser.id,
               device_name: 'Android Device',
               platform: 'android',
               app_type: 'native',
               push_token: token.value,
               last_active_at: new Date().toISOString(),
-            },
-            { onConflict: 'id' }
-          );
+            });
+          }
           setPushStatus('Android FCM push token registered.');
         });
         await PushNotifications.register();
@@ -155,10 +170,10 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
   const unreadCount = notifications.filter((n) => !n.is_read).length;
 
   return (
-    <div className="h-full overflow-y-auto bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
+    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
       <div className="max-w-3xl mx-auto space-y-5">
-        <div className="flex items-center justify-between gap-2">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
             <h2 className="text-lg font-bold text-[#0B2348] dark:text-white">
               Notifications {unreadCount > 0 ? `(${unreadCount})` : ''}
             </h2>

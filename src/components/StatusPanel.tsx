@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Eye, Plus, Trash2, VolumeX, X, Send, Image as ImageIcon } from 'lucide-react';
+import { Clock, Eye, Plus, Trash2, VolumeX, X, Send, Image as ImageIcon } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { formatTimeShort, supabase } from '../lib/supabase';
 import { batchSignStorageUrls, compressImageForFastUpload } from '../lib/mediaSpeed';
+import { QUICK_REACTION_EMOJIS } from '../lib/emojiCatalog';
 import type { Profile, StatusPrivacy, StatusRecord } from '../types/database';
 import { Avatar } from './Avatar';
 
@@ -13,10 +14,25 @@ interface StatusPanelProps {
 
 const BG_SWATCHES = ['#0B2348', '#087A45', '#1E293B', '#7C2D12', '#4C1D95'];
 
+export function isStatusActive(status: Pick<StatusRecord, 'expires_at'>, nowMs = Date.now()): boolean {
+  const expMs = new Date(status.expires_at).getTime();
+  return Number.isFinite(expMs) && expMs > nowMs;
+}
+
+export function formatStatusExpiryRemaining(expiresAt: string, nowMs = Date.now()): string {
+  const diffMs = new Date(expiresAt).getTime() - nowMs;
+  if (diffMs <= 0) return 'Expired';
+  const totalMinutes = Math.ceil(diffMs / 60000);
+  if (totalMinutes < 60) return `${totalMinutes}m left`;
+  const hours = Math.floor(totalMinutes / 60);
+  return `${hours}h left`;
+}
+
 export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfiles }) => {
   const [statuses, setStatuses] = useState<StatusRecord[]>([]);
   const [mutedIds, setMutedIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [createOpen, setCreateOpen] = useState(false);
   const [statusType, setStatusType] = useState<'text' | 'image' | 'video'>('text');
   const [textContent, setTextContent] = useState('');
@@ -32,9 +48,40 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
   const [activeViewer, setActiveViewer] = useState<StatusRecord | null>(null);
   const [viewersList, setViewersList] = useState<Array<{ viewer_id: string; viewed_at: string; profile?: Profile }>>([]);
 
+  const purgeOwnExpiredStatuses = useCallback(async () => {
+    try {
+      const nowIso = new Date().toISOString();
+      const { data: expiredOwn } = await supabase
+        .from('statuses')
+        .select('id, storage_path')
+        .eq('user_id', currentUser.id)
+        .lte('expires_at', nowIso);
+
+      if (!expiredOwn || expiredOwn.length === 0) return;
+
+      const mediaPaths = expiredOwn
+        .map((r) => r.storage_path)
+        .filter((p): p is string => Boolean(p));
+
+      if (mediaPaths.length > 0) {
+        await supabase.storage.from('status-media').remove(mediaPaths);
+      }
+
+      const expiredIds = expiredOwn.map((r) => r.id);
+      await supabase
+        .from('statuses')
+        .delete()
+        .in('id', expiredIds)
+        .eq('user_id', currentUser.id);
+    } catch {
+      // Non-blocking automatic cleanup
+    }
+  }, [currentUser.id]);
+
   const loadStatuses = useCallback(async () => {
     setLoading(true);
     try {
+      await purgeOwnExpiredStatuses();
       const nowIso = new Date().toISOString();
       const [{ data: statusRows, error }, { data: myViews }, { data: muteRows }] = await Promise.all([
         supabase
@@ -52,7 +99,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
       const mutedSet = new Set((muteRows || []).map((m) => m.muted_user_id));
       setMutedIds(mutedSet);
 
-      const rows = (statusRows || []) as StatusRecord[];
+      const rows = ((statusRows || []) as StatusRecord[]).filter((r) => isStatusActive(r));
       const storagePaths = rows.map((r) => r.storage_path).filter((p): p is string => Boolean(p));
       const urlMap = storagePaths.length > 0 ? await batchSignStorageUrls('status-media', storagePaths, 3600) : {};
 
@@ -68,11 +115,35 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
     } finally {
       setLoading(false);
     }
-  }, [currentUser.id]);
+  }, [currentUser.id, purgeOwnExpiredStatuses]);
 
   useEffect(() => {
     void loadStatuses();
   }, [loadStatuses]);
+
+  // Automatic 24-hour expiration ticker: strips expired statuses immediately without needing reload
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const currentNow = Date.now();
+      setNowMs(currentNow);
+    }, 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    const hasNewlyExpiredOwn = statuses.some(
+      (s) => s.user_id === currentUser.id && !isStatusActive(s, nowMs)
+    );
+    if (hasNewlyExpiredOwn) {
+      void purgeOwnExpiredStatuses();
+    }
+    if (statuses.some((s) => !isStatusActive(s, nowMs))) {
+      setStatuses((prev) => prev.filter((s) => isStatusActive(s, nowMs)));
+    }
+    if (activeViewer && !isStatusActive(activeViewer, nowMs)) {
+      setActiveViewer(null);
+    }
+  }, [nowMs, statuses, activeViewer, currentUser.id, purgeOwnExpiredStatuses]);
 
   const handleCreateStatus = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -169,72 +240,96 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
     await loadStatuses();
   };
 
-  const handleDeleteOwnStatus = async (statusId: string) => {
-    await supabase.from('statuses').delete().eq('id', statusId).eq('user_id', currentUser.id);
+  const handleDeleteOwnStatus = async (st: StatusRecord) => {
+    if (st.storage_path) {
+      await supabase.storage.from('status-media').remove([st.storage_path]);
+    }
+    await supabase.from('statuses').delete().eq('id', st.id).eq('user_id', currentUser.id);
     setActiveViewer(null);
     await loadStatuses();
   };
 
+  const activeStatuses = useMemo(
+    () => statuses.filter((s) => isStatusActive(s, nowMs)),
+    [statuses, nowMs]
+  );
+
   const myStatuses = useMemo(
-    () => statuses.filter((s) => s.user_id === currentUser.id),
-    [statuses, currentUser.id]
+    () => activeStatuses.filter((s) => s.user_id === currentUser.id),
+    [activeStatuses, currentUser.id]
   );
   const recentOthers = useMemo(
-    () => statuses.filter((s) => s.user_id !== currentUser.id && !mutedIds.has(s.user_id) && !s.viewed_by_me),
-    [statuses, currentUser.id, mutedIds]
+    () => activeStatuses.filter((s) => s.user_id !== currentUser.id && !mutedIds.has(s.user_id) && !s.viewed_by_me),
+    [activeStatuses, currentUser.id, mutedIds]
   );
   const viewedOthers = useMemo(
-    () => statuses.filter((s) => s.user_id !== currentUser.id && !mutedIds.has(s.user_id) && s.viewed_by_me),
-    [statuses, currentUser.id, mutedIds]
+    () => activeStatuses.filter((s) => s.user_id !== currentUser.id && !mutedIds.has(s.user_id) && s.viewed_by_me),
+    [activeStatuses, currentUser.id, mutedIds]
   );
 
   return (
-    <div className="h-full overflow-y-auto bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
+    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
       <div className="max-w-3xl mx-auto space-y-5">
-        <div className="flex items-center justify-between">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
             <h2 className="text-lg font-bold text-[#0B2348] dark:text-white">Status Updates</h2>
-            <p className="text-xs text-slate-500">Updates expire automatically after 24 hours</p>
+            <p className="text-xs text-slate-500">Updates are deleted automatically after 24 hours</p>
           </div>
           <button
             type="button"
             onClick={() => setCreateOpen(true)}
-            className="min-h-[42px] px-4 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            className="min-h-[42px] px-4 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
           >
             <Plus className="w-4 h-4" /> Add Status
           </button>
         </div>
 
         {errorMsg && (
-          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-4 py-2.5 text-xs flex items-center justify-between">
-            <span>{errorMsg}</span>
-            <button type="button" onClick={() => setErrorMsg(null)} className="cursor-pointer">
+          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-4 py-2.5 text-xs flex items-center justify-between gap-2">
+            <span className="break-words min-w-0">{errorMsg}</span>
+            <button type="button" onClick={() => setErrorMsg(null)} className="cursor-pointer shrink-0">
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
         )}
 
         {/* My Status */}
-        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4">
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <button
               type="button"
               onClick={() => (myStatuses[0] ? void openStatusViewer(myStatuses[0]) : setCreateOpen(true))}
-              className="flex items-center gap-3 text-left flex-1 cursor-pointer"
+              className="flex items-center gap-3 text-left flex-1 min-w-0 cursor-pointer"
             >
-              <div className={`p-0.5 rounded-full border-2 ${myStatuses.length > 0 ? 'border-[#087A45]' : 'border-slate-300 dark:border-slate-700'}`}>
+              <div className={`p-0.5 rounded-full border-2 shrink-0 ${myStatuses.length > 0 ? 'border-[#087A45]' : 'border-slate-300 dark:border-slate-700'}`}>
                 <Avatar src={currentUser.avatar_url} name={currentUser.full_name} size="md" />
               </div>
-              <div>
+              <div className="min-w-0">
                 <p className="text-sm font-bold text-[#0B2348] dark:text-white">My Status</p>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-500 truncate">
                   {myStatuses.length > 0
-                    ? `${myStatuses.length} active update · ${formatTimeShort(myStatuses[0].created_at)}`
+                    ? `${myStatuses.length} active · ${formatStatusExpiryRemaining(myStatuses[0].expires_at, nowMs)}`
                     : 'Tap to add a text, photo, or video status'}
                 </p>
               </div>
             </button>
           </div>
+
+          {myStatuses.length > 1 && (
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap gap-2">
+              {myStatuses.map((st, idx) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  onClick={() => void openStatusViewer(st)}
+                  className="px-2.5 py-1.5 rounded-lg bg-[#F4F6F8] dark:bg-slate-800 text-[11px] font-medium text-[#0B2348] dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Clock className="w-3 h-3 text-[#087A45]" />
+                  <span>Update {idx + 1} · {formatStatusExpiryRemaining(st.expires_at, nowMs)}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Recent Updates */}
@@ -262,7 +357,9 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
                     <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">
                       {st.profile?.full_name || 'Student'}
                     </p>
-                    <p className="text-xs text-slate-500">{formatTimeShort(st.created_at)}</p>
+                    <p className="text-xs text-slate-500">
+                      {formatTimeShort(st.created_at)} · {formatStatusExpiryRemaining(st.expires_at, nowMs)}
+                    </p>
                   </div>
                 </button>
               ))}
@@ -316,7 +413,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
               exit={{ opacity: 0, scale: 0.96, y: 10 }}
               transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               onSubmit={handleCreateStatus}
-              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto scroll-smooth-touch"
             >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-[#0B2348] dark:text-white">Post Status Update</h3>
@@ -451,10 +548,12 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
               />
               <div>
                 <p className="text-sm font-bold">{activeViewer.profile?.full_name || 'Student'}</p>
-                <p className="text-[11px] text-white/70">{formatTimeShort(activeViewer.created_at)}</p>
+                <p className="text-[11px] text-white/70">
+                  {formatTimeShort(activeViewer.created_at)} · {formatStatusExpiryRemaining(activeViewer.expires_at, nowMs)}
+                </p>
               </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 shrink-0">
               {activeViewer.user_id !== currentUser.id ? (
                 <button
                   type="button"
@@ -466,7 +565,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
               ) : (
                 <button
                   type="button"
-                  onClick={() => void handleDeleteOwnStatus(activeViewer.id)}
+                  onClick={() => void handleDeleteOwnStatus(activeViewer)}
                   className="p-2 rounded-full hover:bg-white/10 text-red-400 cursor-pointer"
                   aria-label="Delete status"
                 >
@@ -523,8 +622,8 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
                 </div>
               </div>
             ) : (
-              <div className="flex justify-center gap-3">
-                {['👍', '❤️', '😂', '🔥', '🙏'].map((em) => (
+              <div className="flex flex-wrap justify-center gap-2.5">
+                {QUICK_REACTION_EMOJIS.map((em) => (
                   <button
                     key={em}
                     type="button"

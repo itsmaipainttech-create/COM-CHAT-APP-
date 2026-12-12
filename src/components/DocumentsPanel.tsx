@@ -271,20 +271,32 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
 
   const handleTogglePin = async (doc: DocumentRecord) => {
     if (!isAdmin) return;
-    await supabase.from('documents').update({ is_pinned: !doc.is_pinned }).eq('id', doc.id);
+    const { error } = await supabase.from('documents').update({ is_pinned: !doc.is_pinned }).eq('id', doc.id);
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
     await loadDocuments();
   };
 
   const handleTogglePublish = async (doc: DocumentRecord) => {
     if (!isAdmin) return;
-    await supabase.from('documents').update({ is_published: !doc.is_published }).eq('id', doc.id);
+    const { error } = await supabase.from('documents').update({ is_published: !doc.is_published }).eq('id', doc.id);
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
     await loadDocuments();
   };
 
   const handleDeleteDocument = async (doc: DocumentRecord) => {
     if (!isAdmin) return;
     await supabase.storage.from('documents').remove([doc.storage_path]);
-    await supabase.from('documents').delete().eq('id', doc.id);
+    const { error } = await supabase.from('documents').delete().eq('id', doc.id);
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
     await supabase.from('audit_logs').insert({
       actor_id: currentUser.id,
       action: 'document_deleted',
@@ -330,7 +342,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
   };
 
   return (
-    <div className="h-full overflow-y-auto bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
+    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
       <div className="max-w-4xl mx-auto space-y-5">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -496,30 +508,32 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
               {regularDocs.map((doc) => {
                 const badge = getFormatBadge(doc.original_file_name);
                 return (
-                  <div key={doc.id} className="p-4 flex items-center gap-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/50">
-                    <div className={`w-11 h-12 rounded-xl ${badge.bg} flex items-center justify-center text-xs font-bold shrink-0`}>
-                      {badge.label}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">{doc.title}</p>
-                        {!doc.is_published && (
-                          <span className="text-[11px] font-semibold text-amber-600">Draft</span>
-                        )}
+                  <div key={doc.id} className="p-4 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/50">
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div className={`w-11 h-12 rounded-xl ${badge.bg} flex items-center justify-center text-xs font-bold shrink-0`}>
+                        {badge.label}
                       </div>
-                      {doc.description && (
-                        <p className="text-xs text-slate-600 dark:text-slate-400 truncate mt-0.5">
-                          {doc.description}
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">{doc.title}</p>
+                          {!doc.is_published && (
+                            <span className="text-[11px] font-semibold text-amber-600 shrink-0">Draft</span>
+                          )}
+                        </div>
+                        {doc.description && (
+                          <p className="text-xs text-slate-600 dark:text-slate-400 truncate mt-0.5">
+                            {doc.description}
+                          </p>
+                        )}
+                        <p className="text-[11px] text-slate-500 mt-1 tabular-nums break-words">
+                          {doc.category?.name || 'General'} · {formatFileSize(doc.file_size_bytes)} ·{' '}
+                          {formatTimeShort(doc.created_at)} · {doc.uploader?.full_name || 'Admin'} ·{' '}
+                          {doc.download_count} downloads
                         </p>
-                      )}
-                      <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
-                        {doc.category?.name || 'General'} · {formatFileSize(doc.file_size_bytes)} ·{' '}
-                        {formatTimeShort(doc.created_at)} · {doc.uploader?.full_name || 'Admin'} ·{' '}
-                        {doc.download_count} downloads
-                      </p>
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-1 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1 shrink-0 ml-auto">
                       <button
                         type="button"
                         disabled={downloadingId === doc.id}
@@ -594,7 +608,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
               exit={{ opacity: 0, scale: 0.96, y: 10 }}
               transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               onSubmit={handleSubmitDocument}
-              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto scroll-smooth-touch"
             >
               <div className="flex items-center justify-between">
                 <h3 className="text-base font-bold text-[#0B2348] dark:text-white">

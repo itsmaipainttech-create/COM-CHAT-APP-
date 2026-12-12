@@ -577,13 +577,13 @@ export default function App() {
       {!showSplash && gateView ? (
         gateView
       ) : !showSplash ? (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#F4F6F8] dark:bg-[#0B111A] text-[#0B2348] dark:text-slate-100">
+    <div className="h-[100dvh] w-full max-w-full flex flex-col overflow-hidden bg-[#F4F6F8] dark:bg-[#0B111A] text-[#0B2348] dark:text-slate-100">
       {/* Cached Offline Banner */}
       {!isOnline && viewCachedOffline && (
         <div className="bg-amber-600 text-white px-4 py-1.5 text-xs font-medium flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <WifiOff className="w-3.5 h-3.5 shrink-0" />
-            <span>Offline mode — showing cached chats. New text messages are queued until online.</span>
+            <span className="truncate">Offline mode — showing cached chats. New text messages are queued until online.</span>
           </div>
           <button
             type="button"
@@ -599,9 +599,9 @@ export default function App() {
       <header
         className={`${
           hideMobileChrome ? 'hidden lg:flex' : 'flex'
-        } items-center justify-between gap-4 px-4 h-14 bg-[#0B2348] text-white shrink-0 border-b border-white/10`}
+        } items-center justify-between gap-2 sm:gap-4 px-2.5 sm:px-4 h-14 w-full max-w-full bg-[#0B2348] text-white shrink-0 border-b border-white/10`}
       >
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
           <div className="w-8 h-8 rounded-lg bg-white p-0.5 flex items-center justify-center shrink-0">
             <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-full h-full object-contain" />
           </div>
@@ -610,7 +610,7 @@ export default function App() {
           </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           <div className="hidden sm:block">
             <PWAInstallButton compact />
           </div>
@@ -621,7 +621,7 @@ export default function App() {
               onClick={() => setIsAppLocked(true)}
               aria-label="Lock app"
               title="Lock App"
-              className="p-2 rounded-full hover:bg-white/10 min-w-[40px] min-h-[40px] flex items-center justify-center cursor-pointer transition-transform active:scale-95"
+              className="p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer transition-transform active:scale-95"
             >
               <Lock className="w-4 h-4" />
             </button>
@@ -634,7 +634,8 @@ export default function App() {
                 setActiveTab('admin');
                 setSelectedConvId(null);
               }}
-              className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+              aria-label="Admin Dashboard"
+              className={`min-h-[36px] px-2.5 sm:px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
                 activeTab === 'admin' ? 'bg-[#087A45] text-white' : 'bg-white/10 hover:bg-white/20 text-white'
               }`}
             >

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  Camera,
   Check,
   Copy,
   KeyRound,
@@ -16,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { getRoleDisplayLabel, supabase } from '../lib/supabase';
+import { compressImageForFastUpload } from '../lib/mediaSpeed';
 import type {
   AppRole,
   ConversationSummary,
@@ -68,6 +70,9 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
   const [addMemberId, setAddMemberId] = useState('');
   const [feedback, setFeedback] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [newAvatarFile, setNewAvatarFile] = useState<File | null>(null);
+  const [newAvatarPreview, setNewAvatarPreview] = useState<string | null>(null);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
 
   const isGlobalAdmin = globalRole === 'super_admin' || globalRole === 'admin';
 
@@ -140,16 +145,64 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
     selectedGroup && (isGlobalAdmin || selectedGroup.my_group_role === 'leader')
   );
 
+  const uploadGroupAvatar = async (rawFile: File, groupTag: string): Promise<string> => {
+    const file = await compressImageForFastUpload(rawFile);
+    const ext = file.name.split('.').pop() || 'jpg';
+    const path = `${currentUser.id}/groups/${groupTag}-${Date.now()}.${ext}`;
+    const { error: upErr } = await supabase.storage
+      .from('avatars')
+      .upload(path, file, { upsert: true, cacheControl: '3600' });
+    if (upErr) throw upErr;
+    const { data } = supabase.storage.from('avatars').getPublicUrl(path);
+    return data.publicUrl;
+  };
+
+  const handleUpdateGroupAvatar = async (group: GroupInfo, rawFile: File) => {
+    if (!canManageSelected) return;
+    setUploadingAvatar(true);
+    setFeedback(null);
+    try {
+      const publicUrl = await uploadGroupAvatar(rawFile, group.id);
+      const { error } = await supabase
+        .from('groups')
+        .update({ avatar_url: publicUrl })
+        .eq('id', group.id);
+      if (error) throw error;
+
+      if (group.conversation_id) {
+        await supabase
+          .from('conversations')
+          .update({ avatar_url: publicUrl })
+          .eq('id', group.conversation_id);
+      }
+
+      setSelectedGroup((prev) => (prev && prev.id === group.id ? { ...prev, avatar_url: publicUrl } : prev));
+      setGroups((prev) => prev.map((g) => (g.id === group.id ? { ...g, avatar_url: publicUrl } : g)));
+      setFeedback('Group profile picture updated.');
+      onRefresh();
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to update group picture.');
+    } finally {
+      setUploadingAvatar(false);
+    }
+  };
+
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isGlobalAdmin || !newName.trim()) return;
     setFeedback(null);
     try {
+      let avatarUrl: string | null = null;
+      if (newAvatarFile) {
+        avatarUrl = await uploadGroupAvatar(newAvatarFile, 'new');
+      }
+
       const { data: conv, error: convErr } = await supabase
         .from('conversations')
         .insert({
           conversation_type: 'group',
           title: newName.trim(),
+          avatar_url: avatarUrl,
           created_by: currentUser.id,
         })
         .select('id')
@@ -162,6 +215,7 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
           conversation_id: conv.id,
           name: newName.trim(),
           description: newDesc.trim(),
+          avatar_url: avatarUrl,
           created_by: currentUser.id,
           is_announcement_group: newAnnouncementOnly,
           join_approval_required: newApprovalRequired,
@@ -187,6 +241,9 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
       setCreateOpen(false);
       setNewName('');
       setNewDesc('');
+      if (newAvatarPreview) URL.revokeObjectURL(newAvatarPreview);
+      setNewAvatarFile(null);
+      setNewAvatarPreview(null);
       onRefresh();
       await loadGroups();
     } catch (err) {
@@ -321,16 +378,16 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
   );
 
   return (
-    <div className="flex flex-col lg:flex-row h-full bg-white dark:bg-slate-900">
+    <div className="flex flex-col lg:flex-row h-full w-full max-w-full overflow-hidden bg-white dark:bg-slate-900">
       {/* Left Group List */}
-      <div className={`flex flex-col ${selectedGroup ? 'hidden lg:flex lg:w-96 border-r border-slate-200 dark:border-slate-800' : 'flex-1'}`}>
+      <div className={`flex flex-col min-w-0 ${selectedGroup ? 'hidden lg:flex lg:w-96 border-r border-slate-200 dark:border-slate-800' : 'flex-1'}`}>
         <div className="p-4 border-b border-slate-100 dark:border-slate-800 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
               <h2 className="text-lg font-bold text-[#0B2348] dark:text-white">Groups</h2>
               <p className="text-xs text-slate-500">ND 2 class, lab, and announcement groups</p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setJoinOpen(true)}
@@ -364,16 +421,16 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
           </div>
 
           {feedback && (
-            <div className="text-xs rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-[#087A45] dark:text-emerald-300 px-3 py-2 flex items-center justify-between">
-              <span>{feedback}</span>
-              <button type="button" onClick={() => setFeedback(null)} className="cursor-pointer">
+            <div className="text-xs rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-[#087A45] dark:text-emerald-300 px-3 py-2 flex items-center justify-between gap-2">
+              <span className="break-words min-w-0">{feedback}</span>
+              <button type="button" onClick={() => setFeedback(null)} className="cursor-pointer shrink-0">
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
           )}
         </div>
 
-        <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+        <div className="flex-1 overflow-y-auto scroll-smooth-touch divide-y divide-slate-100 dark:divide-slate-800">
           {loading ? (
             <div className="p-6 text-center text-xs text-slate-500">Loading groups...</div>
           ) : filteredGroups.length === 0 ? (
@@ -436,9 +493,9 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
 
       {/* Right Group Details & Management */}
       {selectedGroup ? (
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-[#F4F6F8] dark:bg-[#0B111A]">
+        <div className="flex-1 min-w-0 overflow-y-auto scroll-smooth-touch p-4 sm:p-6 bg-[#F4F6F8] dark:bg-[#0B111A]">
           <div className="max-w-2xl mx-auto space-y-5">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={() => setSelectedGroup(null)}
@@ -457,12 +514,48 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
               )}
             </div>
 
+            {feedback && (
+              <div className="text-xs rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-[#087A45] dark:text-emerald-300 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                <span className="break-words min-w-0">{feedback}</span>
+                <button type="button" onClick={() => setFeedback(null)} className="cursor-pointer shrink-0">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             {/* Group Header Card */}
             <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 text-center">
               <div className="flex justify-center">
-                <Avatar src={selectedGroup.avatar_url} name={selectedGroup.name} size="xl" />
+                <div className="relative">
+                  <Avatar src={selectedGroup.avatar_url} name={selectedGroup.name} size="xl" />
+                  {canManageSelected && (
+                    <label
+                      title="Change group profile picture"
+                      className={`absolute bottom-0 right-0 w-8 h-8 rounded-full bg-[#087A45] hover:bg-[#066337] text-white flex items-center justify-center shadow-sm cursor-pointer ${
+                        uploadingAvatar ? 'opacity-60 pointer-events-none' : ''
+                      }`}
+                    >
+                      <Camera className="w-4 h-4" />
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void handleUpdateGroupAvatar(selectedGroup, f);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  )}
+                </div>
               </div>
-              <h3 className="mt-3 text-lg font-bold text-[#0B2348] dark:text-white">
+              {canManageSelected && (
+                <p className="mt-2 text-[11px] text-slate-400">
+                  {uploadingAvatar ? 'Uploading group photo...' : 'Tap camera icon to set group profile picture'}
+                </p>
+              )}
+              <h3 className="mt-2 text-lg font-bold text-[#0B2348] dark:text-white break-words">
                 {selectedGroup.name}
               </h3>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
@@ -539,11 +632,11 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                 </div>
 
                 {/* Add Member */}
-                <div className="flex gap-2">
+                <div className="flex flex-col sm:flex-row gap-2 min-w-0">
                   <select
                     value={addMemberId}
                     onChange={(e) => setAddMemberId(e.target.value)}
-                    className="flex-1 min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+                    className="flex-1 min-w-0 w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
                   >
                     <option value="">Select student to add...</option>
                     {allProfiles
@@ -558,7 +651,7 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                     type="button"
                     disabled={!addMemberId}
                     onClick={() => void handleAddMember()}
-                    className="px-4 py-2 rounded-xl bg-[#0B2348] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer"
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0B2348] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
                   >
                     <UserPlus className="w-3.5 h-3.5" /> Add
                   </button>
@@ -573,9 +666,9 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                   Pending Join Requests ({joinRequests.length})
                 </h4>
                 {joinRequests.map((req) => (
-                  <div key={req.id} className="flex items-center justify-between gap-2 text-xs">
-                    <span>{req.profile?.full_name || 'Student'}</span>
-                    <div className="flex gap-2">
+                  <div key={req.id} className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="min-w-0 truncate">{req.profile?.full_name || 'Student'}</span>
+                    <div className="flex gap-2 shrink-0">
                       <button
                         type="button"
                         onClick={() => void handleJoinRequestDecision(req, true)}
@@ -605,7 +698,7 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
               </div>
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
                 {members.map((m) => (
-                  <div key={m.id} className="px-5 py-3 flex items-center justify-between gap-3">
+                  <div key={m.id} className="px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5">
                     <div className="flex items-center gap-3 min-w-0">
                       <Avatar
                         src={m.profile?.avatar_url}
@@ -694,13 +787,36 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
               exit={{ opacity: 0, scale: 0.96, y: 10 }}
               transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               onSubmit={handleCreateGroup}
-              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4"
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto scroll-smooth-touch"
             >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-[#0B2348] dark:text-white">Create Department Group</h3>
               <button type="button" onClick={() => setCreateOpen(false)} className="cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
+            </div>
+            <div className="flex flex-col items-center gap-1.5">
+              <div className="relative">
+                <Avatar src={newAvatarPreview} name={newName || 'Group'} size="lg" />
+                <label
+                  title="Choose group profile picture"
+                  className="absolute bottom-0 right-0 w-7 h-7 rounded-full bg-[#087A45] text-white flex items-center justify-center shadow-sm cursor-pointer hover:bg-[#066337]"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] || null;
+                      if (newAvatarPreview) URL.revokeObjectURL(newAvatarPreview);
+                      setNewAvatarFile(f);
+                      setNewAvatarPreview(f ? URL.createObjectURL(f) : null);
+                    }}
+                  />
+                </label>
+              </div>
+              <span className="text-[11px] text-slate-500">Group profile picture (optional)</span>
             </div>
             <div>
               <label className="block text-xs font-semibold mb-1">Group Name *</label>

@@ -237,8 +237,17 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({ session, currentUser, 
       const newTrack = newStream.getVideoTracks()[0];
       const sender = pcRef.current.getSenders().find((s) => s.track?.kind === 'video');
       if (sender && newTrack) await sender.replaceTrack(newTrack);
-      localStreamRef.current?.getVideoTracks().forEach((t) => t.stop());
-      if (localVideoRef.current) localVideoRef.current.srcObject = newStream;
+      localStreamRef.current?.getVideoTracks().forEach((t) => {
+        t.stop();
+        localStreamRef.current?.removeTrack(t);
+      });
+      if (newTrack && localStreamRef.current) {
+        newTrack.enabled = !cameraOff;
+        localStreamRef.current.addTrack(newTrack);
+      } else {
+        localStreamRef.current = newStream;
+      }
+      if (localVideoRef.current) localVideoRef.current.srcObject = localStreamRef.current;
     } catch {
       // Device has single camera
     }

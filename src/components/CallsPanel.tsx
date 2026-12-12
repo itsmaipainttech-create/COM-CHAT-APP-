@@ -45,17 +45,17 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({ currentUser, allProfiles
   }, [currentUser.id, loadCalls]);
 
   return (
-    <div className="h-full overflow-y-auto bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
+    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
       <div className="max-w-3xl mx-auto space-y-5">
-        <div className="flex items-center justify-between gap-3">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
             <h2 className="text-lg font-bold text-[#0B2348] dark:text-white">Calls</h2>
             <p className="text-xs text-slate-500">WebRTC peer-to-peer voice and video calls</p>
           </div>
           <button
             type="button"
             onClick={() => setPickerOpen((s) => !s)}
-            className="min-h-[42px] px-4 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
+            className="min-h-[42px] px-4 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-2 shrink-0 cursor-pointer"
           >
             <Phone className="w-4 h-4" /> New Call
           </button>
@@ -64,7 +64,7 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({ currentUser, allProfiles
         {pickerOpen && (
           <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-2">
             <p className="text-xs font-bold text-[#0B2348] dark:text-white">Select classmate to call</p>
-            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+            <div className="max-h-56 overflow-y-auto scroll-smooth-touch divide-y divide-slate-100 dark:divide-slate-800">
               {allProfiles
                 .filter((p) => p.id !== currentUser.id)
                 .map((p) => (
