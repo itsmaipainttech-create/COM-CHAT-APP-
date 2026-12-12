@@ -3,11 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   CircleDot,
   FileText,
+  Lock,
   MessageSquare,
   Phone,
   Shield,
@@ -17,9 +18,11 @@ import {
   LogOut,
   RefreshCw,
 } from 'lucide-react';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { Capacitor } from '@capacitor/core';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
-import { getHighestRole, supabase } from './lib/supabase';
+import { getHighestRole, getRoleDisplayLabel, supabase } from './lib/supabase';
+import { getAppLockConfig, isAppLockEnabled } from './lib/appLock';
 import type {
   AppRole,
   CallType,
@@ -30,6 +33,7 @@ import type {
   UserPreferences,
 } from './types/database';
 import { SplashScreen } from './components/SplashScreen';
+import { AppLockScreen } from './components/AppLockScreen';
 import { OfflineScreen } from './components/OfflineScreen';
 import { AuthScreen } from './components/AuthScreen';
 import { ChatsPanel } from './components/ChatsPanel';
@@ -76,9 +80,19 @@ export default function App() {
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
   const [loadingChats, setLoadingChats] = useState(false);
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
+  const [isAppLocked, setIsAppLocked] = useState(false);
+  const [appLockEnabled, setAppLockEnabled] = useState(false);
+
+  const lockCheckedUserRef = useRef<string | null>(null);
+  const hiddenSinceRef = useRef<number | null>(null);
+  const convDebounceRef = useRef<number | null>(null);
 
   const globalRole = useMemo(() => getHighestRole(roles), [roles]);
   const isAdmin = globalRole === 'super_admin' || globalRole === 'admin';
+
+  const syncAppLockFlag = useCallback((uid: string | null) => {
+    setAppLockEnabled(isAppLockEnabled(uid));
+  }, []);
 
   // Apply light/dark class on <html>
   useEffect(() => {
@@ -124,19 +138,80 @@ export default function App() {
     })();
   }, [activeTab, selectedConvId]);
 
-  // Auth listener
+  // Auth listener & initial app-lock check
   useEffect(() => {
-    void supabase.auth.getSession().then(({ data }) => {
-      setAuthUserId(data.session?.user?.id || null);
+    const applyAuthUser = (uid: string | null) => {
+      setAuthUserId(uid);
       setAuthReady(true);
+      syncAppLockFlag(uid);
+      if (!uid) {
+        lockCheckedUserRef.current = null;
+        setIsAppLocked(false);
+        return;
+      }
+      if (lockCheckedUserRef.current !== uid) {
+        lockCheckedUserRef.current = uid;
+        if (isAppLockEnabled(uid)) {
+          setIsAppLocked(true);
+        }
+      }
+    };
+
+    void supabase.auth.getSession().then(({ data }) => {
+      applyAuthUser(data.session?.user?.id || null);
     });
 
     const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
-      setAuthUserId(session?.user?.id || null);
-      setAuthReady(true);
+      applyAuthUser(session?.user?.id || null);
     });
     return () => sub.subscription.unsubscribe();
-  }, []);
+  }, [syncAppLockFlag]);
+
+  // Auto-lock when app goes to background and returns (Web visibilitychange + Native appStateChange)
+  useEffect(() => {
+    if (!authUserId) return;
+
+    const handleHidden = () => {
+      if (!hiddenSinceRef.current) hiddenSinceRef.current = Date.now();
+    };
+    const handleVisible = () => {
+      const cfg = getAppLockConfig(authUserId);
+      if (cfg?.enabled && cfg.autoLockSeconds >= 0 && hiddenSinceRef.current) {
+        const elapsedMs = Date.now() - hiddenSinceRef.current;
+        if (elapsedMs >= cfg.autoLockSeconds * 1000) {
+          setIsAppLocked(true);
+        }
+      }
+      hiddenSinceRef.current = null;
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) handleHidden();
+      else handleVisible();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    let removeCapListener: (() => void) | undefined;
+    if (Capacitor.isNativePlatform()) {
+      void (async () => {
+        try {
+          const { App: CapApp } = await import('@capacitor/app');
+          const listener = await CapApp.addListener('appStateChange', ({ isActive }) => {
+            if (!isActive) handleHidden();
+            else handleVisible();
+          });
+          removeCapListener = () => void listener.remove();
+        } catch {
+          // Ignore
+        }
+      })();
+    }
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      removeCapListener?.();
+    };
+  }, [authUserId]);
 
   const loadUserContext = useCallback(async (uid: string) => {
     const [{ data: prof }, { data: roleRows }, { data: prefRow }, { data: dirProfiles }] = await Promise.all([
@@ -279,14 +354,17 @@ export default function App() {
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
 
+    const scheduleConvRefresh = () => {
+      if (convDebounceRef.current) window.clearTimeout(convDebounceRef.current);
+      convDebounceRef.current = window.setTimeout(() => {
+        void loadConversations(authUserId);
+      }, 350);
+    };
+
     const convChannel = supabase
       .channel(`user-sync:${authUserId}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, () => {
-        void loadConversations(authUserId);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversation_members' }, () => {
-        void loadConversations(authUserId);
-      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, scheduleConvRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversation_members' }, scheduleConvRefresh)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'notifications', filter: `recipient_id=eq.${authUserId}` },
@@ -311,6 +389,7 @@ export default function App() {
       .subscribe();
 
     return () => {
+      if (convDebounceRef.current) window.clearTimeout(convDebounceRef.current);
       window.removeEventListener('beforeunload', handleBeforeUnload);
       void supabase.removeChannel(convChannel);
       void supabase.removeChannel(incomingCallsChannel);
@@ -392,70 +471,80 @@ export default function App() {
     [notifications]
   );
 
-  // 1. Splash screen
-  if (showSplash) {
-    return <SplashScreen onComplete={() => setShowSplash(false)} />;
-  }
+  const renderCurrentContent = () => {
+    // 1. Splash screen (2s animated entrance + smooth exit)
+    if (showSplash) {
+      return null;
+    }
 
-  // 2. Offline screen (matches reference design with orange Retry button)
-  if (!isOnline && !viewCachedOffline) {
-    return (
-      <OfflineScreen
-        isChecking={isChecking}
-        onRetry={() => void recheckConnection()}
-        hasCachedSession={Boolean(authUserId)}
-        onViewCached={() => setViewCachedOffline(true)}
-      />
-    );
-  }
+    // 2. Offline screen
+    if (!isOnline && !viewCachedOffline) {
+      return (
+        <OfflineScreen
+          isChecking={isChecking}
+          onRetry={() => void recheckConnection()}
+          hasCachedSession={Boolean(authUserId)}
+          onViewCached={() => setViewCachedOffline(true)}
+        />
+      );
+    }
 
-  // 3. Auth gate
-  if (!authReady) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A]">
-        <div className="w-8 h-8 rounded-full border-2 border-[#087A45] border-t-transparent animate-spin" />
-      </div>
-    );
-  }
-
-  if (!authUserId) {
-    return <AuthScreen onSignedIn={() => void recheckConnection()} />;
-  }
-
-  // 4. Account status gate (pending / suspended)
-  if (profile && profile.account_status !== 'active') {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-6">
-        <div className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-4">
-          <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-16 h-16 mx-auto object-contain" />
-          <h1 className="text-xl font-bold text-[#0B2348] dark:text-white">
-            {profile.account_status === 'pending' ? 'Account Pending Approval' : 'Account Suspended'}
-          </h1>
-          <p className="text-sm text-slate-600 dark:text-slate-400">
-            {profile.account_status === 'pending'
-              ? 'Your registration is awaiting administrator approval. Once approved, tap Refresh Status.'
-              : 'Your account has been suspended by a department administrator.'}
-          </p>
-          <div className="flex gap-3 justify-center pt-2">
-            <button
-              type="button"
-              onClick={() => void loadUserContext(authUserId)}
-              className="min-h-[42px] px-4 rounded-xl bg-[#087A45] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <RefreshCw className="w-4 h-4" /> Refresh Status
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleSignOut()}
-              className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <LogOut className="w-4 h-4" /> Sign Out
-            </button>
-          </div>
+    // 3. Auth gate
+    if (!authReady) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A]">
+          <div className="w-8 h-8 rounded-full border-2 border-[#087A45] border-t-transparent animate-spin" />
         </div>
-      </div>
-    );
-  }
+      );
+    }
+
+    if (!authUserId) {
+      return <AuthScreen onSignedIn={() => void recheckConnection()} />;
+    }
+
+    // 4. Account status gate (pending / suspended)
+    if (profile && profile.account_status !== 'active') {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-6">
+          <motion.div
+            initial={{ opacity: 0, scale: 0.96, y: 12 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-4"
+          >
+            <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-16 h-16 mx-auto object-contain" />
+            <h1 className="text-xl font-bold text-[#0B2348] dark:text-white">
+              {profile.account_status === 'pending' ? 'Account Pending Approval' : 'Account Suspended'}
+            </h1>
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              {profile.account_status === 'pending'
+                ? 'Your registration is awaiting administrator approval. Once approved, tap Refresh Status.'
+                : 'Your account has been suspended by a department administrator.'}
+            </p>
+            <div className="flex gap-3 justify-center pt-2">
+              <button
+                type="button"
+                onClick={() => void loadUserContext(authUserId)}
+                className="min-h-[42px] px-4 rounded-xl bg-[#087A45] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4" /> Refresh Status
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" /> Sign Out
+              </button>
+            </div>
+          </motion.div>
+        </div>
+      );
+    }
+
+    return null;
+  };
+
+  const gateView = renderCurrentContent();
 
   const navItems: Array<{ id: MainTab; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }> = [
     { id: 'chats', label: 'Chats', icon: MessageSquare, badge: totalUnreadChats },
@@ -468,6 +557,26 @@ export default function App() {
   const hideMobileChrome = activeTab === 'chats' && Boolean(selectedConversation);
 
   return (
+    <MotionConfig reducedMotion="user">
+      <AnimatePresence mode="wait">
+        {showSplash && <SplashScreen key="splash" onComplete={() => setShowSplash(false)} />}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {!showSplash && authUserId && profile && isAppLocked && (
+          <AppLockScreen
+            key="app-lock"
+            profile={profile}
+            roleLabel={getRoleDisplayLabel(globalRole)}
+            onUnlocked={() => setIsAppLocked(false)}
+            onSignOut={() => void handleSignOut()}
+          />
+        )}
+      </AnimatePresence>
+
+      {!showSplash && gateView ? (
+        gateView
+      ) : !showSplash ? (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#F4F6F8] dark:bg-[#0B111A] text-[#0B2348] dark:text-slate-100">
       {/* Cached Offline Banner */}
       {!isOnline && viewCachedOffline && (
@@ -505,6 +614,18 @@ export default function App() {
           <div className="hidden sm:block">
             <PWAInstallButton compact />
           </div>
+
+          {appLockEnabled && (
+            <button
+              type="button"
+              onClick={() => setIsAppLocked(true)}
+              aria-label="Lock app"
+              title="Lock App"
+              className="p-2 rounded-full hover:bg-white/10 min-w-[40px] min-h-[40px] flex items-center justify-center cursor-pointer transition-transform active:scale-95"
+            >
+              <Lock className="w-4 h-4" />
+            </button>
+          )}
 
           {isAdmin && (
             <button
@@ -600,116 +721,131 @@ export default function App() {
           </div>
         </aside>
 
-        {/* Active View */}
+        {/* Active View with Smooth Tab Transitions */}
         <main className="flex-1 min-w-0 h-full overflow-hidden">
           {!profile ? (
             <div className="h-full flex items-center justify-center text-xs text-slate-500">
               Loading profile...
             </div>
-          ) : activeTab === 'chats' ? (
-            <div className="h-full flex">
-              <div
-                className={`${
-                  selectedConversation ? 'hidden lg:block lg:w-96 border-r border-slate-200 dark:border-slate-800' : 'w-full lg:w-96 lg:border-r lg:border-slate-200 dark:lg:border-slate-800'
-                } h-full shrink-0`}
+          ) : (
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={activeTab}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                className="h-full w-full"
               >
-                <ChatsPanel
-                  conversations={conversations}
-                  selectedConversationId={selectedConvId}
-                  currentUser={profile}
-                  allProfiles={allProfiles}
-                  loading={loadingChats}
-                  onSelectConversation={(conv) => setSelectedConvId(conv.id)}
-                  onRefresh={() => void loadConversations(profile.id)}
-                />
-              </div>
+                {activeTab === 'chats' ? (
+                  <div className="h-full flex">
+                    <div
+                      className={`${
+                        selectedConversation ? 'hidden lg:block lg:w-96 border-r border-slate-200 dark:border-slate-800' : 'w-full lg:w-96 lg:border-r lg:border-slate-200 dark:lg:border-slate-800'
+                      } h-full shrink-0`}
+                    >
+                      <ChatsPanel
+                        conversations={conversations}
+                        selectedConversationId={selectedConvId}
+                        currentUser={profile}
+                        allProfiles={allProfiles}
+                        loading={loadingChats}
+                        onSelectConversation={(conv) => setSelectedConvId(conv.id)}
+                        onRefresh={() => void loadConversations(profile.id)}
+                      />
+                    </div>
 
-              <div className={`${selectedConversation ? 'flex-1' : 'hidden lg:flex lg:flex-1'} h-full min-w-0`}>
-                {selectedConversation ? (
-                  <ChatRoom
-                    conversation={selectedConversation}
+                    <div className={`${selectedConversation ? 'flex-1' : 'hidden lg:flex lg:flex-1'} h-full min-w-0`}>
+                      {selectedConversation ? (
+                        <ChatRoom
+                          conversation={selectedConversation}
+                          currentUser={profile}
+                          globalRole={globalRole}
+                          isOnline={isOnline}
+                          conversations={conversations}
+                          onBack={() => setSelectedConvId(null)}
+                          onStartCall={(peer, callType, convId) => void handleStartCall(peer, callType, convId)}
+                          onOpenGroupInfo={(gid) => {
+                            setSelectedGroupId(gid);
+                            setActiveTab('groups');
+                          }}
+                          onRefreshConversations={() => void loadConversations(profile.id)}
+                        />
+                      ) : (
+                        <div className="w-full h-full flex flex-col items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-8 text-center">
+                          <img
+                            src={`${import.meta.env.BASE_URL}zacast-logo.png`}
+                            alt="ZACAST Logo"
+                            className="w-28 h-28 object-contain opacity-30 mb-4"
+                          />
+                          <h3 className="text-lg font-bold text-[#0B2348] dark:text-white">ZACAST CS CONNECT</h3>
+                          <p className="mt-1 text-xs text-slate-500 max-w-xs">
+                            Select a conversation on the left or tap New to message any ND 2 Computer Science member.
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : activeTab === 'groups' ? (
+                  <GroupsPanel
                     currentUser={profile}
                     globalRole={globalRole}
-                    isOnline={isOnline}
+                    allProfiles={allProfiles}
                     conversations={conversations}
-                    onBack={() => setSelectedConvId(null)}
-                    onStartCall={(peer, callType, convId) => void handleStartCall(peer, callType, convId)}
-                    onOpenGroupInfo={(gid) => {
-                      setSelectedGroupId(gid);
-                      setActiveTab('groups');
+                    initialSelectedGroupId={selectedGroupId}
+                    onOpenGroupChat={(convId) => {
+                      setSelectedGroupId(null);
+                      setActiveTab('chats');
+                      setSelectedConvId(convId);
                     }}
-                    onRefreshConversations={() => void loadConversations(profile.id)}
+                    onRefresh={() => void loadConversations(profile.id)}
                   />
-                ) : (
-                  <div className="w-full h-full flex flex-col items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-8 text-center">
-                    <img
-                      src={`${import.meta.env.BASE_URL}zacast-logo.png`}
-                      alt="ZACAST Logo"
-                      className="w-28 h-28 object-contain opacity-30 mb-4"
-                    />
-                    <h3 className="text-lg font-bold text-[#0B2348] dark:text-white">ZACAST CS CONNECT</h3>
-                    <p className="mt-1 text-xs text-slate-500 max-w-xs">
-                      Select a conversation on the left or tap New to message any ND 2 Computer Science member.
-                    </p>
-                  </div>
-                )}
-              </div>
-            </div>
-          ) : activeTab === 'groups' ? (
-            <GroupsPanel
-              currentUser={profile}
-              globalRole={globalRole}
-              allProfiles={allProfiles}
-              conversations={conversations}
-              initialSelectedGroupId={selectedGroupId}
-              onOpenGroupChat={(convId) => {
-                setSelectedGroupId(null);
-                setActiveTab('chats');
-                setSelectedConvId(convId);
-              }}
-              onRefresh={() => void loadConversations(profile.id)}
-            />
-          ) : activeTab === 'status' ? (
-            <StatusPanel currentUser={profile} allProfiles={allProfiles} />
-          ) : activeTab === 'calls' ? (
-            <CallsPanel
-              currentUser={profile}
-              allProfiles={allProfiles}
-              onStartCall={(peer, type, cid) => void handleStartCall(peer, type, cid)}
-            />
-          ) : activeTab === 'documents' ? (
-            <DocumentsPanel currentUser={profile} globalRole={globalRole} isOnline={isOnline} />
-          ) : activeTab === 'notifications' ? (
-            <NotificationsPanel
-              currentUser={profile}
-              notifications={notifications}
-              onRefresh={() => void loadNotifications(profile.id)}
-              onNavigateEntity={(n) => {
-                if (n.entity_type === 'conversation' && n.entity_id) {
-                  setActiveTab('chats');
-                  setSelectedConvId(n.entity_id);
-                } else if (n.entity_type === 'document') {
-                  setActiveTab('documents');
-                }
-              }}
-            />
-          ) : activeTab === 'profile' ? (
-            <ProfileSettingsPanel
-              currentUser={profile}
-              globalRole={globalRole}
-              preferences={preferences}
-              theme={theme}
-              onToggleTheme={setTheme}
-              onProfileUpdated={() => void loadUserContext(profile.id)}
-              onSignOut={() => void handleSignOut()}
-            />
-          ) : activeTab === 'admin' && isAdmin ? (
-            <AdminDashboard
-              currentUser={profile}
-              globalRole={globalRole}
-              onRefreshProfiles={() => void loadUserContext(profile.id)}
-            />
-          ) : null}
+                ) : activeTab === 'status' ? (
+                  <StatusPanel currentUser={profile} allProfiles={allProfiles} />
+                ) : activeTab === 'calls' ? (
+                  <CallsPanel
+                    currentUser={profile}
+                    allProfiles={allProfiles}
+                    onStartCall={(peer, type, cid) => void handleStartCall(peer, type, cid)}
+                  />
+                ) : activeTab === 'documents' ? (
+                  <DocumentsPanel currentUser={profile} globalRole={globalRole} isOnline={isOnline} />
+                ) : activeTab === 'notifications' ? (
+                  <NotificationsPanel
+                    currentUser={profile}
+                    notifications={notifications}
+                    onRefresh={() => void loadNotifications(profile.id)}
+                    onNavigateEntity={(n) => {
+                      if (n.entity_type === 'conversation' && n.entity_id) {
+                        setActiveTab('chats');
+                        setSelectedConvId(n.entity_id);
+                      } else if (n.entity_type === 'document') {
+                        setActiveTab('documents');
+                      }
+                    }}
+                  />
+                ) : activeTab === 'profile' ? (
+                  <ProfileSettingsPanel
+                    currentUser={profile}
+                    globalRole={globalRole}
+                    preferences={preferences}
+                    theme={theme}
+                    onToggleTheme={setTheme}
+                    onProfileUpdated={() => void loadUserContext(profile.id)}
+                    onLockNow={() => setIsAppLocked(true)}
+                    onAppLockChanged={() => syncAppLockFlag(profile.id)}
+                    onSignOut={() => void handleSignOut()}
+                  />
+                ) : activeTab === 'admin' && isAdmin ? (
+                  <AdminDashboard
+                    currentUser={profile}
+                    globalRole={globalRole}
+                    onRefreshProfiles={() => void loadUserContext(profile.id)}
+                  />
+                ) : null}
+              </motion.div>
+            </AnimatePresence>
+          )}
         </main>
       </div>
 
@@ -731,10 +867,17 @@ export default function App() {
                 setActiveTab(item.id);
                 setSelectedConvId(null);
               }}
-              className={`relative h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold cursor-pointer ${
+              className={`relative h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold cursor-pointer transition-colors ${
                 active ? 'text-[#087A45] dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
               }`}
             >
+              {active && (
+                <motion.span
+                  layoutId="mobile-nav-pill"
+                  transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                  className="absolute top-0 inset-x-3 h-[2.5px] rounded-b-full bg-[#087A45] dark:bg-emerald-400"
+                />
+              )}
               <Icon className="w-5 h-5" />
               <span>{item.label}</span>
               {item.badge && item.badge > 0 ? (
@@ -756,5 +899,7 @@ export default function App() {
         />
       )}
     </div>
+      ) : null}
+    </MotionConfig>
   );
 }

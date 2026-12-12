@@ -16,6 +16,7 @@ import {
   X,
   AlertCircle,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   formatFileSize,
   formatTimeShort,
@@ -24,6 +25,13 @@ import {
   supabase,
   triggerRemotePush,
 } from '../lib/supabase';
+import {
+  batchSignStorageUrls,
+  compressImageForFastUpload,
+  getCachedSignedUrl,
+  signSingleStorageUrl,
+  triggerFastDownloadLink,
+} from '../lib/mediaSpeed';
 import type { AppRole, DocumentCategory, DocumentRecord, Profile } from '../types/database';
 
 interface DocumentsPanelProps {
@@ -79,8 +87,15 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
       ]);
 
       if (docErr) throw docErr;
-      setDocuments((docs || []) as DocumentRecord[]);
+      const loadedDocs = (docs || []) as DocumentRecord[];
+      setDocuments(loadedDocs);
       setCategories((cats || []) as DocumentCategory[]);
+
+      // Pre-warm signed URLs in one batch so document downloads open instantaneously
+      const pathsToWarm = loadedDocs.filter((d) => d.is_published).map((d) => d.storage_path);
+      if (pathsToWarm.length > 0) {
+        void batchSignStorageUrls('documents', pathsToWarm, 3600);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to load department documents.');
     } finally {
@@ -106,30 +121,31 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
       setErrorMsg('Connect to the internet to download department documents.');
       return;
     }
-    setDownloadingId(doc.id);
     setErrorMsg(null);
-    try {
-      const { data, error } = await supabase.storage
-        .from('documents')
-        .createSignedUrl(doc.storage_path, 300);
 
-      if (error || !data?.signedUrl) {
-        throw error || new Error('Could not generate secure download URL.');
-      }
-
-      await supabase.rpc('increment_document_download', { p_doc_id: doc.id });
+    // Instant cached download path (0 ms network wait)
+    const cachedUrl = getCachedSignedUrl('documents', doc.storage_path);
+    if (cachedUrl) {
+      triggerFastDownloadLink(cachedUrl, doc.original_file_name);
       setDocuments((prev) =>
         prev.map((d) => (d.id === doc.id ? { ...d, download_count: d.download_count + 1 } : d))
       );
+      void supabase.rpc('increment_document_download', { p_doc_id: doc.id });
+      return;
+    }
 
-      const link = document.createElement('a');
-      link.href = data.signedUrl;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      link.download = doc.original_file_name;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+    setDownloadingId(doc.id);
+    try {
+      const signedUrl = await signSingleStorageUrl('documents', doc.storage_path, 3600);
+      if (!signedUrl) {
+        throw new Error('Could not generate secure download URL.');
+      }
+
+      triggerFastDownloadLink(signedUrl, doc.original_file_name);
+      setDocuments((prev) =>
+        prev.map((d) => (d.id === doc.id ? { ...d, download_count: d.download_count + 1 } : d))
+      );
+      void supabase.rpc('increment_document_download', { p_doc_id: doc.id });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Download failed.');
     } finally {
@@ -187,13 +203,15 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
           .eq('id', editingDoc.id);
         if (error) throw error;
       } else if (selectedFile) {
-        const safeExt = selectedFile.name.split('.').pop() || 'pdf';
+        const uploadFile = await compressImageForFastUpload(selectedFile);
+        const safeExt = uploadFile.name.split('.').pop() || 'pdf';
         const storagePath = `dept/${Date.now()}-${crypto.randomUUID().slice(0, 8)}.${safeExt}`;
 
         const { error: uploadErr } = await supabase.storage
           .from('documents')
-          .upload(storagePath, selectedFile, {
-            contentType: selectedFile.type || 'application/octet-stream',
+          .upload(storagePath, uploadFile, {
+            contentType: uploadFile.type || 'application/octet-stream',
+            cacheControl: '3600',
           });
         if (uploadErr) throw uploadErr;
 
@@ -204,9 +222,9 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
             description: description.trim(),
             category_id: categoryId || null,
             storage_path: storagePath,
-            original_file_name: selectedFile.name,
-            mime_type: selectedFile.type || null,
-            file_size_bytes: selectedFile.size,
+            original_file_name: uploadFile.name,
+            mime_type: uploadFile.type || null,
+            file_size_bytes: uploadFile.size,
             uploaded_by: currentUser.id,
             is_pinned: isPinned,
             is_published: isPublished,
@@ -214,6 +232,9 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
           .select('id')
           .single();
         if (insErr) throw insErr;
+
+        // Pre-cache signed URL right away
+        void signSingleStorageUrl('documents', storagePath, 3600);
 
         await supabase.from('audit_logs').insert({
           actor_id: currentUser.id,
@@ -406,9 +427,12 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
               {pinnedDocs.map((doc) => {
                 const badge = getFormatBadge(doc.original_file_name);
                 return (
-                  <div
+                  <motion.div
                     key={doc.id}
-                    className="rounded-2xl bg-white dark:bg-slate-900 border border-[#087A45]/30 p-4 flex items-start gap-3"
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.2 }}
+                    className="rounded-2xl bg-white dark:bg-slate-900 border border-[#087A45]/30 p-4 flex items-start gap-3 hover:shadow-sm transition-shadow"
                   >
                     <div className={`w-11 h-12 rounded-xl ${badge.bg} flex items-center justify-center text-xs font-bold shrink-0`}>
                       {badge.label}
@@ -446,7 +470,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                         </button>
                       )}
                     </div>
-                  </div>
+                  </motion.div>
                 );
               })}
             </div>
@@ -555,100 +579,112 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
       </div>
 
       {/* Admin Upload / Edit Document Modal */}
-      {uploadOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
-          <form
-            onSubmit={handleSubmitDocument}
-            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+      <AnimatePresence>
+        {uploadOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
           >
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-[#0B2348] dark:text-white">
-                {editingDoc ? 'Edit Document' : 'Upload Department Document'}
-              </h3>
-              <button type="button" onClick={() => setUploadOpen(false)} className="cursor-pointer">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {!editingDoc && (
-              <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-2xl p-5 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 text-center">
-                <Plus className="w-7 h-7 text-[#087A45] mb-1.5" />
-                <span className="text-xs font-semibold text-[#0B2348] dark:text-white">
-                  {selectedFile ? `${selectedFile.name} (${formatFileSize(selectedFile.size)})` : 'Select PDF, Word, PowerPoint, Excel, or Image'}
-                </span>
-                <input
-                  type="file"
-                  accept={getAllowedDocumentExtensions().join(',')}
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0] || null;
-                    setSelectedFile(f);
-                    if (f && !title) setTitle(f.name.replace(/\.[^.]+$/, ''));
-                  }}
-                />
-              </label>
-            )}
-
-            <div>
-              <label className="block text-xs font-semibold mb-1">Document Title *</label>
-              <input
-                type="text"
-                required
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder="e.g. COM 211 Data Structures Lecture Notes"
-                className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold mb-1">Description</label>
-              <textarea
-                rows={2}
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="Brief details for ND 2 students..."
-                className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold mb-1">Category</label>
-              <select
-                value={categoryId}
-                onChange={(e) => setCategoryId(e.target.value)}
-                className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
-              >
-                <option value="">General</option>
-                {categories.map((cat) => (
-                  <option key={cat.id} value={cat.id}>
-                    {cat.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="flex flex-col gap-2 text-xs">
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input type="checkbox" checked={isPinned} onChange={(e) => setIsPinned(e.target.checked)} />
-                Pin as important document
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input type="checkbox" checked={isPublished} onChange={(e) => setIsPublished(e.target.checked)} />
-                Publish immediately to all active students
-              </label>
-            </div>
-
-            <button
-              type="submit"
-              disabled={uploading}
-              className="w-full min-h-[44px] rounded-xl bg-[#087A45] text-white text-sm font-semibold cursor-pointer"
+            <motion.form
+              initial={{ opacity: 0, scale: 0.96, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 10 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              onSubmit={handleSubmitDocument}
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
             >
-              {uploading ? 'Uploading...' : editingDoc ? 'Save Changes' : 'Publish Document'}
-            </button>
-          </form>
-        </div>
-      )}
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-[#0B2348] dark:text-white">
+                  {editingDoc ? 'Edit Document' : 'Upload Department Document'}
+                </h3>
+                <button type="button" onClick={() => setUploadOpen(false)} className="cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {!editingDoc && (
+                <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-2xl p-5 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 text-center transition-colors">
+                  <Plus className="w-7 h-7 text-[#087A45] mb-1.5" />
+                  <span className="text-xs font-semibold text-[#0B2348] dark:text-white">
+                    {selectedFile ? `${selectedFile.name} (${formatFileSize(selectedFile.size)})` : 'Select PDF, Word, PowerPoint, Excel, or Image'}
+                  </span>
+                  <input
+                    type="file"
+                    accept={getAllowedDocumentExtensions().join(',')}
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] || null;
+                      setSelectedFile(f);
+                      if (f && !title) setTitle(f.name.replace(/\.[^.]+$/, ''));
+                    }}
+                  />
+                </label>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold mb-1">Document Title *</label>
+                <input
+                  type="text"
+                  required
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="e.g. COM 211 Data Structures Lecture Notes"
+                  className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold mb-1">Description</label>
+                <textarea
+                  rows={2}
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Brief details for ND 2 students..."
+                  className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold mb-1">Category</label>
+                <select
+                  value={categoryId}
+                  onChange={(e) => setCategoryId(e.target.value)}
+                  className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+                >
+                  <option value="">General</option>
+                  {categories.map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex flex-col gap-2 text-xs">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={isPinned} onChange={(e) => setIsPinned(e.target.checked)} />
+                  Pin as important document
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={isPublished} onChange={(e) => setIsPublished(e.target.checked)} />
+                  Publish immediately to all active students
+                </label>
+              </div>
+
+              <button
+                type="submit"
+                disabled={uploading}
+                className="w-full min-h-[44px] rounded-xl bg-[#087A45] text-white text-sm font-semibold cursor-pointer active:scale-[0.99] transition-transform"
+              >
+                {uploading ? 'Uploading...' : editingDoc ? 'Save Changes' : 'Publish Document'}
+              </button>
+            </motion.form>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

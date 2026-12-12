@@ -30,6 +30,7 @@ import {
   Download,
   RefreshCw,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   formatFileSize,
   formatTimeShort,
@@ -37,6 +38,12 @@ import {
   supabase,
   triggerRemotePush,
 } from '../lib/supabase';
+import {
+  batchSignStorageUrls,
+  compressImageForFastUpload,
+  getCachedSignedUrl,
+  signSingleStorageUrl,
+} from '../lib/mediaSpeed';
 import {
   enqueueOutgoingMessage,
   loadQueuedMessages,
@@ -125,22 +132,45 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     return isGroup && conversation.group?.my_group_role === 'leader';
   }, [globalRole, isGroup, conversation.group]);
 
+  const refreshConvTimerRef = useRef<number | null>(null);
+  const debouncedRefreshConversations = useCallback(() => {
+    if (refreshConvTimerRef.current) window.clearTimeout(refreshConvTimerRef.current);
+    refreshConvTimerRef.current = window.setTimeout(() => {
+      onRefreshConversations();
+    }, 350);
+  }, [onRefreshConversations]);
+
+  useEffect(() => {
+    return () => {
+      if (refreshConvTimerRef.current) window.clearTimeout(refreshConvTimerRef.current);
+    };
+  }, []);
+
   const resolveAttachmentUrls = useCallback(async (msgs: MessageRecord[]) => {
     const paths: string[] = [];
+    const instantCached: Record<string, string> = {};
+
     for (const m of msgs) {
       for (const att of m.attachments || []) {
-        if (att.storage_path) paths.push(att.storage_path);
+        if (!att.storage_path) continue;
+        if (att.signed_url) {
+          instantCached[att.storage_path] = att.signed_url;
+          continue;
+        }
+        const cached = getCachedSignedUrl('chat-media', att.storage_path);
+        if (cached) instantCached[att.storage_path] = cached;
+        else if (!paths.includes(att.storage_path)) paths.push(att.storage_path);
       }
+    }
+
+    if (Object.keys(instantCached).length > 0) {
+      setSignedUrls((prev) => ({ ...prev, ...instantCached }));
     }
     if (paths.length === 0) return;
 
-    const { data } = await supabase.storage.from('chat-media').createSignedUrls(paths, 3600);
-    if (data) {
-      const next: Record<string, string> = {};
-      for (const item of data) {
-        if (item.path && item.signedUrl) next[item.path] = item.signedUrl;
-      }
-      setSignedUrls((prev) => ({ ...prev, ...next }));
+    const resolved = await batchSignStorageUrls('chat-media', paths, 3600);
+    if (Object.keys(resolved).length > 0) {
+      setSignedUrls((prev) => ({ ...prev, ...resolved }));
     }
   }, []);
 
@@ -285,30 +315,133 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
   }, [isOnline, flushOfflineQueue]);
 
-  // Realtime messages, reactions, receipts, and typing broadcast
+  // Incremental Realtime messages, reactions, receipts, and typing broadcast
   useEffect(() => {
     const channel = supabase
       .channel(`chat:${conversation.id}`)
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'messages', filter: `conversation_id=eq.${conversation.id}` },
-        () => {
-          void loadMessages();
-          onRefreshConversations();
+        { event: 'INSERT', schema: 'public', table: 'messages', filter: `conversation_id=eq.${conversation.id}` },
+        async (payload) => {
+          const inserted = payload.new as { id?: string; client_msg_id?: string | null; sender_id?: string };
+          if (!inserted?.id) return;
+
+          const { data: fullMsg } = await supabase
+            .from('messages')
+            .select(
+              `*,
+               sender:profiles!messages_sender_id_fkey(id, full_name, avatar_url, admission_number),
+               attachments:message_attachments(*),
+               reactions:message_reactions(*),
+               receipts:message_receipts(*)`
+            )
+            .eq('id', inserted.id)
+            .maybeSingle();
+
+          if (fullMsg) {
+            const msgRecord = fullMsg as MessageRecord;
+            await resolveAttachmentUrls([msgRecord]);
+            setMessages((prev) => {
+              const idx = prev.findIndex(
+                (m) =>
+                  m.id === msgRecord.id ||
+                  (msgRecord.client_msg_id && (m.client_msg_id === msgRecord.client_msg_id || m.id === msgRecord.client_msg_id))
+              );
+              if (idx >= 0) {
+                const copy = [...prev];
+                copy[idx] = msgRecord;
+                return copy;
+              }
+              return [...prev, msgRecord];
+            });
+
+            if (msgRecord.sender_id !== currentUser.id && isOnline) {
+              const nowIso = new Date().toISOString();
+              void supabase.from('message_receipts').upsert(
+                {
+                  message_id: msgRecord.id,
+                  user_id: currentUser.id,
+                  delivered_at: nowIso,
+                  read_at: nowIso,
+                },
+                { onConflict: 'message_id,user_id' }
+              );
+            }
+            setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 30);
+          }
+          debouncedRefreshConversations();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'messages', filter: `conversation_id=eq.${conversation.id}` },
+        (payload) => {
+          const updated = payload.new as Partial<MessageRecord> & { id?: string };
+          if (!updated?.id) return;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === updated.id
+                ? {
+                    ...m,
+                    body: updated.body !== undefined ? updated.body : m.body,
+                    is_edited: updated.is_edited ?? m.is_edited,
+                    edited_at: updated.edited_at ?? m.edited_at,
+                    is_deleted_for_everyone: updated.is_deleted_for_everyone ?? m.is_deleted_for_everyone,
+                    deleted_at: updated.deleted_at ?? m.deleted_at,
+                  }
+                : m
+            )
+          );
+          debouncedRefreshConversations();
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'message_reactions' },
-        () => {
-          void loadMessages();
+        async (payload) => {
+          const row = (payload.new || payload.old) as { message_id?: string } | undefined;
+          const msgId = row?.message_id;
+          if (!msgId) return;
+          const { data: reactions } = await supabase
+            .from('message_reactions')
+            .select('*')
+            .eq('message_id', msgId);
+          setMessages((prev) =>
+            prev.map((m) => (m.id === msgId ? { ...m, reactions: reactions || [] } : m))
+          );
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'message_receipts' },
-        () => {
-          void loadMessages();
+        (payload) => {
+          const receipt = payload.new as {
+            id?: string;
+            message_id?: string;
+            user_id?: string;
+            delivered_at?: string | null;
+            read_at?: string | null;
+          };
+          if (!receipt?.message_id || !receipt?.user_id) return;
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== receipt.message_id) return m;
+              const existing = m.receipts || [];
+              const idx = existing.findIndex((r) => r.user_id === receipt.user_id);
+              const nextReceipt = {
+                id: receipt.id || `${receipt.message_id}:${receipt.user_id}`,
+                message_id: receipt.message_id!,
+                user_id: receipt.user_id!,
+                delivered_at: receipt.delivered_at ?? null,
+                read_at: receipt.read_at ?? null,
+              };
+              const nextReceipts =
+                idx >= 0
+                  ? existing.map((r, i) => (i === idx ? nextReceipt : r))
+                  : [...existing, nextReceipt];
+              return { ...m, receipts: nextReceipts };
+            })
+          );
         }
       )
       .on('broadcast', { event: 'typing' }, (payload) => {
@@ -328,7 +461,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       void supabase.removeChannel(channel);
       typingChannelRef.current = null;
     };
-  }, [conversation.id, currentUser.id, loadMessages, onRefreshConversations]);
+  }, [conversation.id, currentUser.id, debouncedRefreshConversations, isOnline, resolveAttachmentUrls]);
 
   const emitTyping = () => {
     if (!typingChannelRef.current || !isOnline) return;
@@ -345,28 +478,57 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     if (!trimmed || !canPost) return;
 
     if (editingMsg) {
-      setSending(true);
+      const targetId = editingMsg.id;
+      const editedAt = new Date().toISOString();
+      setEditingMsg(null);
+      setComposerText('');
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === targetId ? { ...m, body: trimmed, is_edited: true, edited_at: editedAt } : m
+        )
+      );
       const { error } = await supabase
         .from('messages')
-        .update({ body: trimmed, is_edited: true, edited_at: new Date().toISOString() })
-        .eq('id', editingMsg.id)
+        .update({ body: trimmed, is_edited: true, edited_at: editedAt })
+        .eq('id', targetId)
         .eq('sender_id', currentUser.id);
-      setSending(false);
       if (error) {
         setErrorMsg(error.message);
-      } else {
-        setEditingMsg(null);
-        setComposerText('');
         void loadMessages();
       }
       return;
     }
 
     const clientMsgId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
     setComposerText('');
     const currentReply = replyTo;
     setReplyTo(null);
     setShowEmojiPicker(false);
+
+    const optimisticMsg: MessageRecord = {
+      id: clientMsgId,
+      conversation_id: conversation.id,
+      sender_id: currentUser.id,
+      message_type: 'text',
+      body: trimmed,
+      reply_to_message_id: currentReply?.id || null,
+      forwarded_from_message_id: null,
+      is_edited: false,
+      edited_at: null,
+      is_deleted_for_everyone: false,
+      deleted_at: null,
+      client_msg_id: clientMsgId,
+      created_at: nowIso,
+      sender: currentUser,
+      reactions: [],
+      receipts: [],
+      local_status: isOnline ? 'sending' : 'pending',
+    };
+
+    // Instant optimistic render before network call finishes
+    setMessages((prev) => [...prev, optimisticMsg]);
+    setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 15);
 
     if (!isOnline) {
       enqueueOutgoingMessage({
@@ -375,26 +537,45 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         senderId: currentUser.id,
         body: trimmed,
         replyToMessageId: currentReply?.id || null,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
       });
-      void loadMessages();
       return;
     }
 
-    setSending(true);
     try {
-      const { error } = await supabase.from('messages').insert({
-        conversation_id: conversation.id,
-        sender_id: currentUser.id,
-        message_type: 'text',
-        body: trimmed,
-        reply_to_message_id: currentReply?.id || null,
-        client_msg_id: clientMsgId,
-      });
+      const { data: insertedRow, error } = await supabase
+        .from('messages')
+        .insert({
+          conversation_id: conversation.id,
+          sender_id: currentUser.id,
+          message_type: 'text',
+          body: trimmed,
+          reply_to_message_id: currentReply?.id || null,
+          client_msg_id: clientMsgId,
+        })
+        .select(
+          `*,
+           sender:profiles!messages_sender_id_fkey(id, full_name, avatar_url, admission_number)`
+        )
+        .single();
 
       if (error) throw error;
 
-      // Trigger remote push (best-effort)
+      if (insertedRow) {
+        const realMsg: MessageRecord = {
+          ...(insertedRow as MessageRecord),
+          attachments: [],
+          reactions: [],
+          receipts: [],
+        };
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === clientMsgId || m.client_msg_id === clientMsgId ? realMsg : m
+          )
+        );
+      }
+
+      // Trigger remote push (non-blocking)
       if (!isGroup && conversation.other_user) {
         void triggerRemotePush({
           recipientIds: [conversation.other_user.id],
@@ -405,8 +586,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           tag: `chat-${conversation.id}`,
         });
       }
-      void loadMessages();
-      onRefreshConversations();
+      debouncedRefreshConversations();
     } catch (err) {
       enqueueOutgoingMessage({
         clientMsgId,
@@ -414,17 +594,17 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         senderId: currentUser.id,
         body: trimmed,
         replyToMessageId: currentReply?.id || null,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
       });
       updateQueuedMessageStatus(clientMsgId, 'failed', err instanceof Error ? err.message : 'Send failed');
-      void loadMessages();
-    } finally {
-      setSending(false);
+      setMessages((prev) =>
+        prev.map((m) => (m.id === clientMsgId ? { ...m, local_status: 'failed' } : m))
+      );
     }
   };
 
-  const handleUploadAttachment = async (file: File, forcedType?: 'image' | 'video' | 'voice' | 'document') => {
-    if (!isAllowedChatFile(file)) {
+  const handleUploadAttachment = async (rawFile: File, forcedType?: 'image' | 'video' | 'voice' | 'document') => {
+    if (!isAllowedChatFile(rawFile)) {
       setErrorMsg('File exceeds the 50 MB limit.');
       return;
     }
@@ -436,21 +616,62 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     setSending(true);
     setShowAttachMenu(false);
     setErrorMsg(null);
+
+    let msgType: MessageRecord['message_type'] = forcedType || 'document';
+    if (!forcedType) {
+      if (rawFile.type.startsWith('image/')) msgType = 'image';
+      else if (rawFile.type.startsWith('video/')) msgType = 'video';
+      else if (rawFile.type.startsWith('audio/')) msgType = 'audio';
+    }
+
+    const tempId = `temp-upload-${crypto.randomUUID()}`;
+    const localPreviewUrl = URL.createObjectURL(rawFile);
+    const currentReply = replyTo;
+    setReplyTo(null);
+
+    // Show optimistic media bubble immediately
+    const optimisticMediaMsg: MessageRecord = {
+      id: tempId,
+      conversation_id: conversation.id,
+      sender_id: currentUser.id,
+      message_type: msgType,
+      body: msgType === 'voice' ? 'Voice message' : rawFile.name,
+      reply_to_message_id: currentReply?.id || null,
+      forwarded_from_message_id: null,
+      is_edited: false,
+      edited_at: null,
+      is_deleted_for_everyone: false,
+      deleted_at: null,
+      created_at: new Date().toISOString(),
+      sender: currentUser,
+      attachments: [
+        {
+          id: `${tempId}-att`,
+          message_id: tempId,
+          uploaded_by: currentUser.id,
+          storage_path: tempId,
+          file_name: rawFile.name,
+          mime_type: rawFile.type || null,
+          file_size_bytes: rawFile.size,
+          signed_url: localPreviewUrl,
+        },
+      ],
+      local_status: 'sending',
+    };
+    setSignedUrls((prev) => ({ ...prev, [tempId]: localPreviewUrl }));
+    setMessages((prev) => [...prev, optimisticMediaMsg]);
+    setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 15);
+
     try {
+      const file = msgType === 'image' ? await compressImageForFastUpload(rawFile) : rawFile;
       const ext = file.name.split('.').pop() || 'bin';
       const storagePath = `${conversation.id}/${currentUser.id}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}.${ext}`;
 
       const { error: uploadErr } = await supabase.storage.from('chat-media').upload(storagePath, file, {
         contentType: file.type || 'application/octet-stream',
+        cacheControl: '3600',
       });
       if (uploadErr) throw uploadErr;
-
-      let msgType: MessageRecord['message_type'] = forcedType || 'document';
-      if (!forcedType) {
-        if (file.type.startsWith('image/')) msgType = 'image';
-        else if (file.type.startsWith('video/')) msgType = 'video';
-        else if (file.type.startsWith('audio/')) msgType = 'audio';
-      }
 
       const { data: insertedMsg, error: msgErr } = await supabase
         .from('messages')
@@ -459,29 +680,45 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           sender_id: currentUser.id,
           message_type: msgType,
           body: msgType === 'voice' ? 'Voice message' : file.name,
-          reply_to_message_id: replyTo?.id || null,
+          reply_to_message_id: currentReply?.id || null,
         })
-        .select('id')
+        .select('*, sender:profiles!messages_sender_id_fkey(id, full_name, avatar_url, admission_number)')
         .single();
 
       if (msgErr || !insertedMsg) throw msgErr || new Error('Message creation failed');
 
-      const { error: attErr } = await supabase.from('message_attachments').insert({
-        message_id: insertedMsg.id,
-        uploaded_by: currentUser.id,
-        storage_path: storagePath,
-        file_name: file.name,
-        mime_type: file.type || null,
-        file_size_bytes: file.size,
-      });
+      const { data: insertedAtt, error: attErr } = await supabase
+        .from('message_attachments')
+        .insert({
+          message_id: insertedMsg.id,
+          uploaded_by: currentUser.id,
+          storage_path: storagePath,
+          file_name: file.name,
+          mime_type: file.type || null,
+          file_size_bytes: file.size,
+        })
+        .select('*')
+        .single();
       if (attErr) throw attErr;
 
-      setReplyTo(null);
-      void loadMessages();
-      onRefreshConversations();
+      const signed = await signSingleStorageUrl('chat-media', storagePath, 3600);
+      if (signed) {
+        setSignedUrls((prev) => ({ ...prev, [storagePath]: signed }));
+      }
+
+      const realMsg: MessageRecord = {
+        ...(insertedMsg as MessageRecord),
+        attachments: insertedAtt ? [insertedAtt as MessageAttachment] : [],
+        reactions: [],
+        receipts: [],
+      };
+      setMessages((prev) => prev.map((m) => (m.id === tempId ? realMsg : m)));
+      debouncedRefreshConversations();
     } catch (err) {
+      setMessages((prev) => prev.filter((m) => m.id !== tempId));
       setErrorMsg(err instanceof Error ? err.message : 'Attachment upload failed.');
     } finally {
+      URL.revokeObjectURL(localPreviewUrl);
       setSending(false);
     }
   };
@@ -932,9 +1169,16 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   </div>
                 )}
 
-                <div className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}>
+                <motion.div
+                  initial={{ opacity: 0, y: 8, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                  className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
+                >
                   <div
-                    className={`group relative max-w-[82%] sm:max-w-[68%] rounded-2xl px-3.5 py-2 shadow-2xs ${
+                    className={`group relative max-w-[82%] sm:max-w-[68%] rounded-2xl px-3.5 py-2 shadow-2xs transition-opacity ${
+                      msg.local_status === 'sending' ? 'opacity-90' : ''
+                    } ${
                       isMine
                         ? 'bg-[#D9FDD3] dark:bg-[#0B3B2B] text-slate-900 dark:text-slate-100 rounded-tr-xs'
                         : 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-tl-xs'
@@ -1054,6 +1298,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       {msg.is_edited && <span>Edited</span>}
                       <span>{formatTimeShort(msg.created_at)}</span>
 
+                      {isMine && msg.local_status === 'sending' && (
+                        <span className="inline-flex items-center gap-0.5 text-[#087A45] dark:text-emerald-400" title="Sending">
+                          <Clock className="w-3 h-3 animate-pulse" />
+                        </span>
+                      )}
                       {isMine && msg.local_status === 'pending' && (
                         <span className="inline-flex items-center gap-0.5 text-amber-600" title="Queued offline">
                           <Clock className="w-3 h-3" /> Pending
@@ -1182,7 +1431,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       </div>
                     )}
                   </div>
-                </div>
+                </motion.div>
               </React.Fragment>
             );
           })
@@ -1191,45 +1440,61 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       </div>
 
       {/* Reply / Editing Bar */}
-      {(replyTo || editingMsg) && (
-        <div className="relative z-10 flex items-center justify-between gap-3 px-4 py-2 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 text-xs">
-          <div className="min-w-0">
-            <p className="font-semibold text-[#087A45]">
-              {editingMsg ? 'Editing message' : `Replying to ${replyTo?.sender?.full_name || 'Message'}`}
-            </p>
-            <p className="truncate text-slate-600 dark:text-slate-300">
-              {(editingMsg || replyTo)?.body || '[Media attachment]'}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setReplyTo(null);
-              setEditingMsg(null);
-              if (editingMsg) setComposerText('');
-            }}
-            className="p-1.5 text-slate-500 cursor-pointer"
+      <AnimatePresence>
+        {(replyTo || editingMsg) && (
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            transition={{ duration: 0.15 }}
+            className="relative z-10 flex items-center justify-between gap-3 px-4 py-2 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 text-xs"
           >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
+            <div className="min-w-0">
+              <p className="font-semibold text-[#087A45]">
+                {editingMsg ? 'Editing message' : `Replying to ${replyTo?.sender?.full_name || 'Message'}`}
+              </p>
+              <p className="truncate text-slate-600 dark:text-slate-300">
+                {(editingMsg || replyTo)?.body || '[Media attachment]'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setReplyTo(null);
+                setEditingMsg(null);
+                if (editingMsg) setComposerText('');
+              }}
+              className="p-1.5 text-slate-500 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Emoji Quick Picker */}
-      {showEmojiPicker && (
-        <div className="relative z-20 flex flex-wrap gap-2 px-4 py-2.5 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800">
-          {['😊', '😂', '❤️', '👍', '🙏', '🔥', '👏', '🎓', '💻', '📚', '✅', '⚡'].map((em) => (
-            <button
-              key={em}
-              type="button"
-              onClick={() => setComposerText((t) => t + em)}
-              className="text-xl p-1 hover:scale-110 transition-transform cursor-pointer"
-            >
-              {em}
-            </button>
-          ))}
-        </div>
-      )}
+      <AnimatePresence>
+        {showEmojiPicker && (
+          <motion.div
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 10 }}
+            transition={{ duration: 0.15 }}
+            className="relative z-20 flex flex-wrap gap-2 px-4 py-2.5 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800"
+          >
+            {['😊', '😂', '❤️', '👍', '🙏', '🔥', '👏', '🎓', '💻', '📚', '✅', '⚡'].map((em) => (
+              <button
+                key={em}
+                type="button"
+                onClick={() => setComposerText((t) => t + em)}
+                className="text-xl p-1 hover:scale-110 active:scale-95 transition-transform cursor-pointer"
+              >
+                {em}
+              </button>
+            ))}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Composer */}
       {canPost ? (

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import { MessageSquarePlus, Pin, Search, Users, X, Archive } from 'lucide-react';
 import { formatTimeShort, supabase } from '../lib/supabase';
 import type { ConversationSummary, Profile } from '../types/database';
@@ -175,9 +176,10 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
               : 'Tap to start chatting';
 
             return (
-              <button
+              <motion.button
                 key={conv.id}
                 type="button"
+                whileTap={{ scale: 0.99 }}
                 onClick={() => onSelectConversation(conv)}
                 className={`w-full px-3.5 py-3 flex items-center gap-3 text-left transition-colors cursor-pointer ${
                   active
@@ -218,26 +220,39 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
                     </div>
                   </div>
                 </div>
-              </button>
+              </motion.button>
             );
           })
         )}
       </div>
 
       {/* New Private Chat Directory Modal */}
-      {newChatOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl overflow-hidden flex flex-col max-h-[82vh]">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 dark:border-slate-800">
-              <h3 className="text-base font-bold text-[#0B2348] dark:text-white">Start Private Chat</h3>
-              <button
-                type="button"
-                onClick={() => setNewChatOpen(false)}
-                className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      <AnimatePresence>
+        {newChatOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 10 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl overflow-hidden flex flex-col max-h-[82vh]"
+            >
+              <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 dark:border-slate-800">
+                <h3 className="text-base font-bold text-[#0B2348] dark:text-white">Start Private Chat</h3>
+                <button
+                  type="button"
+                  onClick={() => setNewChatOpen(false)}
+                  className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             <div className="p-3 border-b border-slate-100 dark:border-slate-800">
               <input
                 type="text"
@@ -274,9 +289,10 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
                 ))
               )}
             </div>
-          </div>
-        </div>
-      )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Eye, Plus, Trash2, VolumeX, X, Send, Image as ImageIcon } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { formatTimeShort, supabase } from '../lib/supabase';
+import { batchSignStorageUrls, compressImageForFastUpload } from '../lib/mediaSpeed';
 import type { Profile, StatusPrivacy, StatusRecord } from '../types/database';
 import { Avatar } from './Avatar';
 
@@ -52,13 +54,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
 
       const rows = (statusRows || []) as StatusRecord[];
       const storagePaths = rows.map((r) => r.storage_path).filter((p): p is string => Boolean(p));
-      const urlMap: Record<string, string> = {};
-      if (storagePaths.length > 0) {
-        const { data: signed } = await supabase.storage.from('status-media').createSignedUrls(storagePaths, 3600);
-        for (const s of signed || []) {
-          if (s.path && s.signedUrl) urlMap[s.path] = s.signedUrl;
-        }
-      }
+      const urlMap = storagePaths.length > 0 ? await batchSignStorageUrls('status-media', storagePaths, 3600) : {};
 
       setStatuses(
         rows.map((r) => ({
@@ -90,9 +86,13 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
           setSubmitting(false);
           return;
         }
-        const ext = mediaFile.name.split('.').pop() || 'bin';
+        const preparedFile =
+          statusType === 'image' ? await compressImageForFastUpload(mediaFile) : mediaFile;
+        const ext = preparedFile.name.split('.').pop() || 'bin';
         storagePath = `${currentUser.id}/${Date.now()}.${ext}`;
-        const { error: upErr } = await supabase.storage.from('status-media').upload(storagePath, mediaFile);
+        const { error: upErr } = await supabase.storage
+          .from('status-media')
+          .upload(storagePath, preparedFile, { cacheControl: '3600' });
         if (upErr) throw upErr;
       } else if (!textContent.trim()) {
         setErrorMsg('Enter status text.');
@@ -301,12 +301,23 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
       </div>
 
       {/* Create Status Modal */}
-      {createOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <form
-            onSubmit={handleCreateStatus}
-            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+      <AnimatePresence>
+        {createOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
           >
+            <motion.form
+              initial={{ opacity: 0, scale: 0.96, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 10 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              onSubmit={handleCreateStatus}
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+            >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-[#0B2348] dark:text-white">Post Status Update</h3>
               <button type="button" onClick={() => setCreateOpen(false)} className="cursor-pointer">
@@ -416,13 +427,21 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
             >
               <Send className="w-4 h-4" /> {submitting ? 'Posting...' : 'Publish Status'}
             </button>
-          </form>
-        </div>
-      )}
+            </motion.form>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Fullscreen Status Viewer */}
-      {activeViewer && (
-        <div className="fixed inset-0 z-50 bg-black flex flex-col justify-between text-white">
+      <AnimatePresence>
+        {activeViewer && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 z-50 bg-black flex flex-col justify-between text-white"
+          >
           <div className="p-4 flex items-center justify-between bg-gradient-to-b from-black/80 to-transparent">
             <div className="flex items-center gap-3">
               <Avatar
@@ -518,8 +537,9 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
               </div>
             )}
           </div>
-        </div>
-      )}
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

@@ -2,16 +2,34 @@ import React, { useEffect, useState } from 'react';
 import {
   Camera,
   ExternalLink,
+  Fingerprint,
+  KeyRound,
+  Lock,
   LogOut,
   Moon,
   Phone,
   Save,
   Share2,
   Shield,
+  ShieldCheck,
   Sun,
+  Unlock,
   UserCheck,
+  X,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { getRoleDisplayLabel, supabase } from '../lib/supabase';
+import { compressImageForFastUpload } from '../lib/mediaSpeed';
+import {
+  clearAppLockConfig,
+  configureAppLockPin,
+  enrollBiometricUnlock,
+  getAppLockConfig,
+  isBiometricSupported,
+  isValidPinFormat,
+  updateAppLockSettings,
+  verifyAppLockPin,
+} from '../lib/appLock';
 import type { AppRole, Profile, UserPreferences } from '../types/database';
 import { Avatar } from './Avatar';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -23,6 +41,8 @@ interface ProfileSettingsPanelProps {
   theme: 'light' | 'dark';
   onToggleTheme: (next: 'light' | 'dark') => void;
   onProfileUpdated: () => void;
+  onLockNow: () => void;
+  onAppLockChanged: () => void;
   onSignOut: () => void;
 }
 
@@ -33,6 +53,8 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
   theme,
   onToggleTheme,
   onProfileUpdated,
+  onLockNow,
+  onAppLockChanged,
   onSignOut,
 }) => {
   const [fullName, setFullName] = useState(currentUser.full_name);
@@ -43,12 +65,30 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [blockedList, setBlockedList] = useState<Array<{ id: string; blocked_id: string; profile?: Profile }>>([]);
 
+  // App Lock state
+  const [lockConfig, setLockConfig] = useState(() => getAppLockConfig(currentUser.id));
+  const [bioSupport, setBioSupport] = useState<{ available: boolean; label: string }>({
+    available: false,
+    label: 'Fingerprint',
+  });
+  const [pinModalMode, setPinModalMode] = useState<'setup' | 'change' | 'disable' | null>(null);
+  const [currentPinInput, setCurrentPinInput] = useState('');
+  const [newPinInput, setNewPinInput] = useState('');
+  const [confirmPinInput, setConfirmPinInput] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinSaving, setPinSaving] = useState(false);
+
   useEffect(() => {
     setFullName(currentUser.full_name);
     setPhone(currentUser.phone_number);
     setAbout(currentUser.about || '');
     setLevel(currentUser.programme_level || 'ND 2');
+    setLockConfig(getAppLockConfig(currentUser.id));
   }, [currentUser]);
+
+  useEffect(() => {
+    void isBiometricSupported().then(setBioSupport);
+  }, []);
 
   useEffect(() => {
     void (async () => {
@@ -60,10 +100,13 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
     })();
   }, [currentUser.id]);
 
-  const handleUploadAvatar = async (file: File) => {
+  const handleUploadAvatar = async (rawFile: File) => {
+    const file = await compressImageForFastUpload(rawFile);
     const ext = file.name.split('.').pop() || 'png';
     const path = `${currentUser.id}/avatar-${Date.now()}.${ext}`;
-    const { error: upErr } = await supabase.storage.from('avatars').upload(path, file, { upsert: true });
+    const { error: upErr } = await supabase.storage
+      .from('avatars')
+      .upload(path, file, { upsert: true, cacheControl: '3600' });
     if (upErr) {
       setStatusMsg(upErr.message);
       return;
@@ -72,6 +115,84 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
     await supabase.from('profiles').update({ avatar_url: data.publicUrl }).eq('id', currentUser.id);
     setStatusMsg('Profile photo updated.');
     onProfileUpdated();
+  };
+
+  const openPinModal = (mode: 'setup' | 'change' | 'disable') => {
+    setPinModalMode(mode);
+    setCurrentPinInput('');
+    setNewPinInput('');
+    setConfirmPinInput('');
+    setPinError(null);
+  };
+
+  const handlePinSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinError(null);
+    setPinSaving(true);
+    try {
+      if (pinModalMode === 'change' || pinModalMode === 'disable') {
+        const check = await verifyAppLockPin(currentUser.id, currentPinInput);
+        if (!check.ok) {
+          setPinError(check.error || 'Current PIN is incorrect.');
+          return;
+        }
+      }
+
+      if (pinModalMode === 'disable') {
+        clearAppLockConfig(currentUser.id);
+        setLockConfig(null);
+        setPinModalMode(null);
+        setStatusMsg('App Lock has been turned off.');
+        onAppLockChanged();
+        return;
+      }
+
+      if (!isValidPinFormat(newPinInput)) {
+        setPinError('Enter a valid 4-digit numeric PIN.');
+        return;
+      }
+      if (newPinInput !== confirmPinInput) {
+        setPinError('The two PIN entries do not match.');
+        return;
+      }
+
+      const nextCfg = await configureAppLockPin(currentUser.id, newPinInput);
+      setLockConfig(nextCfg);
+      setPinModalMode(null);
+      setStatusMsg(pinModalMode === 'change' ? 'App Lock PIN updated.' : 'App Lock enabled with your 4-digit PIN.');
+      onAppLockChanged();
+    } catch (err) {
+      setPinError(err instanceof Error ? err.message : 'Could not update App Lock settings.');
+    } finally {
+      setPinSaving(false);
+    }
+  };
+
+  const handleToggleBiometric = async () => {
+    if (!lockConfig?.enabled) {
+      setStatusMsg('Set a 4-digit PIN first before enabling fingerprint unlock.');
+      return;
+    }
+    if (lockConfig.biometricEnabled) {
+      const updated = updateAppLockSettings(currentUser.id, { biometricEnabled: false });
+      setLockConfig(updated);
+      setStatusMsg('Fingerprint unlock disabled. PIN remains active.');
+      onAppLockChanged();
+      return;
+    }
+
+    const res = await enrollBiometricUnlock(
+      currentUser.id,
+      currentUser.full_name,
+      currentUser.admission_number
+    );
+    if (!res.ok) {
+      setStatusMsg(res.error || 'Could not enable fingerprint unlock on this device.');
+      return;
+    }
+    setLockConfig(getAppLockConfig(currentUser.id));
+    setStatusMsg('Fingerprint unlock enabled.');
+    onAppLockChanged();
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
@@ -221,6 +342,118 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
           </button>
         </form>
 
+        {/* App Lock & Fingerprint Security */}
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
+                {lockConfig?.enabled ? (
+                  <ShieldCheck className="w-4 h-4 text-[#087A45]" />
+                ) : (
+                  <Lock className="w-4 h-4 text-[#0B2348] dark:text-slate-300" />
+                )}
+                App Lock &amp; Fingerprint Security
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Protect your ZACAST chats and admin controls with a 4-digit PIN and fingerprint unlock
+              </p>
+            </div>
+            <span
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${
+                lockConfig?.enabled
+                  ? 'bg-[#E6F4EC] text-[#087A45] dark:bg-emerald-950/50 dark:text-emerald-300'
+                  : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+              }`}
+            >
+              {lockConfig?.enabled ? 'Protected' : 'Off'}
+            </span>
+          </div>
+
+          {!lockConfig?.enabled ? (
+            <button
+              type="button"
+              onClick={() => openPinModal('setup')}
+              className="min-h-[44px] px-4 rounded-xl bg-[#0B2348] hover:bg-[#133468] text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors"
+            >
+              <KeyRound className="w-4 h-4" /> Enable PIN &amp; Fingerprint Lock
+            </button>
+          ) : (
+            <div className="space-y-3.5 pt-1">
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={onLockNow}
+                  className="min-h-[42px] px-4 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Lock className="w-3.5 h-3.5" /> Lock App Now
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openPinModal('change')}
+                  className="min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <KeyRound className="w-3.5 h-3.5" /> Change PIN
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openPinModal('disable')}
+                  className="min-h-[42px] px-3.5 rounded-xl border border-red-200 dark:border-red-900 text-red-600 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
+                >
+                  <Unlock className="w-3.5 h-3.5" /> Turn Off Lock
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between py-2.5 border-t border-slate-100 dark:border-slate-800 gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium flex items-center gap-2">
+                    <Fingerprint className="w-4 h-4 text-[#087A45]" />
+                    <span>{bioSupport.label}</span>
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    {bioSupport.available
+                      ? 'Use your device fingerprint sensor to unlock faster'
+                      : 'Device fingerprint sensor unavailable in this browser — 4-digit PIN is active'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={!bioSupport.available}
+                  onClick={() => void handleToggleBiometric()}
+                  className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold shrink-0 cursor-pointer transition-colors disabled:opacity-45 ${
+                    lockConfig.biometricEnabled
+                      ? 'bg-[#087A45] text-white'
+                      : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                  }`}
+                >
+                  {lockConfig.biometricEnabled ? 'Enabled' : 'Enable'}
+                </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                <div>
+                  <p className="text-sm font-medium">Auto-lock Timing</p>
+                  <p className="text-xs text-slate-500">Choose when the app locks after leaving</p>
+                </div>
+                <select
+                  value={lockConfig.autoLockSeconds}
+                  onChange={(e) => {
+                    const seconds = Number(e.target.value);
+                    const updated = updateAppLockSettings(currentUser.id, { autoLockSeconds: seconds });
+                    setLockConfig(updated);
+                    onAppLockChanged();
+                  }}
+                  className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-medium"
+                >
+                  <option value={0}>Immediately when leaving app</option>
+                  <option value={60}>After 1 minute</option>
+                  <option value={300}>After 5 minutes</option>
+                  <option value={-1}>Only on launch / manual lock</option>
+                </select>
+              </div>
+            </div>
+          )}
+        </div>
+
         {/* Appearance & Privacy */}
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
           <h3 className="text-sm font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
@@ -350,6 +583,107 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
           <p className="text-[11px] text-slate-400">© 2026 ZACAST CS CONNECT. All rights reserved.</p>
         </div>
       </div>
+
+      {/* PIN Setup / Change / Disable Modal */}
+      <AnimatePresence>
+        {pinModalMode && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+          >
+            <motion.form
+              initial={{ opacity: 0, scale: 0.96, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 10 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              onSubmit={handlePinSubmit}
+              className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-[#0B2348] dark:text-white">
+                  {pinModalMode === 'setup'
+                    ? 'Set 4-Digit App PIN'
+                    : pinModalMode === 'change'
+                      ? 'Change App PIN'
+                      : 'Disable App Lock'}
+                </h3>
+                <button type="button" onClick={() => setPinModalMode(null)} className="p-1 cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {(pinModalMode === 'change' || pinModalMode === 'disable') && (
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Current 4-Digit PIN</label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    pattern="\d{4}"
+                    required
+                    value={currentPinInput}
+                    onChange={(e) => setCurrentPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    placeholder="••••"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-base tracking-[0.4em] text-center font-mono"
+                  />
+                </div>
+              )}
+
+              {pinModalMode !== 'disable' && (
+                <>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">New 4-Digit PIN</label>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={4}
+                      pattern="\d{4}"
+                      required
+                      value={newPinInput}
+                      onChange={(e) => setNewPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="••••"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-base tracking-[0.4em] text-center font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Confirm 4-Digit PIN</label>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={4}
+                      pattern="\d{4}"
+                      required
+                      value={confirmPinInput}
+                      onChange={(e) => setConfirmPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="••••"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-base tracking-[0.4em] text-center font-mono"
+                    />
+                  </div>
+                </>
+              )}
+
+              {pinError && <p className="text-xs text-red-600 font-medium">{pinError}</p>}
+
+              <button
+                type="submit"
+                disabled={pinSaving}
+                className={`w-full min-h-[44px] rounded-xl text-white text-sm font-semibold cursor-pointer ${
+                  pinModalMode === 'disable' ? 'bg-red-600 hover:bg-red-700' : 'bg-[#087A45] hover:bg-[#066337]'
+                }`}
+              >
+                {pinSaving
+                  ? 'Saving...'
+                  : pinModalMode === 'disable'
+                    ? 'Turn Off App Lock'
+                    : 'Save App PIN'}
+              </button>
+            </motion.form>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

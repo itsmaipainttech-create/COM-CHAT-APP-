@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
   Copy,
@@ -678,12 +679,23 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
       )}
 
       {/* Create Group Modal (Admins Only) */}
-      {createOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
-          <form
-            onSubmit={handleCreateGroup}
-            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4"
+      <AnimatePresence>
+        {createOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
           >
+            <motion.form
+              initial={{ opacity: 0, scale: 0.96, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 10 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              onSubmit={handleCreateGroup}
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4"
+            >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-[#0B2348] dark:text-white">Create Department Group</h3>
               <button type="button" onClick={() => setCreateOpen(false)} className="cursor-pointer">
@@ -742,17 +754,29 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                 Create Group
               </button>
             </div>
-          </form>
-        </div>
-      )}
+              </motion.form>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
       {/* Join by Invite Code Modal */}
-      {joinOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
-          <form
-            onSubmit={handleJoinByCode}
-            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4"
+      <AnimatePresence>
+        {joinOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
           >
+            <motion.form
+              initial={{ opacity: 0, scale: 0.96, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 10 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              onSubmit={handleJoinByCode}
+              className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4"
+            >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-[#0B2348] dark:text-white">Join Group</h3>
               <button type="button" onClick={() => setJoinOpen(false)} className="cursor-pointer">
@@ -773,9 +797,10 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
             >
               Join Group
             </button>
-          </form>
-        </div>
-      )}
+            </motion.form>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

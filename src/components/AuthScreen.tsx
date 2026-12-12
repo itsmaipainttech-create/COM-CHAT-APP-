@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { motion } from 'motion/react';
 import { Eye, EyeOff, Lock, Phone, User, GraduationCap, Mail, ArrowLeft, AlertCircle, CheckCircle2 } from 'lucide-react';
 import {
   admissionToAuthEmail,
@@ -269,7 +270,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           </div>
         </div>
 
-        <div className="w-full max-w-md mx-auto my-8 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm">
+        <motion.div
+          initial={{ opacity: 0, y: 14, scale: 0.985 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+          className="w-full max-w-md mx-auto my-8 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm"
+        >
           {/* Header */}
           <div className="text-center mb-6">
             <div className="w-16 h-16 mx-auto mb-3 hidden lg:flex items-center justify-center">
@@ -577,7 +583,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
               </button>
             </form>
           )}
-        </div>
+        </motion.div>
 
         <p className="text-center text-[11px] text-slate-500 dark:text-slate-400">
           © 2026 ZACAST CS CONNECT · Computer Science Department ND 2
