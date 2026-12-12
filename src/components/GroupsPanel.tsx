@@ -670,7 +670,7 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
         </div>
       ) : (
         <div className="hidden lg:flex flex-1 flex-col items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-8 text-center">
-          <img src="/zacast-logo.png" alt="ZACAST Logo" className="w-24 h-24 object-contain opacity-40 mb-4" />
+          <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-24 h-24 object-contain opacity-40 mb-4" />
           <p className="text-sm font-semibold text-[#0B2348] dark:text-slate-200">
             Select a group to inspect members, leadership, and settings
           </p>

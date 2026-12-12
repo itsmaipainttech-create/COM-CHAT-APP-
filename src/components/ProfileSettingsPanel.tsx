@@ -300,7 +300,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
         {/* About & Developer Contact (Exact specifications) */}
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 text-center space-y-4">
           <div className="w-20 h-20 mx-auto">
-            <img src="/zacast-logo.png" alt="ZACAST CS CONNECT Logo" className="w-full h-full object-contain" />
+            <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST CS CONNECT Logo" className="w-full h-full object-contain" />
           </div>
           <div>
             <h3 className="text-lg font-extrabold text-[#0B2348] dark:text-white">ZACAST CS CONNECT</h3>

@@ -212,7 +212,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
       <div className="hidden lg:flex lg:w-5/12 xl:w-1/2 bg-[#0B2348] text-white flex-col justify-between p-12 relative overflow-hidden">
         <div className="flex items-center gap-4 z-10">
           <div className="w-14 h-14 rounded-2xl bg-white p-1.5 flex items-center justify-center shrink-0">
-            <img src="/zacast-logo.png" alt="ZACAST Logo" className="w-full h-full object-contain" />
+            <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-full h-full object-contain" />
           </div>
           <div>
             <h1 className="text-xl font-bold tracking-tight">ZACAST CS CONNECT</h1>
@@ -247,7 +247,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
 
         {/* Subtle watermark emblem */}
         <img
-          src="/zacast-logo.png"
+          src={`${import.meta.env.BASE_URL}zacast-logo.png`}
           alt=""
           aria-hidden="true"
           className="absolute -right-24 -bottom-24 w-96 h-96 object-contain opacity-[0.05] pointer-events-none select-none"
@@ -258,7 +258,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
       <div className="flex-1 flex flex-col justify-between p-4 sm:p-8 lg:p-12">
         <div className="flex items-center justify-between lg:justify-end">
           <div className="flex items-center gap-3 lg:hidden">
-            <img src="/zacast-logo.png" alt="ZACAST Logo" className="w-10 h-10 object-contain" />
+            <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-10 h-10 object-contain" />
             <div>
               <span className="font-bold text-sm text-[#0B2348] dark:text-white block">ZACAST CS CONNECT</span>
               <span className="text-[11px] text-slate-500 dark:text-slate-400">ND 2 Computer Science</span>
@@ -273,7 +273,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           {/* Header */}
           <div className="text-center mb-6">
             <div className="w-16 h-16 mx-auto mb-3 hidden lg:flex items-center justify-center">
-              <img src="/zacast-logo.png" alt="ZACAST Logo" className="w-full h-full object-contain" />
+              <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-full h-full object-contain" />
             </div>
             <h2 className="text-xl font-bold text-[#0B2348] dark:text-white">
               {mode === 'login' && 'Sign in to your account'}

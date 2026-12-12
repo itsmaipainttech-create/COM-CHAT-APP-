@@ -13,7 +13,9 @@ export async function verifyInternetConnection(): Promise<boolean> {
       cache: 'no-store',
       signal: controller.signal,
     });
-    if (res.ok) return true;
+    if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+      return true;
+    }
   } catch {
     // Fallback to Supabase REST reachability check (e.g. when served purely static)
   }

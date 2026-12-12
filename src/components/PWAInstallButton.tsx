@@ -51,7 +51,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
             <div className="flex items-start justify-between gap-4">
               <div className="flex items-center gap-3">
                 <img
-                  src="/zacast-logo.png"
+                  src={`${import.meta.env.BASE_URL}zacast-logo.png`}
                   alt="ZACAST CS CONNECT"
                   className="w-10 h-10 object-contain shrink-0"
                 />

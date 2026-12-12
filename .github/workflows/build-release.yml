@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 jobs:
   build_and_release:
@@ -21,10 +23,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Install Dependencies
-        run: npm install
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: TypeScript Lint Check
         run: npm run lint
@@ -32,7 +33,21 @@ jobs:
       - name: Run Automated Tests
         run: npm test
 
-      - name: Build Progressive Web App (PWA)
+      - name: Build Root PWA Bundle & Sync Android Assets
+        env:
+          VITE_BASE_PATH: '/'
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || 'https://oprqtnzmufyhibapolxr.supabase.co' }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY || 'sb_publishable_o-xCBLbCx0GWF7UVMczi1A_2ogBsMvq' }}
+          VITE_VAPID_PUBLIC_KEY: ${{ vars.VITE_VAPID_PUBLIC_KEY || '' }}
+          VITE_STUN_URL: ${{ vars.VITE_STUN_URL || 'stun:stun.l.google.com:19302' }}
+          VITE_TURN_URL: ${{ vars.VITE_TURN_URL || '' }}
+          VITE_TURN_USERNAME: ${{ vars.VITE_TURN_USERNAME || '' }}
+          VITE_TURN_CREDENTIAL: ${{ secrets.VITE_TURN_CREDENTIAL }}
+        run: |
+          npm run build
+          npx cap sync android
+
+      - name: Build GitHub Pages PWA Bundle
         env:
           VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || 'https://oprqtnzmufyhibapolxr.supabase.co' }}
           VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY || 'sb_publishable_o-xCBLbCx0GWF7UVMczi1A_2ogBsMvq' }}
@@ -40,11 +55,12 @@ jobs:
           VITE_STUN_URL: ${{ vars.VITE_STUN_URL || 'stun:stun.l.google.com:19302' }}
           VITE_TURN_URL: ${{ vars.VITE_TURN_URL || '' }}
           VITE_TURN_USERNAME: ${{ vars.VITE_TURN_USERNAME || '' }}
-          VITE_TURN_CREDENTIAL: ${{ secrets.VITE_TURN_CREDENTIAL || '' }}
-        run: npm run build
-
-      - name: Sync Capacitor Android Project
-        run: npx cap sync android
+          VITE_TURN_CREDENTIAL: ${{ secrets.VITE_TURN_CREDENTIAL }}
+        run: |
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          VITE_BASE_PATH="/${REPO_NAME}/" npx vite build --outDir dist-pages
+          cp dist-pages/index.html dist-pages/404.html
+          touch dist-pages/.nojekyll
 
       - name: Setup Java 21 for Android Gradle
         uses: actions/setup-java@v4
@@ -56,47 +72,64 @@ jobs:
         uses: android-actions/setup-android@v3
 
       - name: Configure Optional FCM google-services.json
-        if: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 != '' }}
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
-          echo "${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}" | base64 -d > android/app/google-services.json
-
-      - name: Configure Android Signing Keystore (if secret provided)
-        id: signing
-        run: |
-          if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
-            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android/release.jks
-            echo "signed=true" >> $GITHUB_OUTPUT
+          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > android/app/google-services.json
+            echo "FCM google-services.json configured."
           else
-            echo "signed=false" >> $GITHUB_OUTPUT
+            echo "No GOOGLE_SERVICES_JSON_BASE64 secret provided; skipping FCM plugin."
+          fi
+
+      - name: Configure Android Release Signing Keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release.jks
+            echo "ANDROID_KEYSTORE_PATH=release.jks" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=${ANDROID_KEY_ALIAS}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=owner_keystore" >> "$GITHUB_ENV"
+            echo "Using repository ANDROID_KEYSTORE_BASE64 signing key."
+          else
+            CI_PASS="zacast-ci-build-$(date +%s)"
+            keytool -genkeypair -v \
+              -keystore /tmp/zacast-ci-release.jks \
+              -storepass "$CI_PASS" \
+              -keypass "$CI_PASS" \
+              -alias zacast-ci-key \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=ZACAST CS CONNECT, OU=Computer Science ND2, O=ZACAST, L=Gusau, S=Zamfara, C=NG"
+            echo "ANDROID_KEYSTORE_PATH=/tmp/zacast-ci-release.jks" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=${CI_PASS}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=zacast-ci-key" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${CI_PASS}" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=ci_ephemeral" >> "$GITHUB_ENV"
+            echo "Generated ephemeral CI release keystore for direct APK sideload testing."
           fi
 
       - name: Make Gradle Wrapper Executable
         run: chmod +x android/gradlew
 
-      - name: Build Android Debug APK (Direct Install Ready)
+      - name: Build Android Debug APK, Release APK & Release AAB
         working-directory: android
-        run: ./gradlew assembleDebug --no-daemon
+        run: ./gradlew assembleDebug assembleRelease bundleRelease --no-daemon
 
-      - name: Build Android Release APK & AAB
-        working-directory: android
-        env:
-          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.signed == 'true' && 'release.jks' || '' }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew assembleRelease bundleRelease --no-daemon
-
-      - name: Package Downloadable Artifacts
+      - name: Package Downloadable Outputs
         run: |
           mkdir -p release-outputs
-          cp android/app/build/outputs/apk/debug/app-debug.apk release-outputs/ZACAST-CS-CONNECT-installable.apk
-          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
-            cp android/app/build/outputs/apk/release/app-release.apk release-outputs/ZACAST-CS-CONNECT-release.apk
-          elif [ -f android/app/build/outputs/apk/release/app-release-unsigned.apk ]; then
-            cp android/app/build/outputs/apk/release/app-release-unsigned.apk release-outputs/ZACAST-CS-CONNECT-release-unsigned.apk
-          fi
+          cp android/app/build/outputs/apk/release/app-release.apk release-outputs/ZACAST-CS-CONNECT.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-outputs/ZACAST-CS-CONNECT-debug.apk
           cp android/app/build/outputs/bundle/release/app-release.aab release-outputs/ZACAST-CS-CONNECT.aab
-          cd dist && zip -r ../release-outputs/ZACAST-CS-CONNECT-PWA-dist.zip .
+          (cd dist && zip -r ../release-outputs/ZACAST-CS-CONNECT-PWA-dist.zip .)
+          rm -f /tmp/zacast-ci-release.jks android/app/release.jks
+          ls -lh release-outputs/
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
@@ -104,10 +137,63 @@ jobs:
           name: ZACAST-CS-CONNECT-Packages
           path: release-outputs/
 
-      - name: Publish GitHub Release for Direct Download
+      - name: Publish PWA to gh-pages Branch
+        id: gh_pages_push
+        continue-on-error: true
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./dist-pages
+          publish_branch: gh-pages
+          commit_message: "chore: deploy ZACAST CS CONNECT PWA v1.0.${{ github.run_number }}"
+
+      - name: Ensure GitHub Pages Site Is Enabled
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          STATUS_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/pages")
+          if [ "$STATUS_CODE" = "404" ]; then
+            curl -s -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/pages" \
+              -d '{"source":{"branch":"gh-pages","path":"/"}}' || true
+          fi
+
+      - name: Publish GitHub Release with Direct APK/AAB Downloads
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: ZACAST CS CONNECT v1.0.${{ github.run_number }}
-          generate_release_notes: true
+          body: |
+            ## ZACAST CS CONNECT — Build v1.0.${{ github.run_number }}
+
+            ### Android Downloads (Assets below)
+            - **`ZACAST-CS-CONNECT.apk`** — Direct installable Android APK for Android phones.
+            - **`ZACAST-CS-CONNECT-debug.apk`** — Debug Android APK for developer testing.
+            - **`ZACAST-CS-CONNECT.aab`** — Android App Bundle.
+            - **`ZACAST-CS-CONNECT-PWA-dist.zip`** — Standalone PWA static build archive.
+
+            ### Live PWA Web App Link
+            - **GitHub Pages URL**: `https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/`
+              *(If not live yet, open repository **Settings -> Pages**, choose **Deploy from a branch -> `gh-pages` / `/ (root)`**, and click Save.)*
+
+            ### Signing Status
+            - Mode: `${{ env.SIGNING_MODE }}`
+            - Note: `owner_keystore` is suitable for Play Store upload; `ci_ephemeral` is signed with a per-build CI key for direct phone installation. Add `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` secrets in GitHub for Play Store releases.
           files: release-outputs/*
+
+      - name: Write Summary Links
+        run: |
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          {
+            echo "### ZACAST CS CONNECT Build Complete"
+            echo ""
+            echo "- **Download APK & AAB**: https://github.com/${GITHUB_REPOSITORY}/releases/tag/v1.0.${GITHUB_RUN_NUMBER}"
+            echo "- **Live PWA URL**: https://${GITHUB_REPOSITORY_OWNER}.github.io/${REPO_NAME}/"
+            echo "- **Signing mode**: \`${SIGNING_MODE}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

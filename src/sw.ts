@@ -43,13 +43,15 @@ self.addEventListener('push', (event) => {
     payload = { title: 'ZACAST CS CONNECT', body: event.data.text() };
   }
 
+  const iconUrl = new URL('pwa-192x192.png', self.registration.scope).href;
+  const fallbackUrl = new URL('./', self.registration.scope).href;
   const title = payload.title || 'ZACAST CS CONNECT';
   const options: NotificationOptions = {
     body: payload.body || 'You have a new update.',
-    icon: '/pwa-192x192.png',
-    badge: '/pwa-192x192.png',
+    icon: iconUrl,
+    badge: iconUrl,
     tag: payload.tag || 'zacast-notification',
-    data: { url: payload.url || '/' },
+    data: { url: payload.url || fallbackUrl },
   };
 
   event.waitUntil(self.registration.showNotification(title, options));
@@ -58,7 +60,8 @@ self.addEventListener('push', (event) => {
 // Notification Click Deep Link
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = (event.notification.data as { url?: string } | undefined)?.url || '/';
+  const fallbackUrl = new URL('./', self.registration.scope).href;
+  const targetUrl = (event.notification.data as { url?: string } | undefined)?.url || fallbackUrl;
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {

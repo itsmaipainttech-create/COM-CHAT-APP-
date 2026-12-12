@@ -665,7 +665,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       {/* Subtle centered ZACAST watermark behind messages */}
       <div className="pointer-events-none select-none absolute inset-0 flex items-center justify-center z-0">
         <img
-          src="/zacast-logo.png"
+          src={`${import.meta.env.BASE_URL}zacast-logo.png`}
           alt=""
           aria-hidden="true"
           className="w-64 h-64 object-contain opacity-[0.04] dark:opacity-[0.05]"

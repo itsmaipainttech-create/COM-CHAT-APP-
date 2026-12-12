@@ -34,7 +34,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onComplete }) => {
       >
         <div className="w-36 h-36 sm:w-44 sm:h-44 flex items-center justify-center">
           <img
-            src="/zacast-logo.png"
+            src={`${import.meta.env.BASE_URL}zacast-logo.png`}
             alt="ZACAST Computer Science Department ND 2 Logo"
             className="w-full h-full object-contain"
           />

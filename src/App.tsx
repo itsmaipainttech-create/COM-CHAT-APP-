@@ -427,7 +427,7 @@ export default function App() {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-6">
         <div className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-4">
-          <img src="/zacast-logo.png" alt="ZACAST Logo" className="w-16 h-16 mx-auto object-contain" />
+          <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-16 h-16 mx-auto object-contain" />
           <h1 className="text-xl font-bold text-[#0B2348] dark:text-white">
             {profile.account_status === 'pending' ? 'Account Pending Approval' : 'Account Suspended'}
           </h1>
@@ -494,7 +494,7 @@ export default function App() {
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-8 h-8 rounded-lg bg-white p-0.5 flex items-center justify-center shrink-0">
-            <img src="/zacast-logo.png" alt="ZACAST Logo" className="w-full h-full object-contain" />
+            <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-full h-full object-contain" />
           </div>
           <span className="text-sm sm:text-base font-extrabold tracking-tight whitespace-nowrap truncate">
             ZACAST CS CONNECT
@@ -643,7 +643,7 @@ export default function App() {
                 ) : (
                   <div className="w-full h-full flex flex-col items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-8 text-center">
                     <img
-                      src="/zacast-logo.png"
+                      src={`${import.meta.env.BASE_URL}zacast-logo.png`}
                       alt="ZACAST Logo"
                       className="w-28 h-28 object-contain opacity-30 mb-4"
                     />
