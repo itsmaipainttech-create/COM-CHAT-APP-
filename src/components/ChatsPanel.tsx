@@ -121,9 +121,9 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
   };
 
   return (
-    <div className="relative flex flex-col h-full w-full max-w-full overflow-hidden bg-white dark:bg-slate-900">
+    <div className="relative flex flex-col h-full w-full max-w-full overflow-hidden bg-white dark:bg-[#111B21]">
       {/* Search + New Chat */}
-      <div className="p-3 border-b border-slate-100 dark:border-slate-800 space-y-2.5">
+      <div className="p-3 border-b border-slate-100 dark:border-[#222E35] space-y-2.5">
         <div className="flex items-center gap-2 min-w-0">
           <div className="relative flex-1 min-w-0">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -132,21 +132,21 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search chats or admission no..."
-              className="w-full min-w-0 min-h-[40px] pl-9 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+              className="w-full min-w-0 min-h-[40px] pl-9 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] text-sm text-slate-900 dark:text-[#E9EDEF] focus:outline-none focus:ring-2 focus:ring-[#087A45] dark:focus:ring-[#00A884]"
             />
           </div>
           <button
             type="button"
             onClick={() => setNewChatOpen(true)}
             aria-label="New private chat"
-            className="min-h-[40px] px-3 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="min-h-[40px] px-3 rounded-xl bg-[#087A45] dark:bg-[#00A884] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <MessageSquarePlus className="w-4 h-4" />
             <span>New</span>
           </button>
         </div>
 
-        <div className="flex items-center gap-1 p-1 rounded-lg bg-[#F4F6F8] dark:bg-slate-800">
+        <div className="flex items-center gap-1 p-1 rounded-lg bg-[#F4F6F8] dark:bg-[#202C33]">
           {(['all', 'unread', 'archived'] as const).map((tab) => (
             <button
               key={tab}
@@ -154,8 +154,8 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
               onClick={() => setFilter(tab)}
               className={`flex-1 py-1.5 rounded-md text-xs font-semibold capitalize transition-colors cursor-pointer ${
                 filter === tab
-                  ? 'bg-white dark:bg-slate-900 text-[#0B2348] dark:text-white shadow-2xs'
-                  : 'text-slate-600 dark:text-slate-400'
+                  ? 'bg-white dark:bg-[#111B21] text-[#0B2348] dark:text-[#00A884] shadow-2xs'
+                  : 'text-slate-600 dark:text-[#8696A0]'
               }`}
             >
               {tab}
@@ -242,8 +242,8 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
                 }}
                 className={`w-full px-3.5 py-3 flex items-center gap-3 text-left transition-colors cursor-pointer ${
                   active
-                    ? 'bg-[#E6F4EC] dark:bg-emerald-950/35'
-                    : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                    ? 'bg-[#E6F4EC] dark:bg-[#2A3942]'
+                    : 'hover:bg-slate-50 dark:hover:bg-[#202C33]/80'
                 }`}
               >
                 <div
@@ -266,15 +266,20 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
                 </div>
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-[#0B2348] dark:text-white truncate">
-                      {title}
+                    <span className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] truncate inline-flex items-center gap-1.5">
+                      <span className="truncate">{title}</span>
+                      {!isGroup && conv.other_user?.is_lecturer && (
+                        <span className="px-1.5 py-0.2 rounded bg-[#E6F4EC] dark:bg-[#005C4B] text-[#087A45] dark:text-[#00A884] text-[9px] font-bold shrink-0">
+                          Lecturer
+                        </span>
+                      )}
                     </span>
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">
+                    <span className="text-[11px] text-slate-500 dark:text-[#8696A0] shrink-0 tabular-nums">
                       {formatTimeShort(conv.last_message_at || conv.created_at)}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2 mt-0.5">
-                    <p className="text-xs text-slate-600 dark:text-slate-400 truncate">
+                    <p className="text-xs text-slate-600 dark:text-[#8696A0] truncate">
                       <FormattedMessageText text={preview} />
                     </p>
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -285,7 +290,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
                         <Archive className="w-3 h-3 text-slate-400" aria-label="Archived" />
                       )}
                       {conv.unread_count > 0 && (
-                        <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#087A45] text-white text-[11px] font-bold flex items-center justify-center tabular-nums">
+                        <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#087A45] dark:bg-[#00A884] text-white dark:text-[#111B21] text-[11px] font-bold flex items-center justify-center tabular-nums">
                           {conv.unread_count}
                         </span>
                       )}

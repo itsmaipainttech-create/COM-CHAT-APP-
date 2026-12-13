@@ -139,11 +139,102 @@ export function getHighestRole(roles: AppRole[]): AppRole {
   return 'user';
 }
 
-export function getRoleDisplayLabel(globalRole: AppRole, groupRole?: 'leader' | 'member' | null): string {
-  if (globalRole === 'super_admin') return 'Super Admin';
-  if (globalRole === 'admin') return 'Admin';
+export function getRoleDisplayLabel(
+  globalRole: AppRole,
+  groupRole?: 'leader' | 'member' | null,
+  isLecturer?: boolean
+): string {
+  if (globalRole === 'super_admin') return isLecturer ? 'Super Admin · Lecturer' : 'Super Admin';
+  if (globalRole === 'admin') return isLecturer ? 'Lecturer · Admin' : 'Admin';
+  if (isLecturer) return 'Lecturer';
   if (groupRole === 'leader') return 'Group Leader';
   return 'Member';
+}
+
+export async function verifyLecturerPortalLogin(fullName: string, staffCode: string): Promise<{
+  ok: boolean;
+  claimed?: boolean;
+  auth_email?: string;
+  lecturer_name?: string;
+  staff_code?: string;
+  email?: string | null;
+  courses_taught?: string[];
+  error?: string;
+}> {
+  const { data, error } = await supabase.rpc('verify_lecturer_login', {
+    p_name: fullName.trim(),
+    p_code: staffCode.trim(),
+  });
+  if (error) {
+    return {
+      ok: false,
+      error: 'Lecturer portal RPC unavailable. Run migration 004 in Supabase SQL Editor.',
+    };
+  }
+  return data;
+}
+
+export async function claimLecturerPortalInvite(fullName: string, staffCode: string): Promise<{
+  ok: boolean;
+  lecturer_name?: string;
+  courses_taught?: string[];
+  error?: string;
+}> {
+  const { data, error } = await supabase.rpc('claim_lecturer_invite', {
+    p_name: fullName.trim(),
+    p_code: staffCode.trim(),
+  });
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+  return data;
+}
+
+export async function resetLecturerPasswordByCode(
+  fullName: string,
+  staffCode: string,
+  newPassword: string
+): Promise<{ ok: boolean; auth_email?: string; error?: string }> {
+  const { data, error } = await supabase.rpc('reset_lecturer_password_by_code', {
+    p_name: fullName.trim(),
+    p_code: staffCode.trim(),
+    p_new_password: newPassword,
+  });
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+  return data;
+}
+
+export async function superAdminDeleteUser(targetUserId: string): Promise<{
+  ok: boolean;
+  deleted_name?: string;
+  deleted_admission_number?: string;
+  error?: string;
+}> {
+  const { data, error } = await supabase.rpc('super_admin_delete_user', {
+    p_target_user_id: targetUserId,
+  });
+  if (error) {
+    return {
+      ok: false,
+      error: error.message || 'Failed to delete user. Ensure migration 004 is applied in Supabase SQL Editor.',
+    };
+  }
+  return data;
+}
+
+export function buildLecturerShareLink(fullName: string, staffCode: string): string {
+  const baseUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}${window.location.pathname}`
+      : 'https://useemaipaint-pixel.github.io/ZACAST-CS-CONNECT/';
+  const params = new URLSearchParams({
+    portal: 'lecturer',
+    name: fullName.trim(),
+    code: staffCode.trim().toUpperCase(),
+  });
+  return `${baseUrl}?${params.toString()}`;
 }
 
 export function formatFileSize(bytes: number | null | undefined): string {

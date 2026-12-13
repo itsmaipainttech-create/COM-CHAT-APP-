@@ -3,6 +3,7 @@ import { motion } from 'motion/react';
 import {
   AlertCircle,
   ArrowLeft,
+  BookOpen,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -12,16 +13,20 @@ import {
   Mail,
   MessageCircle,
   Phone,
+  ShieldCheck,
   Sparkles,
   User,
 } from 'lucide-react';
 import {
   admissionToAuthEmail,
+  claimLecturerPortalInvite,
   nameToFallbackAuthEmail,
   normalizeAdmissionNumber,
+  resetLecturerPasswordByCode,
   resolveLoginIdentity,
   supabase,
   validateRegistrationFields,
+  verifyLecturerPortalLogin,
 } from '../lib/supabase';
 import {
   extractSupabaseErrorMessage,
@@ -37,7 +42,7 @@ interface AuthScreenProps {
   onSignedIn: () => void;
 }
 
-type AuthMode = 'login' | 'register' | 'recovery';
+type AuthMode = 'login' | 'register' | 'recovery' | 'lecturer' | 'lecturer_recovery';
 type RecoveryChannel = 'email' | 'whatsapp';
 
 interface DetectedRosterInfo {
@@ -76,6 +81,28 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
   const [otpCode, setOtpCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [waNotConfigured, setWaNotConfigured] = useState(false);
+
+  // Lecturer Portal fields
+  const [lecName, setLecName] = useState('');
+  const [lecCode, setLecCode] = useState('');
+  const [lecPassword, setLecPassword] = useState('');
+  const [lecNewPassword, setLecNewPassword] = useState('');
+
+  // Auto-open Lecturer Portal when opened via Super Admin share link (?portal=lecturer&name=...&code=...)
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('portal') === 'lecturer') {
+        setMode('lecturer');
+        const qName = params.get('name');
+        const qCode = params.get('code');
+        if (qName) setLecName(qName);
+        if (qCode) setLecCode(qCode.toUpperCase());
+      }
+    } catch {
+      // Ignore URL parse errors
+    }
+  }, []);
 
   // Live admission number auto-detection (local 215 PDF roster + DB student_roster avatar)
   useEffect(() => {
@@ -446,10 +473,154 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
     }
   };
 
+  const handleLecturerLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setInfoMsg(null);
+
+    const trimmedName = lecName.trim();
+    const trimmedCode = lecCode.trim().toUpperCase();
+    if (trimmedName.length < 2) {
+      setErrorMsg('Enter your full name exactly as provided by the Super Admin.');
+      return;
+    }
+    if (trimmedCode.length < 3) {
+      setErrorMsg('Enter your Lecturer Staff Access Code.');
+      return;
+    }
+    if (lecPassword.length < 1) {
+      setErrorMsg('Enter your password (or choose a new password if this is your first login).');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const verified = await verifyLecturerPortalLogin(trimmedName, trimmedCode);
+      if (!verified.ok) {
+        setErrorMsg(verified.error || 'Invalid Lecturer Name or Staff Code.');
+        return;
+      }
+
+      const resolvedName = verified.lecturer_name || trimmedName;
+      const resolvedCode = verified.staff_code || trimmedCode;
+
+      if (verified.claimed && verified.auth_email) {
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email: verified.auth_email,
+          password: lecPassword,
+        });
+        if (error) {
+          setErrorMsg(
+            error.message.includes('Invalid login credentials')
+              ? 'Incorrect password. Tap "Forgot Lecturer Password?" below to reset using your Staff Code.'
+              : error.message
+          );
+          return;
+        }
+        if (data.session) {
+          await claimLecturerPortalInvite(resolvedName, resolvedCode);
+          onSignedIn();
+        }
+        return;
+      }
+
+      // First-time Lecturer activation
+      const passErr = validatePasswordInput(lecPassword);
+      if (passErr) {
+        setErrorMsg(`First-time setup: ${passErr}`);
+        return;
+      }
+
+      const safeCodeSlug = resolvedCode.toLowerCase().replace(/[^a-z0-9]/g, '') || 'staff';
+      const lecAuthEmail = `${safeCodeSlug}.${Date.now().toString(36)}@lecturers.zacast.edu.ng`;
+
+      const { data: signUpData, error: signUpErr } = await supabase.auth.signUp({
+        email: lecAuthEmail,
+        password: lecPassword,
+        options: {
+          data: {
+            full_name: resolvedName,
+            is_lecturer: true,
+            contact_email: verified.email || '',
+          },
+        },
+      });
+
+      if (signUpErr) {
+        setErrorMsg(signUpErr.message);
+        return;
+      }
+
+      if (!signUpData.session) {
+        const { error: loginRetryErr } = await supabase.auth.signInWithPassword({
+          email: lecAuthEmail,
+          password: lecPassword,
+        });
+        if (loginRetryErr) {
+          setErrorMsg('Lecturer account created, but email confirmation is active in Supabase Auth. Confirm email or disable confirmation.');
+          return;
+        }
+      }
+
+      const claimRes = await claimLecturerPortalInvite(resolvedName, resolvedCode);
+      if (!claimRes.ok) {
+        setErrorMsg(claimRes.error || 'Could not activate Lecturer Admin permissions.');
+        return;
+      }
+
+      onSignedIn();
+    } catch (err) {
+      setErrorMsg(extractSupabaseErrorMessage(err, 'Lecturer login failed.'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLecturerPasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setInfoMsg(null);
+
+    if (lecName.trim().length < 2 || lecCode.trim().length < 3) {
+      setErrorMsg('Enter both your Full Name and Lecturer Staff Code.');
+      return;
+    }
+    const passErr = validatePasswordInput(lecNewPassword);
+    if (passErr) {
+      setErrorMsg(passErr);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const res = await resetLecturerPasswordByCode(lecName, lecCode, lecNewPassword);
+      if (!res.ok || !res.auth_email) {
+        setErrorMsg(res.error || 'Could not reset lecturer password.');
+        return;
+      }
+      const { data: signInData, error: signInErr } = await supabase.auth.signInWithPassword({
+        email: res.auth_email,
+        password: lecNewPassword,
+      });
+      if (!signInErr && signInData.session) {
+        onSignedIn();
+        return;
+      }
+      setInfoMsg('Lecturer password updated! Sign in with your new password.');
+      setMode('lecturer');
+      setLecPassword('');
+      setLecNewPassword('');
+    } catch (err) {
+      setErrorMsg(extractSupabaseErrorMessage(err, 'Password reset failed.'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
   return (
-    <div className="min-h-screen flex flex-col lg:flex-row bg-[#F4F6F8] dark:bg-[#0B111A]">
+    <div className="min-h-screen flex flex-col lg:flex-row bg-[#F4F6F8] dark:bg-[#0B141A]">
       {/* Left Desktop Brand Column */}
-      <div className="hidden lg:flex lg:w-5/12 xl:w-1/2 bg-[#0B2348] text-white flex-col justify-between p-12 relative overflow-hidden">
+      <div className="hidden lg:flex lg:w-5/12 xl:w-1/2 bg-[#0B2348] dark:bg-[#111B21] text-white flex-col justify-between p-12 relative overflow-hidden">
         <div className="flex items-center gap-4 z-10">
           <div className="w-14 h-14 rounded-2xl bg-white p-1.5 flex items-center justify-center shrink-0">
             <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-full h-full object-contain" />
@@ -512,28 +683,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           initial={{ opacity: 0, y: 14, scale: 0.985 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-          className="w-full max-w-md mx-auto my-6 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm"
+          className="w-full max-w-md mx-auto my-6 bg-white dark:bg-[#111B21] rounded-2xl border border-slate-200 dark:border-[#222D34] p-6 sm:p-8 shadow-sm"
         >
           {/* Header */}
           <div className="text-center mb-5">
             <div className="w-14 h-14 mx-auto mb-3 hidden lg:flex items-center justify-center">
               <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-full h-full object-contain" />
             </div>
-            <h2 className="text-xl font-bold text-[#0B2348] dark:text-white">
+            <h2 className="text-xl font-bold text-[#0B2348] dark:text-[#E9EDEF]">
               {mode === 'login' && 'Sign in to your account'}
               {mode === 'register' && 'Create student account'}
               {mode === 'recovery' && 'Reset password with OTP'}
+              {mode === 'lecturer' && 'Lecturer Portal'}
+              {mode === 'lecturer_recovery' && 'Lecturer Password Reset'}
             </h2>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            <p className="mt-1 text-xs text-slate-500 dark:text-[#8696A0]">
               {mode === 'login' && 'Use your Admission Number or Full Name with your password'}
               {mode === 'register' && 'Enter your Admission Number to auto-fill, or sign up with your name'}
               {mode === 'recovery' && 'Receive a 6-digit OTP via Gmail or WhatsApp number'}
+              {mode === 'lecturer' && 'Sign in with your Name and Super Admin Staff Access Code'}
+              {mode === 'lecturer_recovery' && 'Reset your Lecturer Admin password with your Staff Code'}
             </p>
           </div>
 
           {/* Mode Tabs */}
-          {mode !== 'recovery' && (
-            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl mb-5">
+          {(mode === 'login' || mode === 'register') && (
+            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-[#202C33] rounded-xl mb-5">
               <button
                 type="button"
                 onClick={() => {
@@ -647,6 +822,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
               >
                 {loading ? 'Signing in...' : 'Sign In'}
               </button>
+
+              <div className="pt-3 border-t border-slate-100 dark:border-[#222D34]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('lecturer');
+                    setErrorMsg(null);
+                    setInfoMsg(null);
+                  }}
+                  className="w-full min-h-[44px] rounded-xl border border-[#0B2348]/20 dark:border-[#00A884]/40 bg-slate-50 dark:bg-[#202C33] hover:bg-slate-100 dark:hover:bg-[#2A3942] text-[#0B2348] dark:text-[#00A884] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <BookOpen className="w-4 h-4" />
+                  Lecturer Portal / Staff Sign In
+                </button>
+              </div>
             </form>
           )}
 
@@ -1035,12 +1225,198 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
                   setErrorMsg(null);
                   setInfoMsg(null);
                 }}
-                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-[#0B2348] cursor-pointer"
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-medium text-slate-600 dark:text-[#8696A0] hover:text-[#0B2348] dark:hover:text-[#E9EDEF] cursor-pointer"
               >
                 <ArrowLeft className="w-4 h-4" />
                 Back to Sign In
               </button>
             </div>
+          )}
+
+          {/* LECTURER PORTAL LOGIN / ACTIVATION */}
+          {mode === 'lecturer' && (
+            <form onSubmit={handleLecturerLogin} className="space-y-4">
+              <div className="rounded-xl bg-[#E6F4EC] dark:bg-[#005C4B]/30 border border-[#087A45]/25 dark:border-[#00A884]/30 p-3 flex items-start gap-2.5 text-xs text-[#0B2348] dark:text-[#E9EDEF]">
+                <ShieldCheck className="w-4 h-4 text-[#087A45] dark:text-[#00A884] shrink-0 mt-0.5" />
+                <p>
+                  Lecturers automatically receive <strong>Admin</strong> permissions, full access to all groups, department documents, courses, and student editing.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-[#D1D7DB] mb-1.5">
+                  Lecturer Full Name *
+                </label>
+                <div className="relative">
+                  <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={lecName}
+                    onChange={(e) => setLecName(e.target.value)}
+                    placeholder="e.g. Mal. Muhammad Bello"
+                    required
+                    minLength={2}
+                    className="w-full min-h-[44px] pl-10 pr-3 py-2.5 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-sm text-slate-900 dark:text-[#E9EDEF] focus:outline-none focus:ring-2 focus:ring-[#00A884]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-[#D1D7DB] mb-1.5">
+                  Lecturer Staff Code *
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={lecCode}
+                    onChange={(e) => setLecCode(e.target.value.toUpperCase())}
+                    placeholder="e.g. ZAC-LEC-4829"
+                    required
+                    minLength={3}
+                    className="w-full min-h-[44px] pl-10 pr-3 py-2.5 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-sm font-mono uppercase text-slate-900 dark:text-[#E9EDEF] focus:outline-none focus:ring-2 focus:ring-[#00A884]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-[#D1D7DB] mb-1.5">
+                  Password *{' '}
+                  <span className="font-normal text-slate-400">(first time: set 8+ chars)</span>
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={lecPassword}
+                    onChange={(e) => setLecPassword(e.target.value)}
+                    placeholder="Enter or create your password"
+                    required
+                    className="w-full min-h-[44px] pl-10 pr-11 py-2.5 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-sm text-slate-900 dark:text-[#E9EDEF] focus:outline-none focus:ring-2 focus:ring-[#00A884]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('lecturer_recovery');
+                    setErrorMsg(null);
+                    setInfoMsg(null);
+                  }}
+                  className="text-xs font-semibold text-[#087A45] dark:text-[#00A884] hover:underline cursor-pointer"
+                >
+                  Forgot Lecturer Password?
+                </button>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full min-h-[46px] rounded-xl bg-[#087A45] dark:bg-[#00A884] hover:bg-[#066337] disabled:opacity-60 text-white font-semibold text-sm transition-colors cursor-pointer"
+              >
+                {loading ? 'Verifying & Signing in...' : 'Sign In as Lecturer Admin'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('login');
+                  setErrorMsg(null);
+                  setInfoMsg(null);
+                }}
+                className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 text-xs font-medium text-slate-600 dark:text-[#8696A0] hover:text-[#0B2348] dark:hover:text-[#E9EDEF] cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Back to Student Sign In
+              </button>
+            </form>
+          )}
+
+          {/* LECTURER FORGOT PASSWORD */}
+          {mode === 'lecturer_recovery' && (
+            <form onSubmit={handleLecturerPasswordReset} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-[#D1D7DB] mb-1.5">
+                  Lecturer Full Name *
+                </label>
+                <input
+                  type="text"
+                  value={lecName}
+                  onChange={(e) => setLecName(e.target.value)}
+                  placeholder="Exact lecturer name"
+                  required
+                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-sm text-slate-900 dark:text-[#E9EDEF]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-[#D1D7DB] mb-1.5">
+                  Staff Access Code *
+                </label>
+                <input
+                  type="text"
+                  value={lecCode}
+                  onChange={(e) => setLecCode(e.target.value.toUpperCase())}
+                  placeholder="e.g. ZAC-LEC-4829"
+                  required
+                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-sm font-mono uppercase text-slate-900 dark:text-[#E9EDEF]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-[#D1D7DB] mb-1.5">
+                  New Password * (min 8 characters)
+                </label>
+                <input
+                  type="password"
+                  value={lecNewPassword}
+                  onChange={(e) => setLecNewPassword(e.target.value)}
+                  placeholder="Create a strong new password"
+                  required
+                  minLength={8}
+                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-sm text-slate-900 dark:text-[#E9EDEF]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full min-h-[46px] rounded-xl bg-[#087A45] dark:bg-[#00A884] hover:bg-[#066337] disabled:opacity-60 text-white font-semibold text-sm cursor-pointer"
+              >
+                {loading ? 'Resetting password...' : 'Reset Password & Sign In'}
+              </button>
+
+              <div className="flex items-center justify-between pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('lecturer');
+                    setErrorMsg(null);
+                  }}
+                  className="text-xs font-medium text-slate-500 hover:text-[#0B2348] dark:hover:text-[#E9EDEF] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" /> Lecturer Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('recovery');
+                    resetRecoveryState('email');
+                  }}
+                  className="text-xs font-semibold text-[#087A45] dark:text-[#00A884] hover:underline cursor-pointer"
+                >
+                  Use Gmail / WhatsApp OTP
+                </button>
+              </div>
+            </form>
           )}
         </motion.div>
 

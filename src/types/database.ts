@@ -13,16 +13,33 @@ export interface Profile {
   admission_number_normalized?: string;
   serial_number?: number | null;
   phone_number: string;
+  email?: string | null;
   avatar_url: string | null;
   about: string;
   department: string;
   programme_level: string | null;
+  is_lecturer?: boolean;
+  courses_taught?: string[];
+  staff_code?: string | null;
   is_verified: boolean;
   account_status: AccountStatus;
   is_online: boolean;
   last_seen_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface LecturerInvite {
+  id: string;
+  full_name: string;
+  staff_code: string;
+  email: string | null;
+  courses_taught: string[];
+  claimed_by: string | null;
+  created_by: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at?: string;
 }
 
 export interface StudentRosterRow {
@@ -272,5 +289,6 @@ export type MainTab =
   | 'documents'
   | 'directory'
   | 'notifications'
+  | 'lecturer'
   | 'profile'
   | 'admin';

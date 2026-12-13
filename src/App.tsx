@@ -6,6 +6,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
+  BookOpen,
   CircleDot,
   FileText,
   GraduationCap,
@@ -24,6 +25,8 @@ import { Capacitor } from '@capacitor/core';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { getHighestRole, getRoleDisplayLabel, supabase } from './lib/supabase';
 import { getAppLockConfig, isAppLockEnabled } from './lib/appLock';
+import { initFontPreferences } from './lib/fontPreferences';
+import { unlockCallAudio } from './lib/callSounds';
 import type {
   AppRole,
   CallType,
@@ -49,11 +52,25 @@ import { DirectoryPanel } from './components/DirectoryPanel';
 import { NotificationsPanel } from './components/NotificationsPanel';
 import { ProfileSettingsPanel } from './components/ProfileSettingsPanel';
 import { AdminDashboard } from './components/AdminDashboard';
+import { LecturerHubPanel } from './components/LecturerHubPanel';
 import { UserProfileModal } from './components/UserProfileModal';
 import { Avatar } from './components/Avatar';
 import { AutoPWAInstallPrompt, PWAInstallButton } from './components/PWAInstallButton';
 
 const CACHED_CONVERSATIONS_KEY = 'zacast_cached_conversations_v1';
+const CACHED_PROFILE_KEY = 'zacast_cached_profile_v1';
+const CACHED_ROLES_KEY = 'zacast_cached_roles_v1';
+const CACHED_PREFS_KEY = 'zacast_cached_prefs_v1';
+const CACHED_ALL_PROFILES_KEY = 'zacast_cached_all_profiles_v1';
+
+function readCachedJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 export default function App() {
   const [showSplash, setShowSplash] = useState(true);
@@ -62,27 +79,26 @@ export default function App() {
 
   const [authUserId, setAuthUserId] = useState<string | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [profile, setProfile] = useState<Profile | null>(null);
-  const [roles, setRoles] = useState<AppRole[]>(['user']);
-  const [preferences, setPreferences] = useState<UserPreferences | null>(null);
+  const [profile, setProfile] = useState<Profile | null>(() => readCachedJson<Profile | null>(CACHED_PROFILE_KEY, null));
+  const [roles, setRoles] = useState<AppRole[]>(() => readCachedJson<AppRole[]>(CACHED_ROLES_KEY, ['user']));
+  const [preferences, setPreferences] = useState<UserPreferences | null>(() =>
+    readCachedJson<UserPreferences | null>(CACHED_PREFS_KEY, null)
+  );
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     return (localStorage.getItem('zacast_theme') as 'light' | 'dark') || 'light';
   });
 
   const [activeTab, setActiveTab] = useState<MainTab>('chats');
-  const [conversations, setConversations] = useState<ConversationSummary[]>(() => {
-    try {
-      const raw = localStorage.getItem(CACHED_CONVERSATIONS_KEY);
-      return raw ? (JSON.parse(raw) as ConversationSummary[]) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [conversations, setConversations] = useState<ConversationSummary[]>(() =>
+    readCachedJson<ConversationSummary[]>(CACHED_CONVERSATIONS_KEY, [])
+  );
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
   const [aiChatOpen, setAiChatOpen] = useState(false);
   const [aiPrefillPrompt, setAiPrefillPrompt] = useState<string | null>(null);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
-  const [allProfiles, setAllProfiles] = useState<Profile[]>([]);
+  const [allProfiles, setAllProfiles] = useState<Profile[]>(() =>
+    readCachedJson<Profile[]>(CACHED_ALL_PROFILES_KEY, [])
+  );
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
   const [activeStatusUserIds, setActiveStatusUserIds] = useState<Set<string>>(new Set());
   const [blockedUserIds, setBlockedUserIds] = useState<Set<string>>(new Set());
@@ -116,6 +132,22 @@ export default function App() {
     localStorage.setItem('zacast_theme', theme);
   }, [theme]);
 
+  // Apply saved App & Chat Google Fonts
+  useEffect(() => {
+    initFontPreferences(profile?.id || authUserId || undefined);
+  }, [authUserId, profile?.id]);
+
+  // Unlock Web Audio ringtone engine on first gesture
+  useEffect(() => {
+    const unlock = () => unlockCallAudio();
+    window.addEventListener('pointerdown', unlock, { once: true, passive: true });
+    window.addEventListener('keydown', unlock, { once: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
   // Native Android Capacitor initialization
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
@@ -128,7 +160,7 @@ export default function App() {
       }
       try {
         const { StatusBar, Style } = await import('@capacitor/status-bar');
-        await StatusBar.setBackgroundColor({ color: '#0B2348' });
+        await StatusBar.setBackgroundColor({ color: theme === 'dark' ? '#202C33' : '#0B2348' });
         await StatusBar.setStyle({ style: Style.Dark });
       } catch {
         // Ignore
@@ -154,7 +186,7 @@ export default function App() {
         // Ignore
       }
     })();
-  }, [activeTab, aiChatOpen, profileModalTarget, selectedConvId]);
+  }, [activeTab, aiChatOpen, profileModalTarget, selectedConvId, theme]);
 
   // Auth listener & initial app-lock check
   useEffect(() => {
@@ -256,23 +288,54 @@ export default function App() {
   }, []);
 
   const loadUserContext = useCallback(async (uid: string) => {
-    const [{ data: prof }, { data: roleRows }, { data: prefRow }, { data: dirProfiles }] = await Promise.all([
-      supabase.from('profiles').select('*').eq('id', uid).maybeSingle(),
-      supabase.from('user_roles').select('role').eq('user_id', uid),
-      supabase.from('user_preferences').select('*').eq('user_id', uid).maybeSingle(),
-      supabase.from('profiles').select('*').eq('account_status', 'active').order('full_name'),
-    ]);
+    try {
+      const [{ data: prof }, { data: roleRows }, { data: prefRow }, { data: dirProfiles }] = await Promise.all([
+        supabase.from('profiles').select('*').eq('id', uid).maybeSingle(),
+        supabase.from('user_roles').select('role').eq('user_id', uid),
+        supabase.from('user_preferences').select('*').eq('user_id', uid).maybeSingle(),
+        supabase.from('profiles').select('*').eq('account_status', 'active').order('full_name'),
+      ]);
 
-    if (prof) setProfile(prof as Profile);
-    setRoles((roleRows || []).map((r) => r.role as AppRole));
-    if (prefRow) {
-      const p = prefRow as UserPreferences;
-      setPreferences(p);
-      if (p.theme === 'dark' || p.theme === 'light') {
-        setTheme(p.theme);
+      if (prof) {
+        setProfile(prof as Profile);
+        try {
+          localStorage.setItem(CACHED_PROFILE_KEY, JSON.stringify(prof));
+        } catch {
+          // Ignore cache write errors
+        }
       }
+      if (roleRows) {
+        const resolvedRoles = roleRows.map((r) => r.role as AppRole);
+        setRoles(resolvedRoles);
+        try {
+          localStorage.setItem(CACHED_ROLES_KEY, JSON.stringify(resolvedRoles));
+        } catch {
+          // Ignore cache write errors
+        }
+      }
+      if (prefRow) {
+        const p = prefRow as UserPreferences;
+        setPreferences(p);
+        try {
+          localStorage.setItem(CACHED_PREFS_KEY, JSON.stringify(p));
+        } catch {
+          // Ignore cache write errors
+        }
+        if (p.theme === 'dark' || p.theme === 'light') {
+          setTheme(p.theme);
+        }
+      }
+      if (dirProfiles) {
+        setAllProfiles(dirProfiles as Profile[]);
+        try {
+          localStorage.setItem(CACHED_ALL_PROFILES_KEY, JSON.stringify(dirProfiles));
+        } catch {
+          // Ignore cache write errors
+        }
+      }
+    } catch {
+      // Retain offline cached state if network call fails
     }
-    if (dirProfiles) setAllProfiles(dirProfiles as Profile[]);
   }, []);
 
   const loadConversations = useCallback(async (uid: string) => {
@@ -378,16 +441,18 @@ export default function App() {
 
   // Load initial data when signed in
   useEffect(() => {
+    if (!authReady) return;
     if (!authUserId) {
       setProfile(null);
       return;
     }
+    if (!isOnline) return;
     void loadUserContext(authUserId);
     void loadConversations(authUserId);
     void loadNotifications(authUserId);
     void loadActiveStatusUsers();
     void loadBlockedUsers(authUserId);
-  }, [authUserId, loadActiveStatusUsers, loadBlockedUsers, loadConversations, loadNotifications, loadUserContext]);
+  }, [authReady, authUserId, isOnline, loadActiveStatusUsers, loadBlockedUsers, loadConversations, loadNotifications, loadUserContext]);
 
   // Online presence heartbeat & Realtime subscriptions
   useEffect(() => {
@@ -556,7 +621,7 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
-    if (authUserId) {
+    if (authUserId && isOnline) {
       await supabase
         .from('profiles')
         .update({ is_online: false, last_seen_at: new Date().toISOString() })
@@ -564,8 +629,16 @@ export default function App() {
     }
     await supabase.auth.signOut();
     localStorage.removeItem(CACHED_CONVERSATIONS_KEY);
+    localStorage.removeItem(CACHED_PROFILE_KEY);
+    localStorage.removeItem(CACHED_ROLES_KEY);
+    localStorage.removeItem(CACHED_PREFS_KEY);
+    localStorage.removeItem(CACHED_ALL_PROFILES_KEY);
     setSelectedConvId(null);
     setConversations([]);
+    setProfile(null);
+    setRoles(['user']);
+    setPreferences(null);
+    setAllProfiles([]);
   };
 
   const selectedConversation = useMemo(
@@ -582,45 +655,47 @@ export default function App() {
     [notifications]
   );
 
+  const hasOfflineCachedSession = Boolean(authUserId || profile);
+
   const renderCurrentContent = () => {
     if (showSplash) return null;
 
-    if (!isOnline && !viewCachedOffline) {
+    if (!isOnline && !viewCachedOffline && !hasOfflineCachedSession) {
       return (
         <OfflineScreen
           isChecking={isChecking}
           onRetry={() => void recheckConnection()}
-          hasCachedSession={Boolean(authUserId)}
+          hasCachedSession={false}
           onViewCached={() => setViewCachedOffline(true)}
         />
       );
     }
 
-    if (!authReady) {
+    if (!authReady && !hasOfflineCachedSession) {
       return (
-        <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A]">
-          <div className="w-8 h-8 rounded-full border-2 border-[#087A45] border-t-transparent animate-spin" />
+        <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B141A]">
+          <div className="w-8 h-8 rounded-full border-2 border-[#087A45] dark:border-[#00A884] border-t-transparent animate-spin" />
         </div>
       );
     }
 
-    if (!authUserId) {
+    if (!authUserId && !profile) {
       return <AuthScreen onSignedIn={() => void recheckConnection()} />;
     }
 
     if (profile && profile.account_status !== 'active') {
       return (
-        <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-6">
+        <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B141A] p-6">
           <motion.div
             initial={{ opacity: 0, scale: 0.96, y: 12 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-4"
+            className="max-w-md w-full rounded-2xl bg-white dark:bg-[#202C33] border border-slate-200 dark:border-[#222D34] p-8 text-center space-y-4"
           >
             <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-16 h-16 mx-auto object-contain" />
-            <h1 className="text-xl font-bold text-[#0B2348] dark:text-white">
+            <h1 className="text-xl font-bold text-[#0B2348] dark:text-[#E9EDEF]">
               {profile.account_status === 'pending' ? 'Account Pending Approval' : 'Account Suspended'}
             </h1>
-            <p className="text-sm text-slate-600 dark:text-slate-400">
+            <p className="text-sm text-slate-600 dark:text-[#8696A0]">
               {profile.account_status === 'pending'
                 ? 'Your registration is awaiting administrator approval. Once approved, tap Refresh Status.'
                 : 'Your account has been suspended by a department administrator.'}
@@ -628,15 +703,15 @@ export default function App() {
             <div className="flex gap-3 justify-center pt-2">
               <button
                 type="button"
-                onClick={() => void loadUserContext(authUserId)}
-                className="min-h-[42px] px-4 rounded-xl bg-[#087A45] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                onClick={() => authUserId && void loadUserContext(authUserId)}
+                className="min-h-[42px] px-4 rounded-xl bg-[#087A45] dark:bg-[#00A884] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <RefreshCw className="w-4 h-4" /> Refresh Status
               </button>
               <button
                 type="button"
                 onClick={() => void handleSignOut()}
-                className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-[#2A3942] dark:text-[#E9EDEF] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <LogOut className="w-4 h-4" /> Sign Out
               </button>
@@ -650,6 +725,7 @@ export default function App() {
   };
 
   const gateView = renderCurrentContent();
+  const isLecturerUser = Boolean(profile?.is_lecturer || globalRole === 'super_admin');
 
   const navItems: Array<{ id: MainTab; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }> = [
     { id: 'chats', label: 'Chats', icon: MessageSquare, badge: totalUnreadChats },
@@ -657,6 +733,7 @@ export default function App() {
     { id: 'status', label: 'Status', icon: CircleDot },
     { id: 'calls', label: 'Calls', icon: Phone },
     { id: 'documents', label: 'Docs', icon: FileText },
+    ...(isLecturerUser ? [{ id: 'lecturer' as MainTab, label: 'Lecturer', icon: BookOpen }] : []),
   ];
 
   const hideMobileChrome = activeTab === 'chats' && (Boolean(selectedConversation) || aiChatOpen);
@@ -668,11 +745,11 @@ export default function App() {
       </AnimatePresence>
 
       <AnimatePresence>
-        {!showSplash && authUserId && profile && isAppLocked && (
+        {!showSplash && (authUserId || profile) && profile && isAppLocked && (
           <AppLockScreen
             key="app-lock"
             profile={profile}
-            roleLabel={getRoleDisplayLabel(globalRole)}
+            roleLabel={getRoleDisplayLabel(globalRole, null, profile.is_lecturer)}
             onUnlocked={() => setIsAppLocked(false)}
             onSignOut={() => void handleSignOut()}
           />
@@ -682,12 +759,12 @@ export default function App() {
       {!showSplash && gateView ? (
         gateView
       ) : !showSplash ? (
-        <div className="h-[100dvh] w-full max-w-full flex flex-col overflow-hidden bg-[#F4F6F8] dark:bg-[#0B111A] text-[#0B2348] dark:text-slate-100">
-          {!isOnline && viewCachedOffline && (
-            <div className="bg-amber-600 text-white px-4 py-1.5 text-xs font-medium flex items-center justify-between gap-2 shrink-0">
+        <div className="h-[100dvh] w-full max-w-full flex flex-col overflow-hidden bg-[#F4F6F8] dark:bg-[#0B141A] text-[#0B2348] dark:text-[#E9EDEF]">
+          {!isOnline && (
+            <div className="bg-amber-600 dark:bg-[#202C33] dark:border-b dark:border-amber-500/40 text-white dark:text-amber-300 px-4 py-1.5 text-xs font-medium flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <WifiOff className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">Offline mode — showing cached chats. New text messages are queued until online.</span>
+                <span className="truncate">Offline Mode — Browsing cached chats, groups, docs &amp; directory. Outgoing messages queue automatically.</span>
               </div>
               <button
                 type="button"
@@ -703,7 +780,7 @@ export default function App() {
           <header
             className={`${
               hideMobileChrome ? 'hidden lg:flex' : 'flex'
-            } items-center justify-between gap-2 sm:gap-3 px-2.5 sm:px-4 h-14 w-full max-w-full bg-[#0B2348] text-white shrink-0 border-b border-white/10`}
+            } items-center justify-between gap-2 sm:gap-3 px-2.5 sm:px-4 h-14 w-full max-w-full bg-[#0B2348] dark:bg-[#202C33] text-white dark:text-[#E9EDEF] shrink-0 border-b border-white/10 dark:border-[#222D34]`}
           >
             <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
               <div className="w-8 h-8 rounded-lg bg-white p-0.5 flex items-center justify-center shrink-0">
@@ -728,7 +805,7 @@ export default function App() {
                 aria-label="ND 2 Students Directory"
                 title="All 215 ND 2 Students"
                 className={`min-h-[36px] px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                  activeTab === 'directory' ? 'bg-[#087A45] text-white' : 'bg-white/10 hover:bg-white/20 text-white'
+                  activeTab === 'directory' ? 'bg-[#087A45] dark:bg-[#00A884] text-white' : 'bg-white/10 hover:bg-white/20 text-white'
                 }`}
               >
                 <GraduationCap className="w-4 h-4" />
@@ -747,6 +824,23 @@ export default function App() {
                 </button>
               )}
 
+              {isLecturerUser && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('lecturer');
+                    setSelectedConvId(null);
+                  }}
+                  aria-label="Lecturer Hub"
+                  className={`hidden sm:inline-flex min-h-[36px] px-2.5 rounded-xl text-xs font-semibold items-center gap-1.5 cursor-pointer transition-colors ${
+                    activeTab === 'lecturer' ? 'bg-[#087A45] dark:bg-[#00A884] text-white' : 'bg-white/10 hover:bg-white/20 text-white'
+                  }`}
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Lecturer</span>
+                </button>
+              )}
+
               {isAdmin && (
                 <button
                   type="button"
@@ -756,7 +850,7 @@ export default function App() {
                   }}
                   aria-label="Admin Dashboard"
                   className={`min-h-[36px] px-2.5 sm:px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                    activeTab === 'admin' ? 'bg-[#087A45] text-white' : 'bg-white/10 hover:bg-white/20 text-white'
+                    activeTab === 'admin' ? 'bg-[#087A45] dark:bg-[#00A884] text-white' : 'bg-white/10 hover:bg-white/20 text-white'
                   }`}
                 >
                   <Shield className="w-3.5 h-3.5" />
@@ -803,7 +897,7 @@ export default function App() {
           {/* Main Content Area */}
           <div className="flex-1 flex min-h-0 overflow-hidden">
             {/* Desktop Navigation Rail */}
-            <aside className="hidden lg:flex flex-col justify-between w-20 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 py-3 shrink-0">
+            <aside className="hidden lg:flex flex-col justify-between w-20 bg-white dark:bg-[#111B21] border-r border-slate-200 dark:border-[#222D34] py-3 shrink-0">
               <nav className="flex flex-col items-center gap-1.5 px-2">
                 {navItems.map((item) => {
                   const Icon = item.icon;
@@ -815,14 +909,14 @@ export default function App() {
                       onClick={() => setActiveTab(item.id)}
                       className={`relative w-full py-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
                         active
-                          ? 'bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-emerald-400'
-                          : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          ? 'bg-[#E6F4EC] dark:bg-[#00A884]/15 text-[#087A45] dark:text-[#00A884]'
+                          : 'text-slate-600 dark:text-[#8696A0] hover:bg-slate-100 dark:hover:bg-[#202C33]'
                       }`}
                     >
                       <Icon className="w-5 h-5" />
                       <span>{item.label}</span>
                       {item.badge && item.badge > 0 ? (
-                        <span className="absolute top-1.5 right-2 min-w-[18px] h-4 px-1 rounded-full bg-[#087A45] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                        <span className="absolute top-1.5 right-2 min-w-[18px] h-4 px-1 rounded-full bg-[#087A45] dark:bg-[#00A884] text-white dark:text-[#111B21] text-[10px] font-bold flex items-center justify-center tabular-nums">
                           {item.badge}
                         </span>
                       ) : null}
@@ -834,8 +928,8 @@ export default function App() {
                   onClick={() => setActiveTab('directory')}
                   className={`relative w-full py-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
                     activeTab === 'directory'
-                      ? 'bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-emerald-400'
-                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      ? 'bg-[#E6F4EC] dark:bg-[#00A884]/15 text-[#087A45] dark:text-[#00A884]'
+                      : 'text-slate-600 dark:text-[#8696A0] hover:bg-slate-100 dark:hover:bg-[#202C33]'
                   }`}
                 >
                   <GraduationCap className="w-5 h-5" />
@@ -849,8 +943,8 @@ export default function App() {
                   onClick={() => setActiveTab('profile')}
                   className={`w-full py-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
                     activeTab === 'profile'
-                      ? 'bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-emerald-400'
-                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      ? 'bg-[#E6F4EC] dark:bg-[#00A884]/15 text-[#087A45] dark:text-[#00A884]'
+                      : 'text-slate-600 dark:text-[#8696A0] hover:bg-slate-100 dark:hover:bg-[#202C33]'
                   }`}
                 >
                   <User className="w-5 h-5" />
@@ -862,7 +956,7 @@ export default function App() {
             {/* Active View */}
             <main className="flex-1 min-w-0 h-full overflow-hidden">
               {!profile ? (
-                <div className="h-full flex items-center justify-center text-xs text-slate-500">
+                <div className="h-full flex items-center justify-center text-xs text-slate-500 dark:text-[#8696A0]">
                   Loading profile...
                 </div>
               ) : (
@@ -880,8 +974,8 @@ export default function App() {
                         <div
                           className={`${
                             selectedConversation || aiChatOpen
-                              ? 'hidden lg:block lg:w-96 border-r border-slate-200 dark:border-slate-800'
-                              : 'w-full lg:w-96 lg:border-r lg:border-slate-200 dark:lg:border-slate-800'
+                              ? 'hidden lg:block lg:w-96 border-r border-slate-200 dark:border-[#222D34]'
+                              : 'w-full lg:w-96 lg:border-r lg:border-slate-200 dark:lg:border-[#222D34]'
                           } h-full shrink-0`}
                         >
                           <ChatsPanel
@@ -937,14 +1031,14 @@ export default function App() {
                               onBack={() => setAiChatOpen(false)}
                             />
                           ) : (
-                            <div className="w-full h-full flex flex-col items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-8 text-center">
+                            <div className="w-full h-full flex flex-col items-center justify-center bg-[#F4F6F8] dark:bg-[#0B141A] p-8 text-center">
                               <img
                                 src={`${import.meta.env.BASE_URL}zacast-logo.png`}
                                 alt="ZACAST Logo"
                                 className="w-28 h-28 object-contain opacity-30 mb-4"
                               />
-                              <h3 className="text-lg font-bold text-[#0B2348] dark:text-white">ZACAST CS CONNECT</h3>
-                              <p className="mt-1 text-xs text-slate-500 max-w-xs">
+                              <h3 className="text-lg font-bold text-[#0B2348] dark:text-[#E9EDEF]">ZACAST CS CONNECT</h3>
+                              <p className="mt-1 text-xs text-slate-500 dark:text-[#8696A0] max-w-xs">
                                 Select a conversation on the left, ask ZACAST AI, or tap New to message any ND 2 Computer Science member.
                               </p>
                             </div>
@@ -1018,6 +1112,20 @@ export default function App() {
                         onAppLockChanged={() => syncAppLockFlag(profile.id)}
                         onSignOut={() => void handleSignOut()}
                       />
+                    ) : activeTab === 'lecturer' && isLecturerUser ? (
+                      <LecturerHubPanel
+                        currentUser={profile}
+                        allProfiles={allProfiles}
+                        onNavigateTab={(tab) => setActiveTab(tab)}
+                        onOpenAI={() => {
+                          setSelectedConvId(null);
+                          setActiveTab('chats');
+                          setAiChatOpen(true);
+                        }}
+                        onMessageStudent={(target) => void handleOpenDirectChatWithUser(target)}
+                        onViewProfile={(target) => setProfileModalTarget(target)}
+                        onProfileUpdated={() => void loadUserContext(profile.id)}
+                      />
                     ) : activeTab === 'admin' && isAdmin ? (
                       <AdminDashboard
                         currentUser={profile}
@@ -1035,7 +1143,9 @@ export default function App() {
           <nav
             className={`${
               hideMobileChrome ? 'hidden' : 'grid lg:hidden'
-            } grid-cols-5 items-center h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 pb-safe shrink-0`}
+            } ${
+              navItems.length === 6 ? 'grid-cols-6' : 'grid-cols-5'
+            } items-center h-14 bg-white dark:bg-[#202C33] border-t border-slate-200 dark:border-[#222D34] pb-safe shrink-0`}
             aria-label="Main navigation"
           >
             {navItems.map((item) => {
@@ -1050,20 +1160,20 @@ export default function App() {
                     setSelectedConvId(null);
                   }}
                   className={`relative h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold cursor-pointer transition-colors ${
-                    active ? 'text-[#087A45] dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
+                    active ? 'text-[#087A45] dark:text-[#00A884]' : 'text-slate-500 dark:text-[#8696A0]'
                   }`}
                 >
                   {active && (
                     <motion.span
                       layoutId="mobile-nav-pill"
                       transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-                      className="absolute top-0 inset-x-3 h-[2.5px] rounded-b-full bg-[#087A45] dark:bg-emerald-400"
+                      className="absolute top-0 inset-x-3 h-[2.5px] rounded-b-full bg-[#087A45] dark:bg-[#00A884]"
                     />
                   )}
                   <Icon className="w-5 h-5" />
-                  <span>{item.label}</span>
+                  <span className="truncate max-w-full px-0.5">{item.label}</span>
                   {item.badge && item.badge > 0 ? (
-                    <span className="absolute top-1.5 right-3 min-w-[16px] h-4 px-1 rounded-full bg-[#087A45] text-white text-[9px] font-bold flex items-center justify-center tabular-nums">
+                    <span className="absolute top-1.5 right-2 min-w-[16px] h-4 px-1 rounded-full bg-[#087A45] dark:bg-[#00A884] text-white dark:text-[#111B21] text-[9px] font-bold flex items-center justify-center tabular-nums">
                       {item.badge}
                     </span>
                   ) : null}

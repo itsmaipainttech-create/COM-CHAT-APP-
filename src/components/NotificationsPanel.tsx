@@ -264,7 +264,7 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
   const unreadCount = notifications.filter((n) => !n.is_read).length;
 
   return (
-    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
+    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B141A] p-4 sm:p-6">
       <div className="max-w-3xl mx-auto space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
@@ -296,7 +296,7 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
         </div>
 
         {/* Device Push Setup Card */}
-        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-3 min-w-0">
             <div
               className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
@@ -350,7 +350,7 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
         )}
 
         {/* Activity Feed */}
-        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] overflow-hidden">
           {notifications.length === 0 ? (
             <div className="p-10 text-center">
               <Bell className="w-10 h-10 text-slate-300 mx-auto mb-2" />

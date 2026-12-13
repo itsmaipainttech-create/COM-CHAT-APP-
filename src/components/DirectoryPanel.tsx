@@ -29,6 +29,8 @@ interface DirectoryPanelProps {
 
 type DirectoryFilter = 'all' | 'registered' | 'pending_signup';
 
+const ROSTER_CACHE_KEY = 'zacast_cache_roster_v1';
+
 interface UnifiedStudentRow {
   key: string;
   serialNumber: number | null;
@@ -48,7 +50,18 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
 }) => {
   const [filter, setFilter] = useState<DirectoryFilter>('all');
   const [search, setSearch] = useState('');
-  const [rosterOverrides, setRosterOverrides] = useState<Map<number, StudentRosterRow>>(new Map());
+  const [rosterOverrides, setRosterOverrides] = useState<Map<number, StudentRosterRow>>(() => {
+    try {
+      const raw = localStorage.getItem(ROSTER_CACHE_KEY);
+      if (!raw) return new Map();
+      const rows = JSON.parse(raw) as StudentRosterRow[];
+      const map = new Map<number, StudentRosterRow>();
+      for (const r of rows) map.set(r.serial_number, r);
+      return map;
+    } catch {
+      return new Map();
+    }
+  });
 
   useEffect(() => {
     let active = true;
@@ -64,8 +77,13 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
           map.set(row.serial_number, row);
         }
         setRosterOverrides(map);
+        try {
+          localStorage.setItem(ROSTER_CACHE_KEY, JSON.stringify(data));
+        } catch {
+          // Ignore quota issues
+        }
       } catch {
-        // Fallback to built-in 215 roster if migration 003 not applied yet
+        // Fallback to built-in 215 roster or cached data
       }
     };
     void loadRoster();
@@ -143,44 +161,44 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
   }, [filter, rows, search]);
 
   return (
-    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
+    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B141A] p-4 sm:p-6">
       <div className="max-w-4xl mx-auto space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-lg font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
-              <GraduationCap className="w-5 h-5 text-[#087A45]" />
+            <h2 className="text-lg font-bold text-[#0B2348] dark:text-[#E9EDEF] flex items-center gap-2">
+              <GraduationCap className="w-5 h-5 text-[#087A45] dark:text-[#00A884]" />
               ND 2 Computer Science Directory
             </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              All 215 official ND 2 students with serial numbers, admission numbers, and active accounts
+            <p className="text-xs text-slate-500 dark:text-[#8696A0] mt-0.5">
+              All 215 official ND 2 students, lecturers, serial numbers, and active accounts
             </p>
           </div>
         </div>
 
         {/* Summary Cards */}
         <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
-          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3.5">
-            <p className="text-[11px] text-slate-500">Official ND 2 List</p>
-            <p className="text-xl font-extrabold text-[#0B2348] dark:text-white mt-0.5 tabular-nums">
+          <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-3.5">
+            <p className="text-[11px] text-slate-500 dark:text-[#8696A0]">Official ND 2 List</p>
+            <p className="text-xl font-extrabold text-[#0B2348] dark:text-[#E9EDEF] mt-0.5 tabular-nums">
               {ND2_STUDENTS_ROSTER.length}
             </p>
           </div>
-          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3.5">
-            <p className="text-[11px] text-slate-500">Joined App</p>
-            <p className="text-xl font-extrabold text-[#087A45] mt-0.5 tabular-nums">
+          <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-3.5">
+            <p className="text-[11px] text-slate-500 dark:text-[#8696A0]">Joined App</p>
+            <p className="text-xl font-extrabold text-[#087A45] dark:text-[#00A884] mt-0.5 tabular-nums">
               {registeredCount}
             </p>
           </div>
-          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3.5">
-            <p className="text-[11px] text-slate-500">Showing</p>
-            <p className="text-xl font-extrabold text-[#0B2348] dark:text-white mt-0.5 tabular-nums">
+          <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-3.5">
+            <p className="text-[11px] text-slate-500 dark:text-[#8696A0]">Showing</p>
+            <p className="text-xl font-extrabold text-[#0B2348] dark:text-[#E9EDEF] mt-0.5 tabular-nums">
               {filteredRows.length}
             </p>
           </div>
         </div>
 
         {/* Search & Filter */}
-        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3.5 space-y-3">
+        <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-3.5 space-y-3">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
             <input
@@ -188,7 +206,7 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search by S/N (1-215), full name, or admission no. (e.g. 36201)..."
-              className="w-full min-h-[42px] pl-10 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+              className="w-full min-h-[42px] pl-10 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] text-xs sm:text-sm text-slate-900 dark:text-[#E9EDEF] focus:outline-none focus:ring-2 focus:ring-[#087A45]"
             />
           </div>
 
@@ -226,13 +244,13 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
         </div>
 
         {/* Directory Rows */}
-        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] overflow-hidden">
           {filteredRows.length === 0 ? (
-            <div className="p-10 text-center text-xs text-slate-500">
-              No student matches "{search}".
+            <div className="p-10 text-center text-xs text-slate-500 dark:text-[#8696A0]">
+              No student matches &quot;{search}&quot;.
             </div>
           ) : (
-            <div className="divide-y divide-slate-100 dark:divide-slate-800">
+            <div className="divide-y divide-slate-100 dark:divide-[#222D34]">
               {filteredRows.map((row) => {
                 const prof = row.registeredProfile;
                 const isMe = prof?.id === currentUser.id;
@@ -241,7 +259,7 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
                 return (
                   <div
                     key={row.key}
-                    className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                    className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-[#202C33]/60 transition-colors"
                   >
                     <button
                       type="button"
@@ -254,7 +272,7 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
                       }`}
                     >
                       <div className="w-8 text-center shrink-0">
-                        <span className="inline-flex items-center justify-center min-w-[28px] h-7 px-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-bold font-mono text-[#0B2348] dark:text-slate-200 tabular-nums">
+                        <span className="inline-flex items-center justify-center min-w-[28px] h-7 px-1.5 rounded-lg bg-slate-100 dark:bg-[#202C33] text-[11px] font-bold font-mono text-[#0B2348] dark:text-[#E9EDEF] tabular-nums">
                           {row.serialNumber !== null ? row.serialNumber : '—'}
                         </span>
                       </div>
@@ -269,29 +287,50 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
                       />
 
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                          <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] truncate">
                             {row.fullName}
                           </p>
                           {isMe && (
-                            <span className="text-[10px] font-bold text-[#087A45] shrink-0">(You)</span>
+                            <span className="text-[10px] font-bold text-[#087A45] dark:text-[#00A884] shrink-0">(You)</span>
+                          )}
+                          {prof?.is_lecturer && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#00A884]/15 text-[#087A45] dark:text-[#00A884] text-[10px] font-bold shrink-0">
+                              Lecturer
+                            </span>
                           )}
                           {prof?.is_verified && (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-[#087A45] shrink-0" />
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[#087A45] dark:text-[#00A884] shrink-0" />
                           )}
                         </div>
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 mt-0.5">
-                          <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                            Adm: {row.admissionNumber}
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-[#8696A0] mt-0.5">
+                          <span className="font-mono font-semibold text-slate-700 dark:text-[#D1D7DB]">
+                            {prof?.is_lecturer
+                              ? prof.staff_code
+                                ? `Code: ${prof.staff_code}`
+                                : 'Academic Staff'
+                              : `Adm: ${row.admissionNumber}`}
                           </span>
                           {prof ? (
-                            <span className="text-[#087A45] font-semibold">
+                            <span className="text-[#087A45] dark:text-[#00A884] font-semibold">
                               · {prof.is_online ? 'Online' : 'Joined'}
                             </span>
                           ) : (
                             <span className="text-slate-400">· Not registered yet</span>
                           )}
                         </div>
+                        {prof?.is_lecturer && prof.courses_taught && prof.courses_taught.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {prof.courses_taught.slice(0, 4).map((c) => (
+                              <span
+                                key={c}
+                                className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#202C33] text-[10px] font-mono text-slate-600 dark:text-[#E9EDEF]"
+                              >
+                                {c}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </button>
 

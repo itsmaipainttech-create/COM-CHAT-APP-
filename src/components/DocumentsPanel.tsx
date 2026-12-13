@@ -44,14 +44,32 @@ interface DocumentsPanelProps {
 
 type FormatFilter = 'all' | 'pdf' | 'doc' | 'ppt' | 'xls' | 'image';
 
+const DOCS_CACHE_KEY = 'zacast_cache_documents_v1';
+const CATS_CACHE_KEY = 'zacast_cache_doc_cats_v1';
+const APK_CACHE_KEY = 'zacast_cache_latest_apk_v1';
+
 export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
   currentUser,
   globalRole,
   isOnline,
 }) => {
-  const [documents, setDocuments] = useState<DocumentRecord[]>([]);
-  const [categories, setCategories] = useState<DocumentCategory[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [documents, setDocuments] = useState<DocumentRecord[]>(() => {
+    try {
+      const raw = localStorage.getItem(DOCS_CACHE_KEY);
+      return raw ? (JSON.parse(raw) as DocumentRecord[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [categories, setCategories] = useState<DocumentCategory[]>(() => {
+    try {
+      const raw = localStorage.getItem(CATS_CACHE_KEY);
+      return raw ? (JSON.parse(raw) as DocumentCategory[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [loading, setLoading] = useState(documents.length === 0);
   const [search, setSearch] = useState('');
   const [formatFilter, setFormatFilter] = useState<FormatFilter>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
@@ -68,12 +86,18 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
   const [isPublished, setIsPublished] = useState(true);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
-  const [latestApk, setLatestApk] = useState<(AppReleaseRecord & { public_url: string }) | null>(null);
+  const [latestApk, setLatestApk] = useState<(AppReleaseRecord & { public_url: string }) | null>(() => {
+    try {
+      const raw = localStorage.getItem(APK_CACHE_KEY);
+      return raw ? (JSON.parse(raw) as AppReleaseRecord & { public_url: string }) : null;
+    } catch {
+      return null;
+    }
+  });
 
   const isAdmin = globalRole === 'super_admin' || globalRole === 'admin';
 
   const loadDocuments = useCallback(async () => {
-    setLoading(true);
     setErrorMsg(null);
     try {
       const [{ data: docs, error: docErr }, { data: cats }, apkRes] = await Promise.all([
@@ -92,9 +116,18 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
 
       if (docErr) throw docErr;
       const loadedDocs = (docs || []) as DocumentRecord[];
+      const loadedCats = (cats || []) as DocumentCategory[];
       setDocuments(loadedDocs);
-      setCategories((cats || []) as DocumentCategory[]);
+      setCategories(loadedCats);
       setLatestApk(apkRes);
+
+      try {
+        localStorage.setItem(DOCS_CACHE_KEY, JSON.stringify(loadedDocs));
+        localStorage.setItem(CATS_CACHE_KEY, JSON.stringify(loadedCats));
+        if (apkRes) localStorage.setItem(APK_CACHE_KEY, JSON.stringify(apkRes));
+      } catch {
+        // Ignore storage errors
+      }
 
       // Pre-warm signed URLs in one batch so document downloads open instantaneously
       const pathsToWarm = loadedDocs.filter((d) => d.is_published).map((d) => d.storage_path);
@@ -102,7 +135,9 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
         void batchSignStorageUrls('documents', pathsToWarm, 3600);
       }
     } catch (err) {
-      setErrorMsg(extractSupabaseErrorMessage(err, 'Unable to load department documents.'));
+      if (navigator.onLine) {
+        setErrorMsg(extractSupabaseErrorMessage(err, 'Unable to load department documents.'));
+      }
     } finally {
       setLoading(false);
     }
@@ -353,13 +388,13 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
   };
 
   return (
-    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
+    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B141A] p-4 sm:p-6">
       <div className="max-w-4xl mx-auto space-y-5">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-lg font-bold text-[#0B2348] dark:text-white">Department Documents</h2>
-            <p className="text-xs text-slate-500">
+            <h2 className="text-lg font-bold text-[#0B2348] dark:text-[#E9EDEF]">Department Documents</h2>
+            <p className="text-xs text-slate-500 dark:text-[#8696A0]">
               Official Computer Science ND 2 handouts, syllabus, past questions, and notices
             </p>
           </div>
@@ -375,7 +410,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
         </div>
 
         {/* Search & Filters */}
-        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+        <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 space-y-3">
           <div className="flex flex-col sm:flex-row gap-2.5">
             <div className="relative flex-1">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -550,7 +585,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
         )}
 
         {/* All Documents List */}
-        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] overflow-hidden">
           {loading ? (
             <div className="p-8 text-center text-xs text-slate-500">Loading documents...</div>
           ) : regularDocs.length === 0 && pinnedDocs.length === 0 ? (

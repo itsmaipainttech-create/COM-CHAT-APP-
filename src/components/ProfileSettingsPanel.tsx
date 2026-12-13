@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Smartphone,
   Sun,
+  Type,
   Unlock,
   UserCheck,
   X,
@@ -22,6 +23,13 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { formatFileSize, getLatestAppRelease, getRoleDisplayLabel, supabase } from '../lib/supabase';
 import { formatDisplayAdmission } from '../data/nd2StudentsRoster';
+import {
+  getFontStack,
+  loadFontPreferences,
+  saveAndApplyFontPreferences,
+  ZACAST_FONT_OPTIONS,
+  type ZACASTFontName,
+} from '../lib/fontPreferences';
 import { extractSupabaseErrorMessage, validateFullNameInput, validatePhoneInput } from '../lib/validation';
 import { compressImageForFastUpload, triggerFastDownloadLink } from '../lib/mediaSpeed';
 import {
@@ -82,6 +90,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinSaving, setPinSaving] = useState(false);
   const [latestApk, setLatestApk] = useState<(AppReleaseRecord & { public_url: string }) | null>(null);
+  const [fontPrefs, setFontPrefs] = useState(() => loadFontPreferences(currentUser.id));
 
   useEffect(() => {
     setFullName(currentUser.full_name);
@@ -89,6 +98,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
     setAbout(currentUser.about || '');
     setLevel(currentUser.programme_level || 'ND 2');
     setLockConfig(getAppLockConfig(currentUser.id));
+    setFontPrefs(loadFontPreferences(currentUser.id));
   }, [currentUser]);
 
   useEffect(() => {
@@ -282,14 +292,27 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
             </label>
           </div>
           <div className="text-center sm:text-left flex-1 min-w-0">
-            <h2 className="text-xl font-bold text-[#0B2348] dark:text-white truncate">{currentUser.full_name}</h2>
+            <h2 className="text-xl font-bold text-[#0B2348] dark:text-[#E9EDEF] truncate">{currentUser.full_name}</h2>
             <p className="text-xs text-slate-500 font-mono mt-0.5">
               {currentUser.serial_number ? `#${currentUser.serial_number} · ` : ''}
-              {formatDisplayAdmission(currentUser.admission_number)} · {getRoleDisplayLabel(globalRole)}
+              {formatDisplayAdmission(currentUser.admission_number)} ·{' '}
+              {getRoleDisplayLabel(globalRole, null, currentUser.is_lecturer)}
             </p>
             <p className="text-xs text-slate-500 mt-1">
               {currentUser.department} · {currentUser.programme_level || 'ND 2'} · Account: {currentUser.account_status}
             </p>
+            {currentUser.is_lecturer && (currentUser.courses_taught?.length || 0) > 0 && (
+              <div className="mt-2 flex flex-wrap justify-center sm:justify-start gap-1.5">
+                {currentUser.courses_taught!.map((c) => (
+                  <span
+                    key={c}
+                    className="px-2 py-0.5 rounded-md bg-[#E6F4EC] dark:bg-[#005C4B]/50 text-[#087A45] dark:text-[#00A884] text-[10px] font-bold"
+                  >
+                    {c}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
           <PWAInstallButton compact />
         </div>
@@ -471,16 +494,93 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
           )}
         </div>
 
+        {/* App & Chat Font Customizer */}
+        <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222E35] p-5 space-y-4">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] flex items-center gap-2">
+                <Type className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> App &amp; Chat Text Fonts
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Customize both the interface font and your chat message typography
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label className="block text-xs font-semibold mb-1.5">App Interface Font</label>
+              <select
+                value={fontPrefs.appFont}
+                onChange={(e) => {
+                  const next = { ...fontPrefs, appFont: e.target.value as ZACASTFontName };
+                  setFontPrefs(next);
+                  saveAndApplyFontPreferences(next, currentUser.id);
+                  setStatusMsg(`App font updated to ${next.appFont}.`);
+                }}
+                className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-sm"
+              >
+                {ZACAST_FONT_OPTIONS.map((f) => (
+                  <option key={f.name} value={f.name}>
+                    {f.name} — {f.tagline}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold mb-1.5">Chat Message Font</label>
+              <select
+                value={fontPrefs.chatFont}
+                onChange={(e) => {
+                  const next = { ...fontPrefs, chatFont: e.target.value as ZACASTFontName };
+                  setFontPrefs(next);
+                  saveAndApplyFontPreferences(next, currentUser.id);
+                  setStatusMsg(`Chat text font updated to ${next.chatFont}.`);
+                }}
+                className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-sm"
+              >
+                {ZACAST_FONT_OPTIONS.map((f) => (
+                  <option key={f.name} value={f.name}>
+                    {f.name} — {f.tagline}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Live Font Preview Strip */}
+          <div className="rounded-xl bg-[#EFEAE2] dark:bg-[#0B141A] border border-slate-200 dark:border-[#222E35] p-3.5 space-y-2">
+            <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">Live Preview</p>
+            <div className="flex justify-start">
+              <div
+                style={{ fontFamily: getFontStack(fontPrefs.chatFont) }}
+                className="max-w-[85%] rounded-2xl rounded-bl-sm bg-white dark:bg-[#202C33] text-slate-900 dark:text-[#E9EDEF] px-3 py-2 text-[13.5px] shadow-2xs"
+              >
+                Assalamu alaikum! Class starts at 9:00 AM in CS Lab 2.
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <div
+                style={{ fontFamily: getFontStack(fontPrefs.chatFont) }}
+                className="max-w-[85%] rounded-2xl rounded-br-sm bg-[#D9FDD3] dark:bg-[#005C4B] text-[#0B2348] dark:text-[#E9EDEF] px-3 py-2 text-[13.5px] shadow-2xs"
+              >
+                Ina kwana! Mun shirya sosai ({fontPrefs.chatFont}).
+              </div>
+            </div>
+          </div>
+        </div>
+
         {/* Appearance & Privacy */}
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
-          <h3 className="text-sm font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
-            <Shield className="w-4 h-4 text-[#087A45]" /> Appearance &amp; Privacy
+          <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] flex items-center gap-2">
+            <Shield className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> Appearance &amp; Privacy
           </h3>
 
-          <div className="flex items-center justify-between py-2 border-b border-slate-100 dark:border-slate-800">
+          <div className="flex items-center justify-between py-2 border-b border-slate-100 dark:border-[#222E35]">
             <div>
-              <p className="text-sm font-medium">Theme</p>
-              <p className="text-xs text-slate-500">Switch between Light and Dark mode</p>
+              <p className="text-sm font-medium">Theme (WhatsApp Style)</p>
+              <p className="text-xs text-slate-500">Switch between Light Mode and WhatsApp Dark Mode</p>
             </div>
             <button
               type="button"
@@ -489,10 +589,10 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
                 onToggleTheme(next);
                 void updatePreference({ theme: next });
               }}
-              className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
+              className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-white dark:bg-[#202C33] text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
             >
-              {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
-              <span>{theme === 'light' ? 'Dark Mode' : 'Light Mode'}</span>
+              {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4 text-[#00A884]" />}
+              <span>{theme === 'light' ? 'WhatsApp Dark' : 'Light Mode'}</span>
             </button>
           </div>
 

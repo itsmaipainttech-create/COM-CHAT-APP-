@@ -13,6 +13,8 @@ interface CallsPanelProps {
   onStartCall: (target: Profile, callType: 'voice' | 'video', conversationId: string | null) => void;
 }
 
+const CALLS_CACHE_PREFIX = 'zacast_cache_calls_v1_';
+
 export const CallsPanel: React.FC<CallsPanelProps> = ({
   currentUser,
   allProfiles,
@@ -20,24 +22,40 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({
   onViewProfile,
   onStartCall,
 }) => {
-  const [calls, setCalls] = useState<CallRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [calls, setCalls] = useState<CallRecord[]>(() => {
+    try {
+      const raw = localStorage.getItem(`${CALLS_CACHE_PREFIX}${currentUser.id}`);
+      return raw ? (JSON.parse(raw) as CallRecord[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [loading, setLoading] = useState(calls.length === 0);
   const [pickerOpen, setPickerOpen] = useState(false);
 
   const loadCalls = useCallback(async () => {
-    setLoading(true);
-    const { data } = await supabase
-      .from('calls')
-      .select(
-        `*,
-         caller:profiles!calls_caller_id_fkey(*),
-         callee:profiles!calls_callee_id_fkey(*)`
-      )
-      .or(`caller_id.eq.${currentUser.id},callee_id.eq.${currentUser.id}`)
-      .order('created_at', { ascending: false })
-      .limit(40);
-    setCalls((data || []) as CallRecord[]);
-    setLoading(false);
+    try {
+      const { data, error } = await supabase
+        .from('calls')
+        .select(
+          `*,
+           caller:profiles!calls_caller_id_fkey(*),
+           callee:profiles!calls_callee_id_fkey(*)`
+        )
+        .or(`caller_id.eq.${currentUser.id},callee_id.eq.${currentUser.id}`)
+        .order('created_at', { ascending: false })
+        .limit(40);
+      if (!error && data) {
+        setCalls(data as CallRecord[]);
+        try {
+          localStorage.setItem(`${CALLS_CACHE_PREFIX}${currentUser.id}`, JSON.stringify(data));
+        } catch {
+          // Ignore quota issues
+        }
+      }
+    } finally {
+      setLoading(false);
+    }
   }, [currentUser.id]);
 
   useEffect(() => {
@@ -54,7 +72,7 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({
   }, [currentUser.id, loadCalls]);
 
   return (
-    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
+    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B141A] p-4 sm:p-6">
       <div className="max-w-3xl mx-auto space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
@@ -71,7 +89,7 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({
         </div>
 
         {pickerOpen && (
-          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-2">
+          <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 space-y-2">
             <p className="text-xs font-bold text-[#0B2348] dark:text-white">Select classmate to call</p>
             <div className="max-h-60 overflow-y-auto scroll-smooth-touch divide-y divide-slate-100 dark:divide-slate-800">
               {allProfiles
@@ -130,7 +148,7 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({
           </div>
         )}
 
-        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] overflow-hidden">
           {loading ? (
             <div className="p-6 text-center text-xs text-slate-500">Loading call history...</div>
           ) : calls.length === 0 ? (

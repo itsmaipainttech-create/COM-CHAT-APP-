@@ -51,6 +51,8 @@ interface JoinRequestRow {
   profile?: Profile;
 }
 
+const GROUPS_CACHE_PREFIX = 'zacast_cache_groups_v1_';
+
 export const GroupsPanel: React.FC<GroupsPanelProps> = ({
   currentUser,
   globalRole,
@@ -62,8 +64,15 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
   onViewProfile,
   onRefresh,
 }) => {
-  const [groups, setGroups] = useState<GroupInfo[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [groups, setGroups] = useState<GroupInfo[]>(() => {
+    try {
+      const raw = localStorage.getItem(`${GROUPS_CACHE_PREFIX}${currentUser.id}`);
+      return raw ? (JSON.parse(raw) as GroupInfo[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [loading, setLoading] = useState(groups.length === 0);
   const [search, setSearch] = useState('');
   const [selectedGroup, setSelectedGroup] = useState<GroupInfo | null>(null);
   const [members, setMembers] = useState<GroupMemberRow[]>([]);
@@ -112,13 +121,20 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
         my_group_role: roleMap.get(g.id) ?? null,
       }));
       setGroups(enriched);
+      try {
+        localStorage.setItem(`${GROUPS_CACHE_PREFIX}${currentUser.id}`, JSON.stringify(enriched));
+      } catch {
+        // Ignore quota errors
+      }
 
       if (initialSelectedGroupId) {
         const match = enriched.find((g) => g.id === initialSelectedGroupId);
         if (match) setSelectedGroup(match);
       }
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Unable to load groups.');
+      if (navigator.onLine) {
+        setFeedback(err instanceof Error ? err.message : 'Unable to load groups.');
+      }
     } finally {
       setLoading(false);
     }
@@ -430,9 +446,9 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
   );
 
   return (
-    <div className="flex flex-col lg:flex-row h-full w-full max-w-full overflow-hidden bg-white dark:bg-slate-900">
+    <div className="flex flex-col lg:flex-row h-full w-full max-w-full overflow-hidden bg-white dark:bg-[#111B21]">
       {/* Left Group List */}
-      <div className={`flex flex-col min-w-0 ${selectedGroup ? 'hidden lg:flex lg:w-96 border-r border-slate-200 dark:border-slate-800' : 'flex-1'}`}>
+      <div className={`flex flex-col min-w-0 ${selectedGroup ? 'hidden lg:flex lg:w-96 border-r border-slate-200 dark:border-[#222D34]' : 'flex-1'}`}>
         <div className="p-4 border-b border-slate-100 dark:border-slate-800 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
@@ -496,14 +512,15 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
           ) : (
             filteredGroups.map((g) => {
               const conv = conversations.find((c) => c.id === g.conversation_id);
-              const roleText = getRoleDisplayLabel(globalRole, g.my_group_role);
+              const roleText = getRoleDisplayLabel(globalRole, g.my_group_role, currentUser.is_lecturer);
               const isMember = Boolean(g.my_group_role);
+              const canEnterChat = isMember || isGlobalAdmin;
               const isPrivate = Boolean(g.is_private);
               return (
                 <div
                   key={g.id}
-                  className={`p-3.5 flex items-center gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors ${
-                    selectedGroup?.id === g.id ? 'bg-[#E6F4EC] dark:bg-emerald-950/30' : ''
+                  className={`p-3.5 flex items-center gap-3 hover:bg-slate-50 dark:hover:bg-[#202C33]/60 transition-colors ${
+                    selectedGroup?.id === g.id ? 'bg-[#E6F4EC] dark:bg-[#2A3942]' : ''
                   }`}
                 >
                   <Avatar src={g.avatar_url} name={g.name} size="md" />
@@ -512,10 +529,10 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          if (isMember && g.conversation_id) onOpenGroupChat(g.conversation_id);
+                          if (canEnterChat && g.conversation_id) onOpenGroupChat(g.conversation_id);
                           else setSelectedGroup(g);
                         }}
-                        className="text-sm font-bold text-[#0B2348] dark:text-white truncate hover:underline text-left cursor-pointer"
+                        className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] truncate hover:underline text-left cursor-pointer"
                       >
                         {g.name}
                       </button>
@@ -542,7 +559,7 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                       {g.is_announcement_group ? 'Announcements only' : g.description || 'Department group'}
                     </p>
                   </div>
-                  {!isMember && !isPrivate ? (
+                  {!isMember && !isPrivate && !isGlobalAdmin ? (
                     <button
                       type="button"
                       disabled={joiningGroupId === g.id}
@@ -556,7 +573,7 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                       type="button"
                       onClick={() => setSelectedGroup(g)}
                       aria-label={`Manage ${g.name}`}
-                      className="p-2 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer shrink-0"
+                      className="p-2 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-[#2A3942] cursor-pointer shrink-0"
                     >
                       <Settings className="w-4 h-4" />
                     </button>
@@ -570,7 +587,7 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
 
       {/* Right Group Details & Management */}
       {selectedGroup ? (
-        <div className="flex-1 min-w-0 overflow-y-auto scroll-smooth-touch p-4 sm:p-6 bg-[#F4F6F8] dark:bg-[#0B111A]">
+        <div className="flex-1 min-w-0 overflow-y-auto scroll-smooth-touch p-4 sm:p-6 bg-[#F4F6F8] dark:bg-[#0B141A]">
           <div className="max-w-2xl mx-auto space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <button

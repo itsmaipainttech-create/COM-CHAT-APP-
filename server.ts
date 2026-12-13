@@ -277,7 +277,18 @@ async function createServer() {
   });
 
   // Server-side ZACAST AI Assistant (Meta AI-style Q&A, study help, & translation)
+  app.options('/api/ai/chat', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.status(204).end();
+  });
+
   app.post('/api/ai/chat', async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
     const clientIp = req.ip || 'unknown';
     if (!checkRateLimit(`ai:${clientIp}`, 30, 60_000)) {
       res.status(429).json({ ok: false, error: 'Too many AI requests. Please wait a minute and try again.' });
@@ -339,17 +350,34 @@ async function createServer() {
           ? `Translate this into ${targetLanguage}:\n\n${message}`
           : message;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: [...historyContents, { role: 'user', parts: [{ text: userPrompt }] }],
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+      let reply = '';
+      const candidateModels = ['gemini-4-hydrogen', 'gemini-2.5-flash'];
+      let lastModelErr: unknown = null;
 
-      const reply = (response.text || '').trim();
+      for (const modelName of candidateModels) {
+        try {
+          const response = await ai.models.generateContent({
+            model: modelName,
+            contents: [...historyContents, { role: 'user', parts: [{ text: userPrompt }] }],
+            config: {
+              systemInstruction,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
+          });
+          reply = (response.text || '').trim();
+          if (reply) break;
+        } catch (modelErr) {
+          lastModelErr = modelErr;
+          const errStr = modelErr instanceof Error ? modelErr.message : String(modelErr);
+          // Retry on alternate model only if the model alias isn't available on this project
+          if (!errStr.includes('NOT_FOUND') && !errStr.includes('not found') && !errStr.includes('404')) {
+            throw modelErr;
+          }
+        }
+      }
+
       if (!reply) {
+        if (lastModelErr) throw lastModelErr;
         res.status(502).json({ ok: false, error: 'ZACAST AI returned an empty response. Please try again.' });
         return;
       }

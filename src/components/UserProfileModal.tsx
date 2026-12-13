@@ -117,9 +117,11 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
           onClick={(e) => e.stopPropagation()}
           className="w-full max-w-md rounded-3xl bg-[#F4F6F8] dark:bg-[#0B111A] border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
         >
-          {/* Top Navy Header */}
-          <div className="bg-[#0B2348] text-white px-4 py-3 flex items-center justify-between gap-2 shrink-0">
-            <h3 className="text-sm font-bold truncate">Student Profile</h3>
+          {/* Top Header */}
+          <div className="bg-[#0B2348] dark:bg-[#202C33] text-white px-4 py-3 flex items-center justify-between gap-2 shrink-0">
+            <h3 className="text-sm font-bold truncate">
+              {profile.is_lecturer ? 'Lecturer Profile' : 'Student Profile'}
+            </h3>
             <button
               type="button"
               onClick={onClose}
@@ -132,7 +134,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
           <div className="flex-1 overflow-y-auto scroll-smooth-touch space-y-3 p-4">
             {/* Avatar & Name Hero Card */}
-            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 text-center space-y-3">
+            <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222E35] p-5 text-center space-y-3">
               <div className="flex justify-center">
                 <button
                   type="button"
@@ -152,23 +154,46 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
               </div>
 
               <div className="min-w-0">
-                <h4 className="text-lg font-extrabold text-[#0B2348] dark:text-white inline-flex items-center justify-center gap-1.5 break-words">
+                <h4 className="text-lg font-extrabold text-[#0B2348] dark:text-[#E9EDEF] inline-flex items-center justify-center gap-1.5 break-words">
                   <span>{profile.full_name}</span>
                   {profile.is_verified && (
-                    <BadgeCheck className="w-4 h-4 text-[#087A45] shrink-0" aria-label="Verified" />
+                    <BadgeCheck className="w-4 h-4 text-[#087A45] dark:text-[#00A884] shrink-0" aria-label="Verified" />
                   )}
                 </h4>
+                {profile.is_lecturer && (
+                  <div className="mt-1">
+                    <span className="inline-block px-2.5 py-0.5 rounded-md bg-[#E6F4EC] dark:bg-[#005C4B] text-[#087A45] dark:text-[#00A884] text-[10px] font-bold">
+                      Department Lecturer · Admin
+                    </span>
+                  </div>
+                )}
                 <p className="text-xs font-mono text-slate-500 mt-0.5">
                   {profile.serial_number ? `S/No #${profile.serial_number} · ` : ''}
-                  {displayAdm !== 'Not Assigned' ? `Adm: ${displayAdm}` : 'Admission No. Not Assigned'}
+                  {profile.is_lecturer
+                    ? 'CS Department Staff'
+                    : displayAdm !== 'Not Assigned'
+                      ? `Adm: ${displayAdm}`
+                      : 'Admission No. Not Assigned'}
                 </p>
-                <p className="text-xs text-[#087A45] font-semibold mt-1">
+                <p className="text-xs text-[#087A45] dark:text-[#00A884] font-semibold mt-1">
                   {profile.is_online
                     ? 'Online now'
                     : profile.last_seen_at
                       ? `Last seen ${formatTimeShort(profile.last_seen_at)}`
                       : `${profile.department} · ${profile.programme_level || 'ND 2'}`}
                 </p>
+                {profile.is_lecturer && (profile.courses_taught?.length || 0) > 0 && (
+                  <div className="mt-2.5 flex flex-wrap justify-center gap-1.5">
+                    {profile.courses_taught!.map((course) => (
+                      <span
+                        key={course}
+                        className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#202C33] text-[#0B2348] dark:text-[#E9EDEF] text-[10px] font-bold"
+                      >
+                        {course}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* WhatsApp-style Action Row */}

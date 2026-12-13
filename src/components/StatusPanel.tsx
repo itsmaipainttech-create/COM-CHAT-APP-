@@ -36,6 +36,7 @@ interface StatusPanelProps {
 const BG_SWATCHES = ['#0B2348', '#087A45', '#1E293B', '#7C2D12', '#4C1D95'];
 const MAX_STATUS_VIDEO_BYTES = 25 * 1024 * 1024;
 const MAX_STATUS_IMAGE_BYTES = 15 * 1024 * 1024;
+const STATUS_CACHE_PREFIX = 'zacast_cache_statuses_v1_';
 
 export function isStatusActive(status: Pick<StatusRecord, 'expires_at'>, nowMs = Date.now()): boolean {
   const expMs = new Date(status.expires_at).getTime();
@@ -62,9 +63,18 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
   allProfiles,
   onStatusesChanged,
 }) => {
-  const [statuses, setStatuses] = useState<StatusRecord[]>([]);
+  const [statuses, setStatuses] = useState<StatusRecord[]>(() => {
+    try {
+      const raw = localStorage.getItem(`${STATUS_CACHE_PREFIX}${currentUser.id}`);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as StatusRecord[];
+      return parsed.filter((s) => isStatusActive(s));
+    } catch {
+      return [];
+    }
+  });
   const [mutedIds, setMutedIds] = useState<Set<string>>(new Set());
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(statuses.length === 0);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // WhatsApp-style "My status" management screen
@@ -177,9 +187,21 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         signed_url: r.storage_path ? urlMap[r.storage_path] : undefined,
       }));
       setStatuses(finalRows);
+      try {
+        localStorage.setItem(`${STATUS_CACHE_PREFIX}${currentUser.id}`, JSON.stringify(finalRows));
+      } catch {
+        // Ignore storage quota issues
+      }
       onStatusesChanged?.(Array.from(new Set(finalRows.map((r) => r.user_id))));
     } catch (err) {
-      setErrorMsg(extractSupabaseErrorMessage(err, 'Unable to load status updates.'));
+      if (navigator.onLine) {
+        const msg = extractSupabaseErrorMessage(err, 'Unable to load status updates.');
+        setErrorMsg(
+          /infinite recursion/i.test(msg)
+            ? 'Status policy recursion detected — run supabase/migrations/004_lecturer_portal_and_fixes.sql in Supabase SQL Editor to resolve it immediately.'
+            : msg
+        );
+      }
     } finally {
       setLoading(false);
     }
@@ -329,7 +351,15 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
       setCaption('');
       setMediaFile(null);
     } catch (err) {
-      setErrorMsg(extractSupabaseErrorMessage(err, 'Failed to post status. Ensure migration 003 is applied in Supabase SQL Editor.'));
+      const msg = extractSupabaseErrorMessage(
+        err,
+        'Failed to post status. Ensure migration 004 is applied in Supabase SQL Editor.'
+      );
+      setErrorMsg(
+        /infinite recursion/i.test(msg)
+          ? 'Please run supabase/migrations/004_lecturer_portal_and_fixes.sql in Supabase SQL Editor to fix the status policy recursion.'
+          : msg
+      );
     } finally {
       setSubmitting(false);
     }
@@ -413,11 +443,11 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
   );
 
   return (
-    <div className="relative h-full w-full max-w-full overflow-hidden flex flex-col bg-[#F4F6F8] dark:bg-[#0B111A]">
+    <div className="relative h-full w-full max-w-full overflow-hidden flex flex-col bg-[#F4F6F8] dark:bg-[#0B141A]">
       {showMyStatusView ? (
         /* WhatsApp-style "My status" management screen */
         <div className="relative flex flex-col h-full w-full max-w-full overflow-hidden">
-          <div className="h-14 px-2.5 sm:px-4 bg-[#0B2348] text-white flex items-center justify-between gap-2 shrink-0 border-b border-white/10">
+          <div className="h-14 px-2.5 sm:px-4 bg-[#0B2348] dark:bg-[#202C33] text-white flex items-center justify-between gap-2 shrink-0 border-b border-white/10 dark:border-[#2A3942]">
             <div className="flex items-center gap-2.5 min-w-0">
               <button
                 type="button"
@@ -574,7 +604,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
             </div>
 
             {errorMsg && (
-              <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-4 py-2.5 text-xs flex items-center justify-between gap-2">
+              <div className="rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] px-4 py-2.5 text-xs flex items-center justify-between gap-2">
                 <span className="break-words min-w-0">{errorMsg}</span>
                 <button type="button" onClick={() => setErrorMsg(null)} className="cursor-pointer shrink-0">
                   <X className="w-3.5 h-3.5" />
@@ -583,7 +613,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
             )}
 
             {/* My Status Card */}
-            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 flex items-center justify-between gap-3">
+            <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 flex items-center justify-between gap-3">
               <button
                 type="button"
                 onClick={() =>
@@ -620,7 +650,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
             </div>
 
             {/* Recent Updates */}
-            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800">
                 <h3 className="text-xs font-bold text-slate-600 dark:text-slate-300">Recent Updates</h3>
               </div>
@@ -660,7 +690,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
 
             {/* Viewed Updates */}
             {viewedOthers.length > 0 && (
-              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+              <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] overflow-hidden">
                 <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800">
                   <h3 className="text-xs font-bold text-slate-500">Viewed Updates</h3>
                 </div>

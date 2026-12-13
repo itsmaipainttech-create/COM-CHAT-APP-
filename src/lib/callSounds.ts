@@ -1,12 +1,38 @@
 /**
- * Web Audio ringtone/ringback synthesizer & haptic vibration controller for ZACAST calls.
- * Stops cleanly as soon as a call connects, rejects, times out, or closes.
+ * Realistic normal-phone Web Audio ringtone/ringback synthesizer & haptic vibration controller.
+ * Includes gesture audio unlock helper so mobile browsers & Android WebView play reliably.
  */
 
 export type RingMode = 'incoming' | 'outgoing';
 
 export interface RingController {
   stop: () => void;
+}
+
+let sharedAudioCtx: AudioContext | null = null;
+
+function getAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+    sharedAudioCtx = new AudioCtx();
+  }
+  return sharedAudioCtx;
+}
+
+/**
+ * Unlocks Web Audio on the user's first pointer/key interaction so incoming calls
+ * arriving later can ring loudly even without tapping immediately.
+ */
+export function unlockCallAudio(): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    void ctx.resume().catch(() => {});
+  }
 }
 
 export function startCallRingAndVibration(
@@ -17,60 +43,82 @@ export function startCallRingAndVibration(
   const vibrationEnabled = options.vibrationEnabled ?? true;
 
   let stopped = false;
-  let audioCtx: AudioContext | null = null;
   let pulseTimer: number | null = null;
+  const activeNodes: Array<{ osc: OscillatorNode; gain: GainNode }> = [];
+
+  const cleanupBurstNodes = () => {
+    while (activeNodes.length > 0) {
+      const item = activeNodes.pop();
+      if (!item) continue;
+      try {
+        item.osc.stop();
+        item.osc.disconnect();
+        item.gain.disconnect();
+      } catch {
+        // Ignore already-stopped nodes
+      }
+    }
+  };
+
+  const scheduleTone = (
+    ctx: AudioContext,
+    freq: number,
+    startTime: number,
+    duration: number,
+    peakGain: number,
+    type: OscillatorType = 'sine'
+  ) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, startTime);
+
+    gain.gain.setValueAtTime(0.0001, startTime);
+    gain.gain.linearRampToValueAtTime(peakGain, startTime + 0.025);
+    gain.gain.setValueAtTime(peakGain, Math.max(startTime + 0.03, startTime + duration - 0.04));
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(startTime);
+    osc.stop(startTime + duration + 0.02);
+    activeNodes.push({ osc, gain });
+  };
 
   const playToneBurst = () => {
-    if (stopped || !soundEnabled || typeof window === 'undefined') return;
+    if (stopped || !soundEnabled) return;
     try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      if (!audioCtx) audioCtx = new AudioCtx();
-      if (audioCtx.state === 'suspended') {
-        void audioCtx.resume().catch(() => {});
+      const ctx = getAudioContext();
+      if (!ctx) return;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
       }
 
-      const now = audioCtx.currentTime;
-      const master = audioCtx.createGain();
-      master.gain.setValueAtTime(0.0001, now);
-      master.connect(audioCtx.destination);
+      const now = ctx.currentTime;
 
       if (mode === 'incoming') {
-        // Warm pleasant dual-tone incoming chime (two quick notes)
-        const osc1 = audioCtx.createOscillator();
-        const osc2 = audioCtx.createOscillator();
-        osc1.type = 'sine';
-        osc2.type = 'triangle';
-        osc1.frequency.setValueAtTime(523.25, now); // C5
-        osc2.frequency.setValueAtTime(659.25, now); // E5
-        osc1.frequency.setValueAtTime(659.25, now + 0.24);
-        osc2.frequency.setValueAtTime(783.99, now + 0.24); // G5
+        // Authentic normal phone classic double-pulse harmonic ringtone ("RING-RING ... pause")
+        // Pulse 1 (0.00s - 0.42s)
+        scheduleTone(ctx, 587.33, now, 0.42, 0.14, 'triangle'); // D5
+        scheduleTone(ctx, 739.99, now, 0.42, 0.11, 'sine'); // F#5
+        scheduleTone(ctx, 880.0, now + 0.14, 0.28, 0.09, 'sine'); // A5
 
-        master.gain.exponentialRampToValueAtTime(0.14, now + 0.04);
-        master.gain.exponentialRampToValueAtTime(0.08, now + 0.45);
-        master.gain.exponentialRampToValueAtTime(0.0001, now + 0.72);
-
-        osc1.connect(master);
-        osc2.connect(master);
-        osc1.start(now);
-        osc2.start(now);
-        osc1.stop(now + 0.74);
-        osc2.stop(now + 0.74);
+        // Pulse 2 (0.56s - 1.04s)
+        scheduleTone(ctx, 587.33, now + 0.56, 0.48, 0.14, 'triangle');
+        scheduleTone(ctx, 739.99, now + 0.56, 0.48, 0.11, 'sine');
+        scheduleTone(ctx, 1174.66, now + 0.72, 0.32, 0.08, 'sine'); // D6 sparkle
       } else {
-        // Gentle outgoing ringback tone
-        const osc = audioCtx.createOscillator();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(440, now);
-        master.gain.exponentialRampToValueAtTime(0.06, now + 0.05);
-        master.gain.exponentialRampToValueAtTime(0.0001, now + 0.9);
-        osc.connect(master);
-        osc.start(now);
-        osc.stop(now + 0.92);
+        // Normal phone outgoing ringback tone (ITU / Nigeria double-beep "brrr-brrr ... pause")
+        // Pulse 1 (0.00s - 0.40s)
+        scheduleTone(ctx, 400, now, 0.4, 0.08, 'sine');
+        scheduleTone(ctx, 450, now, 0.4, 0.07, 'sine');
+
+        // Pulse 2 (0.60s - 1.00s)
+        scheduleTone(ctx, 400, now + 0.6, 0.4, 0.08, 'sine');
+        scheduleTone(ctx, 450, now + 0.6, 0.4, 0.07, 'sine');
       }
     } catch {
-      // Browser autoplay restriction before interaction is safe to ignore
+      // Autoplay restriction before interaction is safe to ignore
     }
   };
 
@@ -79,9 +127,9 @@ export function startCallRingAndVibration(
     if (typeof navigator.vibrate === 'function') {
       try {
         if (mode === 'incoming') {
-          navigator.vibrate([450, 220, 450]);
+          navigator.vibrate([450, 150, 500]);
         } else {
-          navigator.vibrate(140);
+          navigator.vibrate(120);
         }
       } catch {
         // Ignore unsupported vibration
@@ -98,7 +146,7 @@ export function startCallRingAndVibration(
       playToneBurst();
       if (mode === 'incoming') triggerVibration();
     },
-    mode === 'incoming' ? 2200 : 2800
+    mode === 'incoming' ? 2400 : 3000
   );
 
   return {
@@ -109,16 +157,13 @@ export function startCallRingAndVibration(
         window.clearInterval(pulseTimer);
         pulseTimer = null;
       }
+      cleanupBurstNodes();
       if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
         try {
           navigator.vibrate(0);
         } catch {
           // Ignore
         }
-      }
-      if (audioCtx) {
-        void audioCtx.close().catch(() => {});
-        audioCtx = null;
       }
     },
   };

@@ -3,6 +3,7 @@ import { render, screen, fireEvent } from '@testing-library/react';
 import React from 'react';
 import {
   admissionToAuthEmail,
+  buildLecturerShareLink,
   getHighestRole,
   getRoleDisplayLabel,
   isAllowedChatFile,
@@ -11,6 +12,12 @@ import {
   normalizeAdmissionNumber,
   validateRegistrationFields,
 } from '../lib/supabase';
+import {
+  ZACAST_FONT_OPTIONS,
+  initFontPreferences,
+  saveAndApplyFontPreferences,
+} from '../lib/fontPreferences';
+import { askZacastAI } from '../lib/aiAssistant';
 import {
   enqueueOutgoingMessage,
   loadQueuedMessages,
@@ -45,7 +52,13 @@ import {
 } from '../lib/pollCodec';
 import { EMOJI_CATEGORIES } from '../lib/emojiCatalog';
 import { formatStatusExpiryRemaining, isStatusActive } from '../components/StatusPanel';
-import { applyMarkdownFormat, parseFormattedSegments, stripMarkdownMarkers } from '../lib/textFormatter';
+import {
+  applyMarkdownFormat,
+  extractMentionedIds,
+  getStandaloneEmojiCount,
+  parseFormattedSegments,
+  stripMarkdownMarkers,
+} from '../lib/textFormatter';
 import {
   buildVoiceWaveform,
   formatVoiceDuration,
@@ -469,6 +482,81 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
       expect(screen.getByRole('button', { name: 'To Hausa' })).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'To English' })).toBeInTheDocument();
       expect(screen.getByText(/Translate to Hausa/i)).toBeInTheDocument();
+    });
+
+    it('falls back to hosted AI endpoint seamlessly when local origin returns 405', async () => {
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response('Method Not Allowed', { status: 405 }))
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ ok: true, reply: 'Wa alaikumussalam!' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+
+      const reply = await askZacastAI({ message: 'Slm', history: [] });
+      expect(reply).toBe('Wa alaikumussalam!');
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      fetchSpy.mockRestore();
+    });
+  });
+
+  describe('User Fonts, @Mentions, Jumbo Emojis & Lecturer Portal Helpers', () => {
+    it('supports all 10 required user-selectable Google Fonts and persists CSS custom properties', () => {
+      const expectedFonts = [
+        'Inter',
+        'Plus Jakarta Sans',
+        'DM Sans',
+        'Manrope',
+        'Nunito',
+        'Poppins',
+        'Montserrat',
+        'Outfit',
+        'Quicksand',
+        'Urbanist',
+      ];
+      expect(ZACAST_FONT_OPTIONS.map((f) => f.name)).toEqual(expectedFonts);
+
+      saveAndApplyFontPreferences({ appFont: 'Outfit', chatFont: 'Poppins' }, 'user-font-1');
+      const loaded = initFontPreferences('user-font-1');
+      expect(loaded).toEqual({ appFont: 'Outfit', chatFont: 'Poppins' });
+      expect(document.documentElement.style.getPropertyValue('--zacast-font-app')).toContain('Outfit');
+      expect(document.documentElement.style.getPropertyValue('--zacast-font-chat')).toContain('Poppins');
+    });
+
+    it('parses @mentions accurately and extracts mentioned member IDs', () => {
+      const segs = parseFormattedSegments('Hello @Usman Abubakar please check @everyone', [
+        'Usman Abubakar',
+      ]);
+      expect(segs.some((s) => s.type === 'mention' && s.value === '@Usman Abubakar')).toBe(true);
+      expect(segs.some((s) => s.type === 'mention' && s.value === '@everyone')).toBe(true);
+
+      const candidates = [
+        { id: 'u1', full_name: 'Usman Abubakar' },
+        { id: 'u2', full_name: 'Aisha Bello' },
+      ];
+      expect(extractMentionedIds('Hi @Usman Abubakar', candidates)).toEqual(['u1']);
+      expect(extractMentionedIds('Notice @everyone', candidates)).toEqual(['u1', 'u2']);
+    });
+
+    it('detects 1 to 3 standalone emojis for WhatsApp-style jumbo rendering', () => {
+      expect(getStandaloneEmojiCount('🔥')).toBe(1);
+      expect(getStandaloneEmojiCount('😂🎉')).toBe(2);
+      expect(getStandaloneEmojiCount('👍🏾🔥✅')).toBe(3);
+      expect(getStandaloneEmojiCount('Hello 🔥')).toBe(0);
+      expect(getStandaloneEmojiCount('🔥🔥🔥🔥')).toBe(0);
+    });
+
+    it('formats Lecturer role labels and builds pre-filled Lecturer Portal share links', () => {
+      expect(getRoleDisplayLabel('admin', null, true)).toBe('Lecturer · Admin');
+      expect(getRoleDisplayLabel('super_admin', null, true)).toBe('Super Admin · Lecturer');
+
+      const link = buildLecturerShareLink('Mal. Ibrahim Sani', 'zac-lec-4821');
+      const url = new URL(link);
+      expect(url.searchParams.get('portal')).toBe('lecturer');
+      expect(url.searchParams.get('name')).toBe('Mal. Ibrahim Sani');
+      expect(url.searchParams.get('code')).toBe('ZAC-LEC-4821');
     });
   });
 });

@@ -7,6 +7,8 @@
     --zacast-green: #087A45;
     --zacast-bg: #F4F6F8;
     --zacast-surface: #FFFFFF;
+    --zacast-font-app: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --zacast-font-chat: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   }
 
   *, *::before, *::after {
@@ -14,7 +16,7 @@
   }
 
   html {
-    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-family: var(--zacast-font-app);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
@@ -25,13 +27,14 @@
   }
 
   body {
+    font-family: var(--zacast-font-app);
     overflow-x: hidden;
     max-width: 100%;
     line-height: 1.5;
   }
 
   h1, h2, h3, h4, .font-display {
-    font-family: 'Outfit', 'Plus Jakarta Sans', sans-serif;
+    font-family: var(--zacast-font-app);
     letter-spacing: -0.015em;
   }
 
@@ -65,15 +68,15 @@
 
 @keyframes zacastPulseGlow {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(8, 122, 69, 0.45);
+    box-shadow: 0 0 0 0 rgba(0, 168, 132, 0.45);
   }
   50% {
-    box-shadow: 0 0 0 7px rgba(8, 122, 69, 0);
+    box-shadow: 0 0 0 8px rgba(0, 168, 132, 0);
   }
 }
 
 .zacast-status-ring-animated {
-  background: conic-gradient(from 0deg, #087A45, #10B981, #06B6D4, #087A45);
+  background: conic-gradient(from 0deg, #00A884, #25D366, #06B6D4, #00A884);
   animation: zacastStatusSpin 4.5s linear infinite;
 }
 
@@ -81,23 +84,92 @@
   animation: zacastPulseGlow 1.9s ease-out infinite;
 }
 
-/* Crisp readable chat typography */
+/* Crisp readable chat typography obeying user-selected chat font */
 .chat-message-text {
-  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  font-size: 0.92rem;
+  font-family: var(--zacast-font-chat);
+  font-size: 0.94rem;
   font-weight: 450;
   line-height: 1.48;
   letter-spacing: -0.004em;
   font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
 }
 
-/* WhatsApp-style subtle dark call doodle background */
+/* Jumbo WhatsApp-style standalone emoji rendering */
+.chat-jumbo-emojis {
+  font-family: 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', sans-serif;
+  font-size: 2.35rem;
+  line-height: 1.25;
+  letter-spacing: 0.04em;
+}
+
+/* Authentic WhatsApp Dark Theme Palette Across All Panels */
+.dark {
+  color-scheme: dark;
+  --wa-dark-canvas: #0B141A;
+  --wa-dark-surface: #111B21;
+  --wa-dark-elevated: #202C33;
+  --wa-dark-input: #2A3942;
+  --wa-dark-border: #222E35;
+  --wa-dark-text: #E9EDEF;
+  --wa-dark-muted: #8696A0;
+  --wa-dark-green: #00A884;
+  --wa-dark-bubble-out: #005C4B;
+}
+
+.dark body {
+  background-color: #0B141A;
+  color: #E9EDEF;
+}
+
+.dark .bg-\[\#0B111A\],
+.dark .bg-slate-950 {
+  background-color: #0B141A !important;
+}
+
+.dark .bg-slate-900 {
+  background-color: #111B21 !important;
+}
+
+.dark .bg-slate-800 {
+  background-color: #202C33 !important;
+}
+
+.dark .bg-slate-700 {
+  background-color: #2A3942 !important;
+}
+
+.dark .border-slate-800,
+.dark .divide-slate-800 > :not(:last-child) {
+  border-color: #222E35 !important;
+}
+
+.dark .border-slate-700 {
+  border-color: #2A3942 !important;
+}
+
+.dark .text-slate-400,
+.dark .text-slate-500 {
+  color: #8696A0 !important;
+}
+
+.dark .text-slate-100,
+.dark .text-slate-200 {
+  color: #E9EDEF !important;
+}
+
+/* WhatsApp-style subtle dark call & chat doodle background */
 .wa-call-doodle {
   background-color: #0b141a;
   background-image: radial-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px),
-    radial-gradient(rgba(8, 122, 69, 0.09) 1px, transparent 1px);
+    radial-gradient(rgba(0, 168, 132, 0.09) 1px, transparent 1px);
   background-size: 28px 28px;
   background-position: 0 0, 14px 14px;
+}
+
+.dark .wa-chat-canvas {
+  background-color: #0B141A !important;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 22px 22px;
 }
 
 /* Custom subtle scrollbars */
@@ -113,7 +185,7 @@
   border-radius: 9999px;
 }
 .dark ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(233, 237, 239, 0.16);
 }
 
 /* Safe area bottom padding for mobile PWA/Android */

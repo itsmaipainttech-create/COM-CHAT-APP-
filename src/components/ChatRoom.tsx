@@ -78,7 +78,9 @@ import {
 import { EMOJI_CATEGORIES, QUICK_REACTION_EMOJIS } from '../lib/emojiCatalog';
 import {
   applyMarkdownFormat,
+  extractMentionedIds,
   FormattedMessageText,
+  getStandaloneEmojiCount,
   type TextFormatType,
 } from '../lib/textFormatter';
 import type {
@@ -164,6 +166,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     conversation.disappearing_seconds ?? null
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [mentionCandidates, setMentionCandidates] = useState<Profile[]>([]);
+  const [mentionTrigger, setMentionTrigger] = useState<{ start: number; end: number; query: string } | null>(null);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -214,6 +218,48 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       if (refreshConvTimerRef.current) window.clearTimeout(refreshConvTimerRef.current);
     };
   }, []);
+
+  // Load mentionable chat participants (group members or DM peer)
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      if (isGroup && conversation.group?.id) {
+        const { data } = await supabase
+          .from('group_members')
+          .select('profile:profiles(*)')
+          .eq('group_id', conversation.group.id)
+          .limit(200);
+        if (!active) return;
+        const rows = ((data || []) as unknown as Array<{ profile?: Profile }>)
+          .map((r) => r.profile)
+          .filter((p): p is Profile => Boolean(p && p.id !== currentUser.id));
+        setMentionCandidates(rows);
+      } else if (!isGroup && conversation.other_user) {
+        setMentionCandidates([conversation.other_user]);
+      } else {
+        setMentionCandidates([]);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [isGroup, conversation.group?.id, conversation.other_user, currentUser.id]);
+
+  const mentionNames = useMemo(
+    () => mentionCandidates.map((m) => m.full_name).filter(Boolean),
+    [mentionCandidates]
+  );
+
+  const filteredMentionOptions = useMemo(() => {
+    if (!mentionTrigger) return [];
+    const q = mentionTrigger.query.toLowerCase();
+    const list = mentionCandidates.filter(
+      (p) =>
+        p.full_name.toLowerCase().includes(q) ||
+        (p.admission_number || '').toLowerCase().includes(q)
+    );
+    return list.slice(0, 7);
+  }, [mentionCandidates, mentionTrigger]);
 
   const resolveAttachmentUrls = useCallback(async (msgs: MessageRecord[]) => {
     const paths: string[] = [];
@@ -703,8 +749,31 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         );
       }
 
-      // Trigger remote push (non-blocking)
-      if (!isGroup && conversation.other_user) {
+      // Trigger remote push & @mention notifications (non-blocking)
+      const mentionedIds = extractMentionedIds(trimmed, mentionCandidates).filter(
+        (id) => id !== currentUser.id
+      );
+      if (mentionedIds.length > 0) {
+        void supabase.from('notifications').insert(
+          mentionedIds.map((rid) => ({
+            recipient_id: rid,
+            actor_id: currentUser.id,
+            notification_type: 'mention',
+            title: `${currentUser.full_name} mentioned you${isGroup ? ` in ${chatTitle}` : ''}`,
+            body: formatMessagePreview(trimmed).slice(0, 140),
+            entity_type: 'conversation',
+            entity_id: conversation.id,
+          }))
+        );
+        void triggerRemotePush({
+          recipientIds: mentionedIds,
+          title: `${currentUser.full_name} mentioned you`,
+          body: formatMessagePreview(trimmed).slice(0, 120),
+          url: `/?chat=${conversation.id}`,
+          notificationType: 'mention',
+          tag: `mention-${conversation.id}`,
+        });
+      } else if (!isGroup && conversation.other_user) {
         void triggerRemotePush({
           recipientIds: [conversation.other_user.id],
           title: currentUser.full_name,
@@ -1014,6 +1083,40 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     setSelectedMsgIds((prev) =>
       prev.includes(msgId) ? prev.filter((id) => id !== msgId) : [...prev, msgId]
     );
+  };
+
+  const detectMentionTrigger = (text: string, caret: number) => {
+    const beforeCaret = text.slice(0, caret);
+    const match = beforeCaret.match(/(?:^|\s)@([^\s@]{0,24})$/);
+    if (!match) {
+      setMentionTrigger(null);
+      return;
+    }
+    const atPos = beforeCaret.lastIndexOf('@');
+    if (atPos >= 0) {
+      setMentionTrigger({ start: atPos, end: caret, query: match[1] });
+    } else {
+      setMentionTrigger(null);
+    }
+  };
+
+  const handlePickMention = (nameToInsert: string) => {
+    if (!mentionTrigger) return;
+    const before = composerText.slice(0, mentionTrigger.start);
+    const after = composerText.slice(mentionTrigger.end);
+    const inserted = `@${nameToInsert} `;
+    const nextText = `${before}${inserted}${after}`;
+    const nextCaret = before.length + inserted.length;
+    setComposerText(nextText);
+    setMentionTrigger(null);
+    requestAnimationFrame(() => {
+      const el = composerTextareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+        autoResizeComposer(el);
+      }
+    });
   };
 
   const syncTextareaSelection = () => {
@@ -1381,7 +1484,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
       {/* Chat Header OR WhatsApp Contextual Selection Bar */}
       {inSelectionMode ? (
-        <header className="relative z-30 flex items-center justify-between gap-2 px-2 sm:px-4 h-14 w-full max-w-full bg-[#0B2348] text-white shrink-0 shadow-xs">
+        <header className="relative z-30 flex items-center justify-between gap-2 px-2 sm:px-4 h-14 w-full max-w-full bg-[#0B2348] dark:bg-[#202C33] text-white shrink-0 shadow-xs">
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
@@ -1463,7 +1566,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     className="fixed inset-0 z-30"
                     onClick={() => setShowSelectionMore(false)}
                   />
-                  <div className="fixed top-14 right-2 w-52 max-w-[calc(100vw-1rem)] rounded-xl bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 shadow-xl py-1.5 z-40 text-xs">
+                  <div className="fixed top-14 right-2 w-52 max-w-[calc(100vw-1rem)] rounded-xl bg-white dark:bg-[#233138] text-slate-800 dark:text-[#E9EDEF] border border-slate-200 dark:border-[#2A3942] shadow-xl py-1.5 z-40 text-xs">
                     {singleSelectedMsg?.body && !parsePollPayload(singleSelectedMsg.body) && (
                       <button
                         type="button"
@@ -1471,7 +1574,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                           void navigator.clipboard?.writeText(singleSelectedMsg.body || '');
                           clearSelection();
                         }}
-                        className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5 cursor-pointer"
+                        className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
                       >
                         <Copy className="w-3.5 h-3.5" /> Copy text
                       </button>
@@ -1489,7 +1592,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                             setComposerText(singleSelectedMsg.body || '');
                             clearSelection();
                           }}
-                          className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5 cursor-pointer"
+                          className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
                         >
                           <Edit3 className="w-3.5 h-3.5" /> Edit message
                         </button>
@@ -1506,7 +1609,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                             clearSelection();
                             onAskAI(txt);
                           }}
-                          className="w-full px-3.5 py-2.5 text-left text-[#087A45] dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 flex items-center gap-2.5 font-semibold cursor-pointer"
+                          className="w-full px-3.5 py-2.5 text-left text-[#087A45] dark:text-[#00A884] hover:bg-emerald-50 dark:hover:bg-[#182229] flex items-center gap-2.5 font-semibold cursor-pointer"
                         >
                           <Sparkles className="w-3.5 h-3.5" /> Ask / Translate with AI
                         </button>
@@ -1518,7 +1621,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           </div>
         </header>
       ) : (
-        <header className="relative z-20 flex items-center justify-between gap-1.5 sm:gap-2 px-2 sm:px-4 h-14 w-full max-w-full bg-[#087A45] dark:bg-[#0B2348] text-white shrink-0">
+        <header className="relative z-20 flex items-center justify-between gap-1.5 sm:gap-2 px-2 sm:px-4 h-14 w-full max-w-full bg-[#087A45] dark:bg-[#202C33] text-white shrink-0 border-b border-transparent dark:border-[#222E35]">
           <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0 flex-1">
             {onBack && (
               <button
@@ -1909,14 +2012,19 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       msg.local_status === 'sending' ? 'opacity-90' : ''
                     } ${
                       isMine
-                        ? 'bg-[#D9FDD3] dark:bg-[#0B3B2B] text-slate-900 dark:text-slate-100 rounded-tr-xs'
-                        : 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-tl-xs'
+                        ? 'bg-[#D9FDD3] dark:bg-[#005C4B] text-slate-900 dark:text-[#E9EDEF] rounded-tr-xs'
+                        : 'bg-white dark:bg-[#202C33] text-slate-900 dark:text-[#E9EDEF] rounded-tl-xs'
                     }`}
                   >
                     {/* Sender Name in Groups */}
                     {isGroup && !isMine && (
-                      <p className="text-[11px] font-bold text-[#087A45] dark:text-emerald-400 mb-0.5">
-                        {msg.sender?.full_name || 'Member'}
+                      <p className="text-[11px] font-bold text-[#087A45] dark:text-[#00A884] mb-0.5 flex items-center gap-1.5">
+                        <span>{msg.sender?.full_name || 'Member'}</span>
+                        {msg.sender?.is_lecturer && (
+                          <span className="px-1.5 py-0.2 rounded bg-[#087A45]/10 dark:bg-[#00A884]/20 text-[9px] uppercase tracking-wide">
+                            Lecturer
+                          </span>
+                        )}
                       </p>
                     )}
 
@@ -2165,11 +2273,20 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                             );
                           }
 
-                          return msg.body && msg.message_type !== 'voice' ? (
-                            <p className="chat-message-text whitespace-pre-wrap break-words">
-                              <FormattedMessageText text={msg.body} />
-                            </p>
-                          ) : null;
+                          if (msg.body && msg.message_type !== 'voice') {
+                            const emojiCount = getStandaloneEmojiCount(msg.body);
+                            if (emojiCount > 0) {
+                              return (
+                                <p className="chat-jumbo-emojis select-text py-0.5">{msg.body.trim()}</p>
+                              );
+                            }
+                            return (
+                              <p className="chat-message-text whitespace-pre-wrap break-words">
+                                <FormattedMessageText text={msg.body} mentionNames={mentionNames} />
+                              </p>
+                            );
+                          }
+                          return null;
                         })()}
                       </>
                     )}
@@ -2332,20 +2449,74 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="grid grid-cols-8 sm:grid-cols-10 gap-1 max-h-44 overflow-y-auto scroll-smooth-touch">
+            <div className="grid grid-cols-6 sm:grid-cols-8 gap-1.5 max-h-52 overflow-y-auto scroll-smooth-touch">
               {(EMOJI_CATEGORIES.find((c) => c.id === activeEmojiCat) || EMOJI_CATEGORIES[0]).emojis.map(
                 (em) => (
                   <button
                     key={em}
                     type="button"
                     onClick={() => setComposerText((t) => t + em)}
-                    className="h-9 flex items-center justify-center text-xl rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition-transform cursor-pointer"
+                    className="h-12 flex items-center justify-center text-3xl leading-none rounded-xl hover:bg-slate-100 dark:hover:bg-[#202C33] active:scale-95 transition-transform cursor-pointer"
                   >
                     {em}
                   </button>
                 )
               )}
             </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* WhatsApp-style @Mention Autocomplete Sheet */}
+      <AnimatePresence>
+        {canPost && !recording && mentionTrigger && (filteredMentionOptions.length > 0 || isGroup) && (
+          <motion.div
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 8 }}
+            transition={{ duration: 0.14 }}
+            className="relative z-30 mx-2 sm:mx-4 mb-1.5 rounded-2xl bg-white dark:bg-[#202C33] border border-slate-200 dark:border-[#2A3942] shadow-xl overflow-hidden max-h-56 overflow-y-auto scroll-smooth-touch"
+          >
+            {isGroup && 'everyone'.includes(mentionTrigger.query.toLowerCase()) && (
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handlePickMention('everyone')}
+                className="w-full px-3.5 py-2.5 flex items-center gap-3 text-left hover:bg-slate-50 dark:hover:bg-[#2A3942] border-b border-slate-100 dark:border-[#2A3942] cursor-pointer"
+              >
+                <span className="w-8 h-8 rounded-full bg-[#087A45] dark:bg-[#00A884] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                  @
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-bold text-[#0B2348] dark:text-[#E9EDEF]">@everyone</p>
+                  <p className="text-[11px] text-slate-500 dark:text-[#8696A0]">Notify all group members</p>
+                </div>
+              </button>
+            )}
+            {filteredMentionOptions.map((member) => (
+              <button
+                key={member.id}
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handlePickMention(member.full_name)}
+                className="w-full px-3.5 py-2 flex items-center gap-3 text-left hover:bg-slate-50 dark:hover:bg-[#2A3942] border-b last:border-b-0 border-slate-100 dark:border-[#2A3942] cursor-pointer"
+              >
+                <Avatar src={member.avatar_url} name={member.full_name} size="sm" isOnline={member.is_online} showOnline />
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-semibold text-[#0B2348] dark:text-[#E9EDEF] truncate">
+                    {member.full_name}
+                    {member.is_lecturer && (
+                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[#E6F4EC] dark:bg-[#005C4B] text-[#087A45] dark:text-[#00A884] text-[10px] font-bold">
+                        Lecturer
+                      </span>
+                    )}
+                  </p>
+                  <p className="text-[10px] text-slate-500 dark:text-[#8696A0] font-mono truncate">
+                    {formatDisplayAdmission(member.admission_number)}
+                  </p>
+                </div>
+              </button>
+            ))}
           </motion.div>
         )}
       </AnimatePresence>
@@ -2414,7 +2585,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       {canPost ? (
         <form
           onSubmit={handleSendText}
-          className="relative z-20 flex items-end gap-1.5 sm:gap-2 px-2 sm:px-3 py-2 w-full max-w-full box-border bg-[#EFEAE2]/90 dark:bg-[#0D141E] pb-safe"
+          className="relative z-20 flex items-end gap-1.5 sm:gap-2 px-2 sm:px-3 py-2 w-full max-w-full box-border bg-[#EFEAE2]/90 dark:bg-[#0B141A] pb-safe"
         >
           <input
             ref={fileInputRef}
@@ -2466,7 +2637,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               </button>
             </div>
           ) : (
-            <div className="flex-1 min-w-0 flex items-end gap-0.5 rounded-3xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-1.5 py-1 focus-within:ring-2 focus-within:ring-[#087A45] shadow-2xs">
+            <div className="flex-1 min-w-0 flex items-end gap-0.5 rounded-3xl bg-white dark:bg-[#2A3942] border border-slate-200 dark:border-[#2A3942] px-1.5 py-1 focus-within:ring-2 focus-within:ring-[#087A45] dark:focus-within:ring-[#00A884] shadow-2xs">
               <button
                 type="button"
                 onClick={() => {
@@ -2475,10 +2646,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   setShowEmojiPicker((s) => !s);
                 }}
                 aria-label="Emoji"
-                className={`p-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-slate-700 w-9 h-9 shrink-0 flex items-center justify-center cursor-pointer ${
+                className={`p-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-[#374248] w-9 h-9 shrink-0 flex items-center justify-center cursor-pointer ${
                   showEmojiPicker
-                    ? 'text-[#087A45] bg-[#E6F4EC] dark:bg-emerald-950/50'
-                    : 'text-slate-500 dark:text-slate-300'
+                    ? 'text-[#087A45] dark:text-[#00A884] bg-[#E6F4EC] dark:bg-[#005C4B]/40'
+                    : 'text-slate-500 dark:text-[#8696A0]'
                 }`}
               >
                 <Smile className="w-5 h-5" />
@@ -2489,12 +2660,17 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 rows={1}
                 value={composerText}
                 onChange={(e) => {
-                  setComposerText(e.target.value);
+                  const val = e.target.value;
+                  setComposerText(val);
                   autoResizeComposer(e.target);
+                  detectMentionTrigger(val, e.target.selectionStart ?? val.length);
                   emitTyping();
                 }}
                 onSelect={syncTextareaSelection}
-                onKeyUp={syncTextareaSelection}
+                onKeyUp={(e) => {
+                  syncTextareaSelection();
+                  detectMentionTrigger(composerText, e.currentTarget.selectionStart ?? composerText.length);
+                }}
                 onMouseUp={syncTextareaSelection}
                 onTouchEnd={() => setTimeout(syncTextareaSelection, 60)}
                 onKeyDown={(e) => {
@@ -2507,8 +2683,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     void handleSendText();
                   }
                 }}
-                placeholder={isOnline ? 'Message' : 'Message (queued offline)...'}
-                className="flex-1 min-w-0 resize-none bg-transparent text-sm leading-5 py-2 px-1 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none max-h-32 overflow-y-auto break-words"
+                placeholder={isOnline ? 'Message (type @ to mention)' : 'Message (queued offline)...'}
+                className="flex-1 min-w-0 resize-none bg-transparent text-sm leading-5 py-2 px-1 text-slate-900 dark:text-[#E9EDEF] placeholder-slate-400 dark:placeholder-[#8696A0] focus:outline-none max-h-32 overflow-y-auto break-words"
               />
 
               <button
@@ -2519,10 +2695,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   setShowAttachMenu((s) => !s);
                 }}
                 aria-label="Attach or Poll"
-                className={`p-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-slate-700 w-9 h-9 shrink-0 flex items-center justify-center cursor-pointer ${
+                className={`p-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-[#374248] w-9 h-9 shrink-0 flex items-center justify-center cursor-pointer ${
                   showAttachMenu
-                    ? 'text-[#087A45] bg-[#E6F4EC] dark:bg-emerald-950/50'
-                    : 'text-slate-500 dark:text-slate-300'
+                    ? 'text-[#087A45] dark:text-[#00A884] bg-[#E6F4EC] dark:bg-[#005C4B]/40'
+                    : 'text-slate-500 dark:text-[#8696A0]'
                 }`}
               >
                 <Paperclip className="w-4.5 h-4.5" />
@@ -2533,7 +2709,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   type="button"
                   onClick={() => cameraInputRef.current?.click()}
                   aria-label="Take photo"
-                  className="p-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-slate-700 w-9 h-9 shrink-0 flex items-center justify-center text-slate-500 dark:text-slate-300 cursor-pointer"
+                  className="p-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-[#374248] w-9 h-9 shrink-0 flex items-center justify-center text-slate-500 dark:text-[#8696A0] cursor-pointer"
                 >
                   <Camera className="w-4.5 h-4.5" />
                 </button>
@@ -2547,18 +2723,18 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 className="fixed inset-0 z-30"
                 onClick={() => setShowAttachMenu(false)}
               />
-              <div className="fixed bottom-16 right-3 sm:right-auto sm:left-auto w-56 max-w-[calc(100vw-1.5rem)] rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-xl py-1.5 z-40 text-xs">
+              <div className="fixed bottom-16 right-3 sm:right-auto sm:left-auto w-56 max-w-[calc(100vw-1.5rem)] rounded-2xl bg-white dark:bg-[#233138] border border-slate-200 dark:border-[#2A3942] shadow-xl py-1.5 z-40 text-xs">
                 <button
                   type="button"
                   onClick={() => imageInputRef.current?.click()}
-                  className="w-full px-4 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-700 flex items-center gap-2.5 cursor-pointer"
+                  className="w-full px-4 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
                 >
-                  <ImageIcon className="w-4 h-4 text-[#087A45]" /> Photo / Video Gallery
+                  <ImageIcon className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> Photo / Video Gallery
                 </button>
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="w-full px-4 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-700 flex items-center gap-2.5 cursor-pointer"
+                  className="w-full px-4 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
                 >
                   <FileText className="w-4 h-4 text-[#0B2348] dark:text-blue-300" /> Document / File
                 </button>
@@ -2568,7 +2744,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     setShowAttachMenu(false);
                     setPollModalOpen(true);
                   }}
-                  className="w-full px-4 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-700 flex items-center gap-2.5 cursor-pointer"
+                  className="w-full px-4 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
                 >
                   <BarChart3 className="w-4 h-4 text-amber-600" /> Create Poll
                 </button>
@@ -2581,7 +2757,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               type="submit"
               disabled={sending}
               aria-label="Send message"
-              className="w-11 h-11 rounded-full bg-[#087A45] hover:bg-[#066337] disabled:opacity-60 text-white flex items-center justify-center cursor-pointer shrink-0 shadow-xs"
+              className="w-11 h-11 rounded-full bg-[#087A45] dark:bg-[#00A884] hover:bg-[#066337] dark:hover:bg-[#029172] disabled:opacity-60 text-white flex items-center justify-center cursor-pointer shrink-0 shadow-xs"
             >
               <Send className="w-4.5 h-4.5" />
             </button>
@@ -2590,7 +2766,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               type="button"
               onClick={() => void startVoiceRecording()}
               aria-label="Record voice note"
-              className="w-11 h-11 rounded-full bg-[#087A45] hover:bg-[#066337] text-white flex items-center justify-center cursor-pointer shrink-0 shadow-xs"
+              className="w-11 h-11 rounded-full bg-[#087A45] dark:bg-[#00A884] hover:bg-[#066337] dark:hover:bg-[#029172] text-white flex items-center justify-center cursor-pointer shrink-0 shadow-xs"
             >
               <Mic className="w-5 h-5" />
             </button>

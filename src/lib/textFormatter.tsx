@@ -45,7 +45,6 @@ export function applyMarkdownFormat(
 
   const core = text.slice(coreStart, coreEnd);
 
-  // Case 1: markers are already inside the selection (e.g. "*hello*")
   if (
     core.length >= marker.length * 2 &&
     core.startsWith(marker) &&
@@ -60,7 +59,6 @@ export function applyMarkdownFormat(
     };
   }
 
-  // Case 2: markers sit immediately outside the selection (e.g. *[hello]*)
   const beforeChar = coreStart >= marker.length ? text.slice(coreStart - marker.length, coreStart) : '';
   const afterChar = text.slice(coreEnd, coreEnd + marker.length);
   if (beforeChar === marker && afterChar === marker) {
@@ -75,7 +73,6 @@ export function applyMarkdownFormat(
     };
   }
 
-  // Otherwise wrap the core selection cleanly
   const wrapped = `${marker}${core}${marker}`;
   const nextText = text.slice(0, coreStart) + wrapped + text.slice(coreEnd);
   return {
@@ -86,14 +83,81 @@ export function applyMarkdownFormat(
 }
 
 export interface FormattedSegment {
-  type: 'text' | 'bold' | 'italic' | 'strike' | 'code' | 'link';
+  type: 'text' | 'bold' | 'italic' | 'strike' | 'code' | 'link' | 'mention';
   value: string;
 }
 
 const TOKEN_REGEX =
   /(`[^`\n]+`|\*(?=\S)[^\n*]*?\S\*|\*(?=\S)\S\*|_(?=\S)[^\n_]*?\S_|_(?=\S)\S_|~(?=\S)[^\n~]*?\S~|~(?=\S)\S~|https?:\/\/[^\s<>()]+)/g;
 
-export function parseFormattedSegments(input: string): FormattedSegment[] {
+function splitPlainTextWithMentions(
+  chunk: string,
+  mentionNames: string[] = []
+): FormattedSegment[] {
+  if (!chunk) return [];
+  const normalizedKnown = mentionNames
+    .map((n) => n.trim())
+    .filter((n) => n.length >= 2)
+    .sort((a, b) => b.length - a.length);
+
+  const out: FormattedSegment[] = [];
+  let cursor = 0;
+
+  while (cursor < chunk.length) {
+    const atIndex = chunk.indexOf('@', cursor);
+    if (atIndex === -1) {
+      out.push({ type: 'text', value: chunk.slice(cursor) });
+      break;
+    }
+
+    // Require whitespace/start before '@' so emails like a@b.com aren't treated as mentions
+    if (atIndex > 0 && !/[\s(\["']/.test(chunk[atIndex - 1])) {
+      out.push({ type: 'text', value: chunk.slice(cursor, atIndex + 1) });
+      cursor = atIndex + 1;
+      continue;
+    }
+
+    if (atIndex > cursor) {
+      out.push({ type: 'text', value: chunk.slice(cursor, atIndex) });
+    }
+
+    const afterAt = chunk.slice(atIndex + 1);
+    let matchedLen = 0;
+
+    if (afterAt.toLowerCase().startsWith('everyone') && (afterAt.length === 8 || !/\w/.test(afterAt[8]))) {
+      matchedLen = 8;
+    } else {
+      for (const name of normalizedKnown) {
+        if (afterAt.toLowerCase().startsWith(name.toLowerCase())) {
+          const nextChar = afterAt[name.length];
+          if (!nextChar || /[\s.,!?;:)\]]/.test(nextChar)) {
+            matchedLen = name.length;
+            break;
+          }
+        }
+      }
+      if (matchedLen === 0) {
+        const fallback = afterAt.match(/^([A-Za-z0-9][A-Za-z0-9._-]{1,29})/);
+        if (fallback) matchedLen = fallback[1].length;
+      }
+    }
+
+    if (matchedLen > 0) {
+      out.push({ type: 'mention', value: chunk.slice(atIndex, atIndex + 1 + matchedLen) });
+      cursor = atIndex + 1 + matchedLen;
+    } else {
+      out.push({ type: 'text', value: '@' });
+      cursor = atIndex + 1;
+    }
+  }
+
+  return out;
+}
+
+export function parseFormattedSegments(
+  input: string,
+  mentionNames: string[] = []
+): FormattedSegment[] {
   if (!input) return [];
   const segments: FormattedSegment[] = [];
   let lastIndex = 0;
@@ -102,7 +166,7 @@ export function parseFormattedSegments(input: string): FormattedSegment[] {
 
   while ((match = TOKEN_REGEX.exec(input)) !== null) {
     if (match.index > lastIndex) {
-      segments.push({ type: 'text', value: input.slice(lastIndex, match.index) });
+      segments.push(...splitPlainTextWithMentions(input.slice(lastIndex, match.index), mentionNames));
     }
     const token = match[0];
     if (token.startsWith('`') && token.endsWith('`') && token.length >= 2) {
@@ -122,14 +186,9 @@ export function parseFormattedSegments(input: string): FormattedSegment[] {
   }
 
   if (lastIndex < input.length) {
-    segments.push({ type: 'text', value: input.slice(lastIndex) });
+    segments.push(...splitPlainTextWithMentions(input.slice(lastIndex), mentionNames));
   }
   return segments;
-}
-
-interface FormattedMessageTextProps {
-  text: string;
-  className?: string;
 }
 
 export function stripMarkdownMarkers(input: string): string {
@@ -139,11 +198,64 @@ export function stripMarkdownMarkers(input: string): string {
     .join('');
 }
 
+/**
+ * Returns 1..3 when text contains ONLY 1 to 3 standalone emojis (WhatsApp jumbo emoji style),
+ * otherwise returns 0.
+ */
+export function getStandaloneEmojiCount(input: string | null | undefined): number {
+  const trimmed = (input || '').trim();
+  if (!trimmed || trimmed.length > 24) return 0;
+
+  // Strip whitespace & variation selectors / ZWJ sequences per grapheme via Intl.Segmenter if available
+  const noSpaces = trimmed.replace(/\s+/g, '');
+  if (!noSpaces) return 0;
+
+  let graphemes: string[] = [];
+  if (typeof Intl !== 'undefined' && 'Segmenter' in Intl) {
+    const segmenter = new Intl.Segmenter('en', { granularity: 'grapheme' });
+    graphemes = Array.from(segmenter.segment(noSpaces), (s) => s.segment);
+  } else {
+    graphemes = Array.from(noSpaces);
+  }
+
+  if (graphemes.length < 1 || graphemes.length > 3) return 0;
+  const emojiRegex = /^\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}|\p{Emoji_Modifier})*$/u;
+  const allEmoji = graphemes.every((g) => emojiRegex.test(g));
+  return allEmoji ? graphemes.length : 0;
+}
+
+export function extractMentionedIds<T extends { id: string; full_name: string }>(
+  text: string,
+  candidates: T[]
+): string[] {
+  if (!text.includes('@')) return [];
+  const lower = text.toLowerCase();
+  if (/(^|\s)@everyone\b/i.test(text)) {
+    return candidates.map((c) => c.id);
+  }
+  const ids = new Set<string>();
+  for (const c of candidates) {
+    const cleanName = c.full_name.trim().toLowerCase();
+    if (!cleanName) continue;
+    if (lower.includes(`@${cleanName}`)) {
+      ids.add(c.id);
+    }
+  }
+  return Array.from(ids);
+}
+
+interface FormattedMessageTextProps {
+  text: string;
+  className?: string;
+  mentionNames?: string[];
+}
+
 export const FormattedMessageText: React.FC<FormattedMessageTextProps> = ({
   text,
   className = '',
+  mentionNames = [],
 }) => {
-  const segments = parseFormattedSegments(text);
+  const segments = parseFormattedSegments(text, mentionNames);
   return (
     <span className={className}>
       {segments.map((seg, idx) => {
@@ -178,6 +290,16 @@ export const FormattedMessageText: React.FC<FormattedMessageTextProps> = ({
             </code>
           );
         }
+        if (seg.type === 'mention') {
+          return (
+            <span
+              key={idx}
+              className="font-semibold text-[#087A45] dark:text-[#53BDEB] bg-[#087A45]/10 dark:bg-[#00A884]/15 px-1 py-0.5 rounded"
+            >
+              {seg.value}
+            </span>
+          );
+        }
         if (seg.type === 'link') {
           return (
             <a
@@ -185,7 +307,7 @@ export const FormattedMessageText: React.FC<FormattedMessageTextProps> = ({
               href={seg.value}
               target="_blank"
               rel="noopener noreferrer"
-              className="underline text-[#087A45] dark:text-emerald-400 break-all"
+              className="underline text-[#087A45] dark:text-[#53BDEB] break-all"
             >
               {seg.value}
             </a>

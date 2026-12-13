@@ -1,14 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
   Camera,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   Edit3,
   GraduationCap,
+  Link2,
+  Plus,
   Search,
+  Share2,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Trash2,
   Upload,
   UserCheck,
@@ -16,7 +23,14 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { formatFileSize, getHighestRole, getRoleDisplayLabel, supabase } from '../lib/supabase';
+import {
+  buildLecturerShareLink,
+  formatFileSize,
+  getHighestRole,
+  getRoleDisplayLabel,
+  supabase,
+  superAdminDeleteUser,
+} from '../lib/supabase';
 import { compressImageForFastUpload } from '../lib/mediaSpeed';
 import {
   extractSupabaseErrorMessage,
@@ -29,6 +43,7 @@ import type {
   AccountStatus,
   AppReleaseRecord,
   AppRole,
+  LecturerInvite,
   Profile,
   ReportRecord,
   StudentRosterRow,
@@ -53,7 +68,27 @@ interface AuditLogRow {
   created_at: string;
 }
 
-type AdminSubTab = 'users' | 'roster' | 'apk';
+type AdminSubTab = 'users' | 'lecturers' | 'roster' | 'apk';
+
+const SUGGESTED_LECTURER_COURSES = [
+  'COM 211',
+  'COM 212',
+  'COM 213',
+  'COM 214',
+  'COM 215',
+  'COM 221',
+  'COM 222',
+  'COM 223',
+  'COM 224',
+  'COM 225',
+  'GNS 201',
+  'EED 216',
+];
+
+function generateRandomStaffCode(): string {
+  const digits = Math.floor(1000 + Math.random() * 9000);
+  return `ZAC-LEC-${digits}`;
+}
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   currentUser,
@@ -66,6 +101,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [auditLogs, setAuditLogs] = useState<AuditLogRow[]>([]);
   const [rosterRows, setRosterRows] = useState<StudentRosterRow[]>([]);
   const [apkReleases, setApkReleases] = useState<AppReleaseRecord[]>([]);
+  const [lecturerInvites, setLecturerInvites] = useState<LecturerInvite[]>([]);
   const [requireApproval, setRequireApproval] = useState(false);
   const [search, setSearch] = useState('');
   const [rosterSearch, setRosterSearch] = useState('');
@@ -73,6 +109,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [confirmAction, setConfirmAction] = useState<{ label: string; run: () => Promise<void> } | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Create Lecturer Invite state (Super Admin only)
+  const [newLecName, setNewLecName] = useState('');
+  const [newLecCode, setNewLecCode] = useState(() => generateRandomStaffCode());
+  const [newLecEmail, setNewLecEmail] = useState('');
+  const [newLecCourses, setNewLecCourses] = useState<string[]>([]);
+  const [creatingLecturer, setCreatingLecturer] = useState(false);
+  const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
 
   // Edit registered user modal state
   const [editingUser, setEditingUser] = useState<UserWithRoles | null>(null);
@@ -115,6 +159,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       { data: logs },
       rosterRes,
       apkRes,
+      lecturerRes,
     ] = await Promise.all([
       supabase.from('profiles').select('*').order('created_at', { ascending: false }),
       supabase.from('user_roles').select('*'),
@@ -125,6 +170,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       supabase.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(20),
       supabase.from('student_roster').select('*').order('serial_number', { ascending: true }),
       supabase.from('app_releases').select('*').order('created_at', { ascending: false }),
+      isSuperAdmin
+        ? supabase.from('lecturer_invites').select('*').order('created_at', { ascending: false })
+        : Promise.resolve({ data: null, error: null }),
     ]);
 
     const roleMap = new Map<string, AppRole[]>();
@@ -150,6 +198,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!apkRes.error && apkRes.data) {
       setApkReleases(apkRes.data as AppReleaseRecord[]);
     }
+    if (!lecturerRes.error && lecturerRes.data) {
+      setLecturerInvites(lecturerRes.data as LecturerInvite[]);
+    }
 
     setStats({
       totalUsers: combined.length,
@@ -158,7 +209,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       docs: docCount ?? 0,
       openReports: (reportRows || []).filter((r) => r.report_status === 'open').length,
     });
-  }, []);
+  }, [isSuperAdmin]);
 
   useEffect(() => {
     void loadAdminData();
@@ -203,6 +254,103 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
     setFeedback(currentlyAdmin ? `Revoked Admin from ${target.full_name}.` : `Granted Admin to ${target.full_name}.`);
     await loadAdminData();
+  };
+
+  const handleDeleteUserAccount = async (target: UserWithRoles) => {
+    if (!isSuperAdmin) return;
+    setErrorMsg(null);
+    const res = await superAdminDeleteUser(target.id);
+    if (!res.ok) {
+      setErrorMsg(res.error || 'Could not delete user account.');
+      return;
+    }
+    setFeedback(
+      `Deleted ${res.deleted_name || target.full_name} permanently. That student can now create a fresh account anytime.`
+    );
+    await loadAdminData();
+    onRefreshProfiles();
+  };
+
+  const handleCreateLecturerInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin) return;
+    setErrorMsg(null);
+    setFeedback(null);
+
+    const nameErr = validateFullNameInput(newLecName);
+    if (nameErr) {
+      setErrorMsg(nameErr);
+      return;
+    }
+    const cleanCode = newLecCode.trim().toUpperCase();
+    if (cleanCode.length < 3) {
+      setErrorMsg('Enter a Staff Code of at least 3 characters.');
+      return;
+    }
+
+    setCreatingLecturer(true);
+    try {
+      const { error } = await supabase.from('lecturer_invites').insert({
+        full_name: newLecName.trim(),
+        staff_code: cleanCode,
+        email: newLecEmail.trim() || null,
+        courses_taught: newLecCourses,
+        created_by: currentUser.id,
+        is_active: true,
+      });
+      if (error) throw error;
+
+      setFeedback(`Created Lecturer Code ${cleanCode} for ${newLecName.trim()}. Copy the login link below and share it!`);
+      setNewLecName('');
+      setNewLecCode(generateRandomStaffCode());
+      setNewLecEmail('');
+      setNewLecCourses([]);
+      await loadAdminData();
+    } catch (err) {
+      setErrorMsg(
+        extractSupabaseErrorMessage(err, 'Failed to create lecturer code. Ensure migration 004 is applied.')
+      );
+    } finally {
+      setCreatingLecturer(false);
+    }
+  };
+
+  const handleDeleteLecturerInvite = async (inv: LecturerInvite) => {
+    if (!isSuperAdmin) return;
+    const { error } = await supabase.from('lecturer_invites').delete().eq('id', inv.id);
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+    setFeedback(`Removed lecturer code ${inv.staff_code}.`);
+    await loadAdminData();
+  };
+
+  const copyLecturerInviteMessage = async (inv: LecturerInvite) => {
+    const link = buildLecturerShareLink(inv.full_name, inv.staff_code);
+    const shareText = `ZACAST CS CONNECT — Lecturer Portal Access\nName: ${inv.full_name}\nStaff Code: ${inv.staff_code}\nLogin Link: ${link}`;
+    await navigator.clipboard?.writeText(shareText);
+    setCopiedInviteId(inv.id);
+    setFeedback(`Copied login link & Staff Code for ${inv.full_name}!`);
+    window.setTimeout(() => setCopiedInviteId(null), 2000);
+  };
+
+  const shareLecturerInvite = async (inv: LecturerInvite) => {
+    const link = buildLecturerShareLink(inv.full_name, inv.staff_code);
+    const shareText = `ZACAST CS CONNECT — Lecturer Portal Access\nName: ${inv.full_name}\nStaff Code: ${inv.staff_code}\nLogin Link: ${link}`;
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: 'ZACAST CS CONNECT Lecturer Portal',
+          text: shareText,
+          url: link,
+        });
+        return;
+      } catch {
+        // Fallback to copy
+      }
+    }
+    await copyLecturerInviteMessage(inv);
   };
 
   const toggleApprovalSetting = async () => {
@@ -480,16 +628,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   });
 
   return (
-    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B111A] p-4 sm:p-6">
+    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B141A] p-4 sm:p-6">
       <div className="max-w-5xl mx-auto space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
-            <h2 className="text-lg font-bold text-[#0B2348] dark:text-white">Admin Dashboard</h2>
-            <p className="text-xs text-slate-500">
-              Edit user profiles, manage the 215 ND 2 roster, upload official APK releases, and moderate reports
+            <h2 className="text-lg font-bold text-[#0B2348] dark:text-[#E9EDEF]">Admin Dashboard</h2>
+            <p className="text-xs text-slate-500 dark:text-[#8696A0]">
+              Edit user profiles, manage the 215 ND 2 roster, create Lecturer codes, upload official APK releases, and moderate reports
             </p>
           </div>
-          <label className="max-w-full min-w-0 flex items-center gap-2 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-3.5 py-2 rounded-xl cursor-pointer">
+          <label className="max-w-full min-w-0 flex items-center gap-2 text-xs font-medium bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] px-3.5 py-2 rounded-xl cursor-pointer">
             <input type="checkbox" className="shrink-0" checked={requireApproval} onChange={() => void toggleApprovalSetting()} />
             <span className="leading-snug">Require admin approval for new signups</span>
           </label>
@@ -500,6 +648,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           {(
             [
               { id: 'users', label: `Members & Reports (${users.length})`, icon: Users },
+              ...(isSuperAdmin
+                ? [{ id: 'lecturers' as const, label: `Lecturers & Codes (${lecturerInvites.length})`, icon: BookOpen }]
+                : []),
               { id: 'roster', label: 'ND 2 Roster (215)', icon: GraduationCap },
               { id: 'apk', label: `Android APK (${apkReleases.length})`, icon: Smartphone },
             ] as const
@@ -517,8 +668,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 }}
                 className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors ${
                   active
-                    ? 'bg-[#087A45] text-white'
-                    : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                    ? 'bg-[#087A45] dark:bg-[#00A884] text-white'
+                    : 'bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] text-slate-700 dark:text-[#D1D7DB]'
                 }`}
               >
                 <Icon className="w-4 h-4" />
@@ -625,21 +776,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               </button>
                             )}
                             {isSuperAdmin && highest !== 'super_admin' && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setConfirmAction({
-                                    label: u.roles.includes('admin')
-                                      ? `Revoke Admin role from ${u.full_name}?`
-                                      : `Grant Admin role to ${u.full_name}?`,
-                                    run: () => toggleAdminRole(u),
-                                  })
-                                }
-                                className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                              >
-                                <ShieldCheck className="w-3.5 h-3.5 text-[#087A45]" />
-                                {u.roles.includes('admin') ? 'Revoke Admin' : 'Make Admin'}
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmAction({
+                                      label: u.roles.includes('admin')
+                                        ? `Revoke Admin role from ${u.full_name}?`
+                                        : `Grant Admin role to ${u.full_name}?`,
+                                      run: () => toggleAdminRole(u),
+                                    })
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#2A3942] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <ShieldCheck className="w-3.5 h-3.5 text-[#087A45] dark:text-[#00A884]" />
+                                  {u.roles.includes('admin') ? 'Revoke Admin' : 'Make Admin'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmAction({
+                                      label: `PERMANENTLY DELETE ${u.full_name}'s account? They will be able to create a fresh account with their Admission Number or Name afterwards.`,
+                                      run: () => handleDeleteUserAccount(u),
+                                    })
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" /> Delete Account
+                                </button>
+                              </>
                             )}
                           </>
                         )}
@@ -689,18 +854,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 )}
               </div>
 
-              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
-                <h3 className="text-sm font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-[#087A45]" /> Admin Audit Trail
+              <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 space-y-3">
+                <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> Admin Audit Trail
                 </h3>
                 {auditLogs.length === 0 ? (
                   <p className="text-xs text-slate-500">No administrative actions logged yet.</p>
                 ) : (
                   <div className="space-y-2 max-h-64 overflow-y-auto text-xs">
                     {auditLogs.map((l) => (
-                      <div key={l.id} className="flex justify-between gap-2 py-1.5 border-b border-slate-100 dark:border-slate-800">
-                        <span className="font-mono text-[#0B2348] dark:text-slate-200">{l.action}</span>
-                        <span className="text-slate-500">{new Date(l.created_at).toLocaleDateString()}</span>
+                      <div key={l.id} className="flex justify-between gap-2 py-1.5 border-b border-slate-100 dark:border-[#222D34]">
+                        <span className="font-mono text-[#0B2348] dark:text-[#E9EDEF]">{l.action}</span>
+                        <span className="text-slate-500 dark:text-[#8696A0]">{new Date(l.created_at).toLocaleDateString()}</span>
                       </div>
                     ))}
                   </div>
@@ -710,9 +875,200 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </>
         )}
 
+        {/* TAB: LECTURERS & ACCESS CODES (Super Admin Only) */}
+        {subTab === 'lecturers' && isSuperAdmin && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <form
+              onSubmit={handleCreateLecturerInvite}
+              className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-5 space-y-4"
+            >
+              <div>
+                <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] flex items-center gap-2">
+                  <BookOpen className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> Create Lecturer Access Code
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-[#8696A0] mt-0.5">
+                  Lecturers sign in via Lecturer Portal using their Name and Staff Code — no Admission Number needed. They automatically get Admin privileges.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold mb-1">Lecturer Full Name *</label>
+                <input
+                  type="text"
+                  value={newLecName}
+                  onChange={(e) => setNewLecName(e.target.value)}
+                  placeholder="e.g. Mal. Muhammad Bello"
+                  required
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] text-sm text-slate-900 dark:text-[#E9EDEF]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold mb-1">Lecturer Staff Code *</label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newLecCode}
+                    onChange={(e) => setNewLecCode(e.target.value.toUpperCase())}
+                    required
+                    className="flex-1 min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] text-sm font-mono uppercase text-slate-900 dark:text-[#E9EDEF]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setNewLecCode(generateRandomStaffCode())}
+                    className="px-3 rounded-xl bg-slate-100 dark:bg-[#202C33] hover:bg-slate-200 dark:hover:bg-[#2A3942] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-[#087A45] dark:text-[#00A884]" /> Generate
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold mb-1">Lecturer Email (Optional)</label>
+                <input
+                  type="email"
+                  value={newLecEmail}
+                  onChange={(e) => setNewLecEmail(e.target.value)}
+                  placeholder="lecturer@gmail.com"
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] text-sm text-slate-900 dark:text-[#E9EDEF]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold mb-1.5">Assign Courses (Optional)</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {SUGGESTED_LECTURER_COURSES.map((course) => {
+                    const selected = newLecCourses.includes(course);
+                    return (
+                      <button
+                        key={course}
+                        type="button"
+                        onClick={() =>
+                          setNewLecCourses((prev) =>
+                            selected ? prev.filter((c) => c !== course) : [...prev, course]
+                          )
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer ${
+                          selected
+                            ? 'bg-[#087A45] dark:bg-[#00A884] text-white border-transparent'
+                            : 'bg-slate-50 dark:bg-[#202C33] text-slate-700 dark:text-[#D1D7DB] border-slate-200 dark:border-[#2A3942]'
+                        }`}
+                      >
+                        {course}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={creatingLecturer}
+                className="w-full min-h-[44px] rounded-xl bg-[#087A45] dark:bg-[#00A884] hover:bg-[#066337] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                {creatingLecturer ? 'Creating Code...' : 'Create Lecturer Code'}
+              </button>
+            </form>
+
+            <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-5 space-y-3">
+              <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">
+                Created Lecturer Access Codes ({lecturerInvites.length})
+              </h3>
+              {lecturerInvites.length === 0 ? (
+                <p className="text-xs text-slate-500 dark:text-[#8696A0]">
+                  No lecturer access codes created yet. Create one on the left, copy the invite link, and share it with the lecturer.
+                </p>
+              ) : (
+                <div className="space-y-3 max-h-[500px] overflow-y-auto">
+                  {lecturerInvites.map((inv) => (
+                    <div
+                      key={inv.id}
+                      className="rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] border border-slate-200/70 dark:border-[#2A3942] p-3.5 space-y-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] truncate">
+                              {inv.full_name}
+                            </p>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                inv.claimed_by
+                                  ? 'bg-[#E6F4EC] text-[#087A45] dark:bg-[#005C4B] dark:text-[#E9EDEF]'
+                                  : 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                              }`}
+                            >
+                              {inv.claimed_by ? 'Active Admin' : 'Pending Login'}
+                            </span>
+                          </div>
+                          <p className="text-xs font-mono font-bold text-[#087A45] dark:text-[#00A884] mt-0.5">
+                            Code: {inv.staff_code}
+                          </p>
+                          {inv.courses_taught && inv.courses_taught.length > 0 && (
+                            <p className="text-[11px] text-slate-500 dark:text-[#8696A0] mt-0.5">
+                              Courses: {inv.courses_taught.join(', ')}
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfirmAction({
+                              label: `Remove lecturer code ${inv.staff_code} for ${inv.full_name}?`,
+                              run: () => handleDeleteLecturerInvite(inv),
+                            })
+                          }
+                          aria-label="Delete lecturer code"
+                          className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void copyLecturerInviteMessage(inv)}
+                          className="px-3 py-1.5 rounded-lg bg-[#087A45] dark:bg-[#00A884] text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {copiedInviteId === inv.id ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" /> Copied Link &amp; Code
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" /> Copy Login Link
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void shareLecturerInvite(inv)}
+                          className="px-3 py-1.5 rounded-lg bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#2A3942] text-slate-700 dark:text-[#E9EDEF] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Share2 className="w-3.5 h-3.5" /> Share to Lecturer
+                        </button>
+                        <a
+                          href={buildLecturerShareLink(inv.full_name, inv.staff_code)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-2.5 py-1.5 rounded-lg text-[11px] text-[#0B2348] dark:text-[#53BDEB] inline-flex items-center gap-1 hover:underline"
+                        >
+                          <Link2 className="w-3.5 h-3.5" /> Preview
+                        </a>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* TAB 2: ND 2 OFFICIAL ROSTER (215 STUDENTS) */}
         {subTab === 'roster' && (
-          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+          <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] overflow-hidden">
             <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-[#0B2348] dark:text-white">
