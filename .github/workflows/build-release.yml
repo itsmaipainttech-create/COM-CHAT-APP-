@@ -45,6 +45,7 @@ jobs:
           VITE_TURN_CREDENTIAL: ${{ secrets.VITE_TURN_CREDENTIAL }}
         run: |
           npm run build
+          rm -rf dist/assets/aistudio
           npx cap sync android
 
       - name: Build GitHub Pages PWA Bundle
@@ -59,6 +60,7 @@ jobs:
         run: |
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
           VITE_BASE_PATH="/${REPO_NAME}/" npx vite build --outDir dist-pages
+          rm -rf dist-pages/assets/aistudio
           cp dist-pages/index.html dist-pages/404.html
           touch dist-pages/.nojekyll
 
@@ -178,7 +180,18 @@ jobs:
 
       - name: Build Android Debug APK, Release APK & Release AAB
         working-directory: android
+        env:
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_VERSION_NAME: 1.0.${{ github.run_number }}
         run: ./gradlew assembleDebug assembleRelease bundleRelease --no-daemon
+
+      - name: Verify Signed Android Release APK
+        run: |
+          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          if [ -x "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose --print-certs android/app/build/outputs/apk/release/app-release.apk
+            "$APKSIGNER" verify --verbose --print-certs android/app/build/outputs/apk/debug/app-debug.apk
+          fi
 
       - name: Package Downloadable Outputs
         run: |
@@ -198,6 +211,9 @@ jobs:
             echo '- **`ZACAST-CS-CONNECT-debug.apk`** — Debug Android APK for developer testing.'
             echo '- **`ZACAST-CS-CONNECT.aab`** — Android App Bundle.'
             echo '- **`ZACAST-CS-CONNECT-PWA-dist.zip`** — Standalone PWA static build archive.'
+            echo ""
+            echo "### Important Install Tip"
+            echo '- If you already have an older version of **ZACAST CS CONNECT** installed on your phone, **uninstall the old app first** before installing the new APK (or configure a fixed `ANDROID_KEYSTORE_BASE64` secret in GitHub).'
             echo ""
             echo "### Live PWA Web App Link"
             echo "- **GitHub Pages URL**: https://${GITHUB_REPOSITORY_OWNER}.github.io/${REPO_NAME}/"
