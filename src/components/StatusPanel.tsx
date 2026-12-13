@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { formatTimeShort, supabase } from '../lib/supabase';
+import { extractSupabaseErrorMessage } from '../lib/validation';
 import {
   batchSignStorageUrls,
   compressStatusImageFast,
@@ -29,10 +30,12 @@ import { Avatar } from './Avatar';
 interface StatusPanelProps {
   currentUser: Profile;
   allProfiles: Profile[];
+  onStatusesChanged?: (activeUserIds: string[]) => void;
 }
 
 const BG_SWATCHES = ['#0B2348', '#087A45', '#1E293B', '#7C2D12', '#4C1D95'];
 const MAX_STATUS_VIDEO_BYTES = 25 * 1024 * 1024;
+const MAX_STATUS_IMAGE_BYTES = 15 * 1024 * 1024;
 
 export function isStatusActive(status: Pick<StatusRecord, 'expires_at'>, nowMs = Date.now()): boolean {
   const expMs = new Date(status.expires_at).getTime();
@@ -54,7 +57,11 @@ function getPrivacyLabel(privacy: StatusPrivacy): string {
   return 'Department';
 }
 
-export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfiles }) => {
+export const StatusPanel: React.FC<StatusPanelProps> = ({
+  currentUser,
+  allProfiles,
+  onStatusesChanged,
+}) => {
   const [statuses, setStatuses] = useState<StatusRecord[]>([]);
   const [mutedIds, setMutedIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
@@ -163,20 +170,20 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
         viewCountMap.set(v.status_id, (viewCountMap.get(v.status_id) || 0) + 1);
       }
 
-      setStatuses(
-        rows.map((r) => ({
-          ...r,
-          viewed_by_me: viewedSet.has(r.id),
-          views_count: viewCountMap.get(r.id) ?? 0,
-          signed_url: r.storage_path ? urlMap[r.storage_path] : undefined,
-        }))
-      );
+      const finalRows = rows.map((r) => ({
+        ...r,
+        viewed_by_me: viewedSet.has(r.id),
+        views_count: viewCountMap.get(r.id) ?? 0,
+        signed_url: r.storage_path ? urlMap[r.storage_path] : undefined,
+      }));
+      setStatuses(finalRows);
+      onStatusesChanged?.(Array.from(new Set(finalRows.map((r) => r.user_id))));
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to load status updates.');
+      setErrorMsg(extractSupabaseErrorMessage(err, 'Unable to load status updates.'));
     } finally {
       setLoading(false);
     }
-  }, [currentUser.id, purgeOwnExpiredStatuses]);
+  }, [currentUser.id, onStatusesChanged, purgeOwnExpiredStatuses]);
 
   useEffect(() => {
     void loadStatuses();
@@ -198,12 +205,16 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
       void purgeOwnExpiredStatuses();
     }
     if (statuses.some((s) => !isStatusActive(s, nowMs))) {
-      setStatuses((prev) => prev.filter((s) => isStatusActive(s, nowMs)));
+      setStatuses((prev) => {
+        const kept = prev.filter((s) => isStatusActive(s, nowMs));
+        onStatusesChanged?.(Array.from(new Set(kept.map((r) => r.user_id))));
+        return kept;
+      });
     }
     if (activeViewer && !isStatusActive(activeViewer, nowMs)) {
       setActiveViewer(null);
     }
-  }, [nowMs, statuses, activeViewer, currentUser.id, purgeOwnExpiredStatuses]);
+  }, [nowMs, statuses, activeViewer, currentUser.id, onStatusesChanged, purgeOwnExpiredStatuses]);
 
   const openCreateWithType = (type: 'text' | 'image' | 'video') => {
     setStatusType(type);
@@ -226,6 +237,11 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
           setSubmitting(false);
           return;
         }
+        if (statusType === 'image' && mediaFile.size > MAX_STATUS_IMAGE_BYTES) {
+          setErrorMsg('Image status must be 15 MB or smaller.');
+          setSubmitting(false);
+          return;
+        }
         if (statusType === 'video' && mediaFile.size > MAX_STATUS_VIDEO_BYTES) {
           setErrorMsg('Video status must be 25 MB or smaller for fast upload.');
           setSubmitting(false);
@@ -237,13 +253,15 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
         localPreviewUrl = URL.createObjectURL(preparedFile);
         previewUrlsRef.current.push(localPreviewUrl);
 
-        const ext = preparedFile.name.split('.').pop() || 'bin';
-        storagePath = `${currentUser.id}/${Date.now()}.${ext}`;
+        const ext = (preparedFile.name.split('.').pop() || (statusType === 'video' ? 'mp4' : 'jpg')).toLowerCase();
+        storagePath = `${currentUser.id}/${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
+        const contentType =
+          preparedFile.type || (statusType === 'video' ? 'video/mp4' : 'image/jpeg');
         const { error: upErr } = await supabase.storage
           .from('status-media')
           .upload(storagePath, preparedFile, {
             cacheControl: '3600',
-            contentType: preparedFile.type || undefined,
+            contentType,
           });
         if (upErr) throw upErr;
       } else if (!textContent.trim()) {
@@ -261,7 +279,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
           text_content: statusType === 'text' ? textContent.trim() : null,
           background_color: statusType === 'text' ? bgColor : null,
           storage_path: storagePath,
-          caption: statusType !== 'text' ? caption.trim() : null,
+          caption: statusType !== 'text' ? caption.trim() || null : null,
           privacy,
           expires_at: expiresAt,
         })
@@ -271,12 +289,15 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
       if (error || !inserted) throw error || new Error('Status creation failed.');
 
       if (privacy === 'selected' && selectedAudience.length > 0) {
-        void supabase.from('status_allowed_viewers').insert(
+        const { error: audErr } = await supabase.from('status_allowed_viewers').insert(
           selectedAudience.map((viewerId) => ({
             status_id: inserted.id,
             viewer_id: viewerId,
           }))
         );
+        if (audErr) {
+          console.warn('Selected audience save warning:', audErr.message);
+        }
       }
 
       // Optimistically insert into UI right away so publishing finishes instantaneously
@@ -287,7 +308,11 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
         viewed_by_me: false,
         signed_url: localPreviewUrl,
       };
-      setStatuses((prev) => [optimisticRecord, ...prev]);
+      setStatuses((prev) => {
+        const next = [optimisticRecord, ...prev];
+        onStatusesChanged?.(Array.from(new Set(next.map((r) => r.user_id))));
+        return next;
+      });
 
       // Sign persistent URL in background
       if (storagePath) {
@@ -304,7 +329,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
       setCaption('');
       setMediaFile(null);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to post status.');
+      setErrorMsg(extractSupabaseErrorMessage(err, 'Failed to post status. Ensure migration 003 is applied in Supabase SQL Editor.'));
     } finally {
       setSubmitting(false);
     }
@@ -566,13 +591,12 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
                 }
                 className="flex items-center gap-3 text-left flex-1 min-w-0 cursor-pointer"
               >
-                <div
-                  className={`p-0.5 rounded-full border-2 shrink-0 ${
-                    myStatuses.length > 0 ? 'border-[#087A45]' : 'border-slate-300 dark:border-slate-700'
-                  }`}
-                >
-                  <Avatar src={currentUser.avatar_url} name={currentUser.full_name} size="md" />
-                </div>
+                <Avatar
+                  src={currentUser.avatar_url}
+                  name={currentUser.full_name}
+                  size="md"
+                  hasActiveStatus={myStatuses.length > 0}
+                />
                 <div className="min-w-0">
                   <p className="text-sm font-bold text-[#0B2348] dark:text-white">My status</p>
                   <p className="text-xs text-slate-500 truncate">
@@ -613,9 +637,13 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
                       onClick={() => void openStatusViewer(st)}
                       className="w-full px-4 py-3 flex items-center gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 text-left cursor-pointer"
                     >
-                      <div className="p-0.5 rounded-full border-2 border-[#087A45] shrink-0">
-                        <Avatar src={st.profile?.avatar_url} name={st.profile?.full_name || 'Student'} size="md" />
-                      </div>
+                      <Avatar
+                        src={st.profile?.avatar_url}
+                        name={st.profile?.full_name || 'Student'}
+                        size="md"
+                        hasActiveStatus
+                        statusViewed={false}
+                      />
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">
                           {st.profile?.full_name || 'Student'}
@@ -778,18 +806,23 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
                 </>
               ) : (
                 <div className="space-y-3">
-                  <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-2xl p-6 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 text-center">
-                    <ImageIcon className="w-8 h-8 text-[#087A45] mb-2" />
-                    <span className="text-xs font-medium text-slate-600 dark:text-slate-300 break-all">
+                  <label className="w-full min-w-0 overflow-hidden flex flex-col items-center justify-center border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-2xl p-6 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 text-center">
+                    <ImageIcon className="w-8 h-8 text-[#087A45] mb-2 shrink-0" />
+                    <span className="w-full max-w-full text-xs font-medium text-slate-600 dark:text-slate-300 break-all [overflow-wrap:anywhere] line-clamp-3 px-1">
                       {mediaFile ? mediaFile.name : `Choose ${statusType} file`}
                     </span>
                     <input
                       type="file"
-                      accept={statusType === 'image' ? 'image/*' : 'video/mp4,video/webm'}
+                      accept={statusType === 'image' ? 'image/*' : 'video/mp4,video/webm,video/quicktime,video/*'}
                       className="hidden"
                       onChange={(e) => setMediaFile(e.target.files?.[0] || null)}
                     />
                   </label>
+                  {errorMsg && (
+                    <p className="text-xs font-medium text-red-600 dark:text-red-400 break-words">
+                      {errorMsg}
+                    </p>
+                  )}
                   <input
                     type="text"
                     value={caption}
@@ -798,6 +831,12 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({ currentUser, allProfil
                     className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
                   />
                 </div>
+              )}
+
+              {statusType === 'text' && errorMsg && (
+                <p className="text-xs font-medium text-red-600 dark:text-red-400 break-words">
+                  {errorMsg}
+                </p>
               )}
 
               <div>

@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, BellRing, CheckCheck, Info } from 'lucide-react';
+import { Bell, BellRing, CheckCheck, Info, Send, Trash2 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
+import { motion } from 'motion/react';
 import { formatTimeShort, supabase, VAPID_PUBLIC_KEY } from '../lib/supabase';
+import { extractSupabaseErrorMessage } from '../lib/validation';
 import type { NotificationRecord, Profile } from '../types/database';
 
 interface NotificationsPanelProps {
@@ -29,37 +31,89 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
   onRefresh,
   onNavigateEntity,
 }) => {
-  const [pushStatus, setPushStatus] = useState<string>('Checking device push status...');
+  const [pushStatus, setPushStatus] = useState<string>('Checking device alert status...');
+  const [alertsEnabled, setAlertsEnabled] = useState(false);
   const [subscribing, setSubscribing] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const isNative = Capacitor.isNativePlatform();
+  const isNotificationSupported = typeof window !== 'undefined' && 'Notification' in window;
   const isWebPushSupported =
-    typeof window !== 'undefined' && 'Notification' in window && 'serviceWorker' in navigator && 'PushManager' in window;
+    isNotificationSupported && 'serviceWorker' in navigator && 'PushManager' in window;
 
   useEffect(() => {
     if (isNative) {
-      setPushStatus('Android native app detected. Tap Enable Push to register FCM device token.');
+      const saved = window.localStorage.getItem(`zacast_alerts_enabled:${currentUser.id}`) === '1';
+      setAlertsEnabled(saved);
+      setPushStatus(
+        saved
+          ? 'Android notifications are active on this device.'
+          : 'Tap Enable Notifications to receive instant Android alerts.'
+      );
       return;
     }
-    if (!isWebPushSupported) {
-      setPushStatus('Web Push is not supported in this browser. Install the PWA or Android APK.');
+
+    if (!isNotificationSupported) {
+      setAlertsEnabled(false);
+      setPushStatus('Notifications are not supported in this browser. Install the PWA or Android APK.');
       return;
     }
+
     if (Notification.permission === 'granted') {
+      window.localStorage.setItem(`zacast_alerts_enabled:${currentUser.id}`, '1');
+      setAlertsEnabled(true);
       setPushStatus(
         VAPID_PUBLIC_KEY
-          ? 'Browser push notifications are enabled.'
-          : 'Browser permission granted. Set VITE_VAPID_PUBLIC_KEY & VAPID_PRIVATE_KEY on Supabase Edge Function for background Web Push.'
+          ? 'Push & live browser notifications are active on this device.'
+          : 'Live notifications are active! You will receive instant alerts whenever the app is open.'
       );
     } else if (Notification.permission === 'denied') {
-      setPushStatus('Notification permission is blocked in browser/OS settings.');
+      setAlertsEnabled(false);
+      setPushStatus('Notifications are blocked in your browser/phone settings. Allow them to receive alerts.');
     } else {
-      setPushStatus('Tap Enable Push Notifications to receive background alerts.');
+      setAlertsEnabled(false);
+      setPushStatus('Tap Enable Notifications to turn on instant alerts for messages and updates.');
     }
-  }, [isNative, isWebPushSupported]);
+  }, [currentUser.id, isNative, isNotificationSupported]);
+
+  const sendTestNotification = async () => {
+    setActionError(null);
+    try {
+      if (isNative) {
+        setPushStatus('Android device alerts are ready!');
+        return;
+      }
+      if (!isNotificationSupported || Notification.permission !== 'granted') {
+        setActionError('Notification permission is not granted yet.');
+        return;
+      }
+      const title = 'ZACAST CS CONNECT';
+      const body = 'Notifications are active and working on your device.';
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg) {
+          await reg.showNotification(title, {
+            body,
+            icon: `${import.meta.env.BASE_URL}zacast-logo.png`,
+            tag: 'zacast-test-alert',
+          });
+          setPushStatus('Test notification sent!');
+          return;
+        }
+      }
+      new Notification(title, {
+        body,
+        icon: `${import.meta.env.BASE_URL}zacast-logo.png`,
+      });
+      setPushStatus('Test notification sent!');
+    } catch (err) {
+      setActionError(extractSupabaseErrorMessage(err, 'Unable to show test notification.'));
+    }
+  };
 
   const handleEnablePush = async () => {
     setSubscribing(true);
+    setActionError(null);
     try {
       if (isNative) {
         const { PushNotifications } = await import('@capacitor/push-notifications');
@@ -95,26 +149,34 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
               last_active_at: new Date().toISOString(),
             });
           }
-          setPushStatus('Android FCM push token registered.');
+          window.localStorage.setItem(`zacast_alerts_enabled:${currentUser.id}`, '1');
+          setAlertsEnabled(true);
+          setPushStatus('Android push notifications enabled and active!');
         });
         await PushNotifications.register();
+        window.localStorage.setItem(`zacast_alerts_enabled:${currentUser.id}`, '1');
+        setAlertsEnabled(true);
         return;
       }
 
-      if (!isWebPushSupported) {
-        setPushStatus('This browser does not support Web Push subscriptions.');
+      if (!isNotificationSupported) {
+        setPushStatus('This browser does not support notifications.');
         return;
       }
 
       const permission = await Notification.requestPermission();
       if (permission !== 'granted') {
+        setAlertsEnabled(false);
         setPushStatus('Permission was not granted.');
         return;
       }
 
-      if (!VAPID_PUBLIC_KEY) {
+      window.localStorage.setItem(`zacast_alerts_enabled:${currentUser.id}`, '1');
+      setAlertsEnabled(true);
+
+      if (!VAPID_PUBLIC_KEY || !isWebPushSupported) {
         setPushStatus(
-          'Notification permission granted. Configure VITE_VAPID_PUBLIC_KEY and Supabase VAPID_PRIVATE_KEY secret to activate background Web Push.'
+          'Live notifications are now enabled! You will receive instant alerts for new messages and updates.'
         );
         return;
       }
@@ -138,21 +200,53 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
           },
           { onConflict: 'endpoint' }
         );
-        setPushStatus('Web Push subscription saved and active!');
+        setPushStatus('Push & live browser notifications are active!');
       }
     } catch (err) {
-      setPushStatus(err instanceof Error ? err.message : 'Unable to register push subscription.');
+      setPushStatus(extractSupabaseErrorMessage(err, 'Unable to configure notifications.'));
     } finally {
       setSubscribing(false);
     }
   };
 
   const markAllRead = async () => {
-    await supabase
+    setActionError(null);
+    const { error } = await supabase
       .from('notifications')
       .update({ is_read: true, read_at: new Date().toISOString() })
       .eq('recipient_id', currentUser.id)
       .eq('is_read', false);
+    if (error) {
+      setActionError(extractSupabaseErrorMessage(error, 'Failed to mark notifications read.'));
+      return;
+    }
+    onRefresh();
+  };
+
+  const handleDeleteNotification = async (id: string) => {
+    setActionError(null);
+    const { error } = await supabase
+      .from('notifications')
+      .delete()
+      .eq('id', id)
+      .eq('recipient_id', currentUser.id);
+    if (error) {
+      setActionError(extractSupabaseErrorMessage(error, 'Could not delete notification. Run migration 003 in Supabase SQL Editor.'));
+      return;
+    }
+    onRefresh();
+  };
+
+  const handleClearAllNotifications = async () => {
+    setActionError(null);
+    const { error } = await supabase
+      .from('notifications')
+      .delete()
+      .eq('recipient_id', currentUser.id);
+    if (error) {
+      setActionError(extractSupabaseErrorMessage(error, 'Could not clear notifications. Run migration 003 in Supabase SQL Editor.'));
+      return;
+    }
     onRefresh();
   };
 
@@ -179,40 +273,81 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
             </h2>
             <p className="text-xs text-slate-500">Messages, group invites, documents, and announcements</p>
           </div>
-          {unreadCount > 0 && (
-            <button
-              type="button"
-              onClick={() => void markAllRead()}
-              className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-[#087A45] inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <CheckCheck className="w-4 h-4" /> Mark all read
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {unreadCount > 0 && (
+              <button
+                type="button"
+                onClick={() => void markAllRead()}
+                className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-[#087A45] inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <CheckCheck className="w-4 h-4" /> Mark all read
+              </button>
+            )}
+            {notifications.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleClearAllNotifications()}
+                className="min-h-[38px] px-3 rounded-xl border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-900 text-xs font-semibold text-red-600 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Clear all
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Device Push Setup Card */}
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] flex items-center justify-center shrink-0">
+          <div className="flex items-start gap-3 min-w-0">
+            <div
+              className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                alertsEnabled
+                  ? 'bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45]'
+                  : 'bg-slate-100 dark:bg-slate-800 text-[#0B2348] dark:text-slate-200'
+              }`}
+            >
               <BellRing className="w-5 h-5" />
             </div>
-            <div>
-              <p className="text-sm font-bold text-[#0B2348] dark:text-white">Device Push Notifications</p>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <p className="text-sm font-bold text-[#0B2348] dark:text-white">Device Notifications</p>
+                {alertsEnabled && (
+                  <span className="px-2 py-0.5 rounded-md bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-emerald-300 text-[10px] font-bold">
+                    Enabled
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 flex items-start gap-1">
                 <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-slate-400" />
                 <span>{pushStatus}</span>
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            disabled={subscribing}
-            onClick={() => void handleEnablePush()}
-            className="min-h-[40px] px-4 rounded-xl bg-[#0B2348] hover:bg-[#133468] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {subscribing ? 'Configuring...' : 'Enable Push'}
-          </button>
+
+          {alertsEnabled ? (
+            <button
+              type="button"
+              onClick={() => void sendTestNotification()}
+              className="min-h-[40px] px-4 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" /> Test Alert
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={subscribing}
+              onClick={() => void handleEnablePush()}
+              className="min-h-[40px] px-4 rounded-xl bg-[#0B2348] hover:bg-[#133468] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+            >
+              {subscribing ? 'Enabling...' : 'Enable Push'}
+            </button>
+          )}
         </div>
+
+        {actionError && (
+          <div className="rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-4 py-2.5 text-xs text-red-700 dark:text-red-300">
+            {actionError}
+          </div>
+        )}
 
         {/* Activity Feed */}
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
@@ -227,25 +362,40 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
               {notifications.map((n) => (
-                <button
+                <motion.div
                   key={n.id}
-                  type="button"
-                  onClick={() => void handleTapNotification(n)}
-                  className={`w-full px-4 py-3.5 flex items-start justify-between gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer ${
+                  layout
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  className={`px-4 py-3.5 flex items-start justify-between gap-2.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 ${
                     !n.is_read ? 'bg-[#E6F4EC]/50 dark:bg-emerald-950/20' : ''
                   }`}
                 >
-                  <div className="min-w-0 flex-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleTapNotification(n)}
+                    className="min-w-0 flex-1 text-left cursor-pointer"
+                  >
                     <div className="flex items-center gap-2">
                       {!n.is_read && <span className="w-2 h-2 rounded-full bg-[#087A45] shrink-0" />}
                       <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">{n.title}</p>
                     </div>
                     <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 line-clamp-2">{n.body}</p>
+                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="text-[11px] text-slate-500 tabular-nums">
+                      {formatTimeShort(n.created_at)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteNotification(n.id)}
+                      aria-label="Delete notification"
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
-                  <span className="text-[11px] text-slate-500 shrink-0 tabular-nums">
-                    {formatTimeShort(n.created_at)}
-                  </span>
-                </button>
+                </motion.div>
               ))}
             </div>
           )}

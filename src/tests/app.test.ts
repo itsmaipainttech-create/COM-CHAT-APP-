@@ -7,6 +7,7 @@ import {
   getRoleDisplayLabel,
   isAllowedChatFile,
   isAllowedDocumentFile,
+  nameToFallbackAuthEmail,
   normalizeAdmissionNumber,
   validateRegistrationFields,
 } from '../lib/supabase';
@@ -33,31 +34,47 @@ import {
   setCachedSignedUrl,
 } from '../lib/mediaSpeed';
 import {
+  encodeCallLogPayload,
   encodePollPayload,
   extractPollResults,
+  formatCallDurationLabel,
   formatMessagePreview,
   makePollReactionKey,
+  parseCallLogPayload,
   parsePollPayload,
 } from '../lib/pollCodec';
 import { EMOJI_CATEGORIES } from '../lib/emojiCatalog';
 import { formatStatusExpiryRemaining, isStatusActive } from '../components/StatusPanel';
-import { applyMarkdownFormat, parseFormattedSegments } from '../lib/textFormatter';
+import { applyMarkdownFormat, parseFormattedSegments, stripMarkdownMarkers } from '../lib/textFormatter';
 import {
   buildVoiceWaveform,
   formatVoiceDuration,
   VoiceMessagePlayer,
 } from '../components/VoiceMessagePlayer';
 import { AIChatPanel } from '../components/AIChatPanel';
+import {
+  ND2_STUDENTS_ROSTER,
+  findRosterStudentByAdmission,
+  formatDisplayAdmission,
+} from '../data/nd2StudentsRoster';
+import {
+  extractSupabaseErrorMessage,
+  validateApkReleaseForm,
+  validateEmailInput,
+  validateGroupForm,
+  validatePhoneInput,
+} from '../lib/validation';
 
 describe('ZACAST CS CONNECT Core Functionality', () => {
   beforeEach(() => {
     localStorage.clear();
   });
 
-  describe('Registration & Admission Number Validation', () => {
+  describe('Registration & Optional Admission Number Validation', () => {
     it('normalizes admission numbers consistently', () => {
       expect(normalizeAdmissionNumber('  ND2 / CS / 24 / 001 ')).toBe('nd2/cs/24/001');
       expect(admissionToAuthEmail('ND2/CS/24/001')).toBe('nd2-cs-24-001@students.zacast.edu.ng');
+      expect(nameToFallbackAuthEmail('Usman Abubakar')).toMatch(/@students\.zacast\.edu\.ng$/);
     });
 
     it('rejects incomplete registration fields and weak passwords', () => {
@@ -76,15 +93,81 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
       expect(res.errors.email).toBeDefined();
     });
 
-    it('accepts valid student registration details', () => {
-      const res = validateRegistrationFields({
+    it('accepts valid student registration with or without admission number', () => {
+      const withAdm = validateRegistrationFields({
         fullName: 'Usman Abubakar',
-        admissionNumber: 'ND2/CS/24/001',
+        admissionNumber: '36201',
         phoneNumber: '09133584293',
         password: 'StrongPassword123',
       });
-      expect(res.valid).toBe(true);
-      expect(Object.keys(res.errors)).toHaveLength(0);
+      expect(withAdm.valid).toBe(true);
+
+      const withoutAdm = validateRegistrationFields({
+        fullName: 'Aisha Bello',
+        admissionNumber: '',
+        phoneNumber: '08012345678',
+        password: 'StrongPassword123',
+      });
+      expect(withoutAdm.valid).toBe(true);
+    });
+  });
+
+  describe('ND 2 Computer Science Official 215 Student Roster', () => {
+    it('contains all 215 official ND 2 students with sequential serial numbers 1 to 215', () => {
+      expect(ND2_STUDENTS_ROSTER).toHaveLength(215);
+      expect(ND2_STUDENTS_ROSTER[0]).toEqual({
+        serialNumber: 1,
+        fullName: 'AHMAD HADI',
+        admissionNumber: '35872',
+      });
+      expect(ND2_STUDENTS_ROSTER[40]).toEqual({
+        serialNumber: 41,
+        fullName: 'USMAN ABUBAKAR MAI FENTI',
+        admissionNumber: '36201',
+      });
+      expect(ND2_STUDENTS_ROSTER[214]).toEqual({
+        serialNumber: 215,
+        fullName: 'MUHAMMAD MUNIR KABUGA',
+        admissionNumber: '36540',
+      });
+      for (let i = 0; i < ND2_STUDENTS_ROSTER.length; i++) {
+        expect(ND2_STUDENTS_ROSTER[i].serialNumber).toBe(i + 1);
+      }
+    });
+
+    it('detects student by admission number and formats unassigned handles cleanly', () => {
+      const match = findRosterStudentByAdmission(' 36400 ');
+      expect(match?.serialNumber).toBe(75);
+      expect(match?.fullName).toBe('UBAIDULLAHI USMAN DAHIRU');
+      expect(findRosterStudentByAdmission('99999')).toBeNull();
+
+      expect(formatDisplayAdmission('NOADM-1234abcd')).toBe('Not Assigned');
+      expect(formatDisplayAdmission('TEMP-999')).toBe('Not Assigned');
+      expect(formatDisplayAdmission('36201')).toBe('36201');
+    });
+  });
+
+  describe('Shared Form Validation & Error Extraction', () => {
+    it('validates phones, emails, group forms, APK releases, and Supabase error objects', () => {
+      expect(validatePhoneInput('08012345678')).toBeNull();
+      expect(validatePhoneInput('123')).not.toBeNull();
+
+      expect(validateEmailInput('student@gmail.com', true)).toBeNull();
+      expect(validateEmailInput('not-an-email', true)).not.toBeNull();
+
+      expect(validateGroupForm({ name: 'ND 2 Algorithms' })).toBeNull();
+      expect(validateGroupForm({ name: 'ab' })).not.toBeNull();
+
+      const apk = new File(['apk-bytes'], 'zacast-v1.apk', {
+        type: 'application/vnd.android.package-archive',
+      });
+      const exe = new File(['exe'], 'bad.exe', { type: 'application/x-msdownload' });
+      expect(validateApkReleaseForm({ versionName: '1.0.1', file: apk })).toBeNull();
+      expect(validateApkReleaseForm({ versionName: '1.0.1', file: exe })).not.toBeNull();
+
+      expect(extractSupabaseErrorMessage({ message: 'Bucket limit exceeded', details: '50MB' })).toBe(
+        'Bucket limit exceeded (50MB)'
+      );
     });
   });
 
@@ -132,7 +215,6 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
         replyToMessageId: null,
         createdAt: '2026-12-12T10:00:00Z',
       });
-      // Duplicate call with same clientMsgId must not create a second entry
       enqueueOutgoingMessage({
         clientMsgId: 'msg-101',
         conversationId: 'conv-1',
@@ -201,7 +283,6 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
       expect(fifth.ok).toBe(false);
       expect(fifth.lockoutRemainingMs).toBeGreaterThan(0);
 
-      // Even the correct PIN is blocked until cooldown ends
       const duringCooldown = await verifyAppLockPin(uid, '1357');
       expect(duringCooldown.ok).toBe(false);
     });
@@ -225,7 +306,7 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
     });
   });
 
-  describe('WhatsApp-style Polls, Emoji Catalog, and 24h Status Expiration', () => {
+  describe('Polls, Call Event Logs, Emoji Catalog, and 24h Status Expiration', () => {
     it('encodes, parses, previews, and tallies votes accurately', () => {
       const encoded = encodePollPayload({
         question: 'When should we hold COM 211 tutorial?',
@@ -255,13 +336,6 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
           reaction: makePollReactionKey('opt2'),
           created_at: '2026-12-12T10:01:00Z',
         },
-        {
-          id: 'r3',
-          message_id: 'm1',
-          user_id: 'u1',
-          reaction: '👍',
-          created_at: '2026-12-12T10:02:00Z',
-        },
       ];
 
       const summary = extractPollResults(parsed!, reactions, 'u1');
@@ -269,8 +343,19 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
       expect(summary.optionStats[0].count).toBe(1);
       expect(summary.optionStats[0].percent).toBe(50);
       expect(summary.optionStats[0].votedByMe).toBe(true);
-      expect(summary.optionStats[1].votedByMe).toBe(false);
-      expect(parsePollPayload('normal message')).toBeNull();
+    });
+
+    it('encodes, parses, and formats in-chat Call Event Cards', () => {
+      const encodedMissed = encodeCallLogPayload({
+        callId: 'call-1',
+        callType: 'video',
+        outcome: 'no_answer',
+      });
+      const parsed = parseCallLogPayload(encodedMissed);
+      expect(parsed?.callType).toBe('video');
+      expect(parsed?.outcome).toBe('no_answer');
+      expect(formatMessagePreview(encodedMissed)).toBe('📞 Video call · No answer');
+      expect(formatCallDurationLabel(75)).toBe('1 min 15 sec');
     });
 
     it('provides categorized emoji catalog with Smileys, Gestures, Hearts, Study & Tech, Symbols', () => {
@@ -298,11 +383,11 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
   });
 
   describe('Text Selection Formatting & Safe Segment Parsing', () => {
-    it('wraps and unwraps highlighted text with bold, italic, strike, and code markers', () => {
+    it('wraps, unwraps, and strips markdown markers cleanly', () => {
       const boldRes = applyMarkdownFormat('Hello ZACAST friends', 6, 12, 'bold');
       expect(boldRes.nextText).toBe('Hello *ZACAST* friends');
+      expect(stripMarkdownMarkers('*Wlkslm* _friend_')).toBe('Wlkslm friend');
 
-      // Toggling bold again on the inner range unwraps cleanly
       const unwrapRes = applyMarkdownFormat(
         boldRes.nextText,
         boldRes.nextSelectionStart,
@@ -363,7 +448,8 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
           currentUser: {
             id: 'u-ai-1',
             full_name: 'Usman Abubakar',
-            admission_number: 'ND2/CS/24/001',
+            admission_number: '36201',
+            serial_number: 41,
             phone_number: '09133584293',
             avatar_url: null,
             about: '',

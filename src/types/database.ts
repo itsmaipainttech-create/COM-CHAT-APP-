@@ -11,6 +11,7 @@ export interface Profile {
   full_name: string;
   admission_number: string;
   admission_number_normalized?: string;
+  serial_number?: number | null;
   phone_number: string;
   avatar_url: string | null;
   about: string;
@@ -22,6 +23,28 @@ export interface Profile {
   last_seen_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface StudentRosterRow {
+  serial_number: number;
+  full_name: string;
+  admission_number: string;
+  admission_number_normalized?: string;
+  avatar_url: string | null;
+  updated_at?: string;
+}
+
+export interface AppReleaseRecord {
+  id: string;
+  version_name: string;
+  release_notes: string;
+  storage_path: string;
+  file_name: string;
+  file_size_bytes: number | null;
+  uploaded_by: string | null;
+  is_active: boolean;
+  download_count: number;
+  created_at: string;
 }
 
 export interface UserRoleRow {
@@ -56,6 +79,7 @@ export interface ConversationSummary {
   avatar_url: string | null;
   last_message_id: string | null;
   last_message_at: string | null;
+  disappearing_seconds?: number | null;
   created_at: string;
   other_user?: Profile | null;
   group?: GroupInfo | null;
@@ -108,6 +132,7 @@ export interface MessageRecord {
   edited_at: string | null;
   is_deleted_for_everyone: boolean;
   deleted_at: string | null;
+  expires_at?: string | null;
   client_msg_id?: string | null;
   created_at: string;
   sender?: Profile | null;
@@ -125,6 +150,7 @@ export interface GroupInfo {
   avatar_url: string | null;
   created_by: string | null;
   join_approval_required: boolean;
+  is_private?: boolean;
   invite_code: string | null;
   is_announcement_group: boolean;
   is_active: boolean;
@@ -238,4 +264,13 @@ export interface ReportRecord {
   created_at: string;
 }
 
-export type MainTab = 'chats' | 'groups' | 'status' | 'calls' | 'documents' | 'notifications' | 'profile' | 'admin';
+export type MainTab =
+  | 'chats'
+  | 'groups'
+  | 'status'
+  | 'calls'
+  | 'documents'
+  | 'directory'
+  | 'notifications'
+  | 'profile'
+  | 'admin';

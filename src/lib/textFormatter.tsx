@@ -132,6 +132,13 @@ interface FormattedMessageTextProps {
   className?: string;
 }
 
+export function stripMarkdownMarkers(input: string): string {
+  if (!input) return '';
+  return parseFormattedSegments(input)
+    .map((seg) => seg.value)
+    .join('');
+}
+
 export const FormattedMessageText: React.FC<FormattedMessageTextProps> = ({
   text,
   className = '',

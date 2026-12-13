@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { MessageSquarePlus, Pin, Search, Sparkles, Users, X, Archive } from 'lucide-react';
 import { formatTimeShort, supabase } from '../lib/supabase';
 import { formatMessagePreview } from '../lib/pollCodec';
+import { FormattedMessageText } from '../lib/textFormatter';
 import type { ConversationSummary, Profile } from '../types/database';
 import { Avatar } from './Avatar';
 
@@ -13,7 +14,9 @@ interface ChatsPanelProps {
   allProfiles: Profile[];
   loading: boolean;
   isAIOpen?: boolean;
+  activeStatusUserIds?: Set<string>;
   onSelectConversation: (conv: ConversationSummary) => void;
+  onViewProfile?: (profile: Profile) => void;
   onOpenAI?: () => void;
   onRefresh: () => void;
 }
@@ -25,7 +28,9 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
   allProfiles,
   loading,
   isAIOpen = false,
+  activeStatusUserIds,
   onSelectConversation,
+  onViewProfile,
   onOpenAI,
   onRefresh,
 }) => {
@@ -213,6 +218,9 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
               : conv.other_user?.full_name || 'Student';
             const avatar = isGroup ? conv.group?.avatar_url : conv.other_user?.avatar_url;
             const active = selectedConversationId === conv.id;
+            const hasStatus = Boolean(
+              !isGroup && conv.other_user?.id && activeStatusUserIds?.has(conv.other_user.id)
+            );
             const preview = conv.last_message
               ? conv.last_message.is_deleted_for_everyone
                 ? 'Message deleted'
@@ -220,24 +228,42 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
               : 'Tap to start chatting';
 
             return (
-              <motion.button
+              <motion.div
                 key={conv.id}
-                type="button"
                 whileTap={{ scale: 0.99 }}
                 onClick={() => onSelectConversation(conv)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectConversation(conv);
+                  }
+                }}
                 className={`w-full px-3.5 py-3 flex items-center gap-3 text-left transition-colors cursor-pointer ${
                   active
                     ? 'bg-[#E6F4EC] dark:bg-emerald-950/35'
                     : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
                 }`}
               >
-                <Avatar
-                  src={avatar}
-                  name={title}
-                  size="md"
-                  isOnline={conv.other_user?.is_online}
-                  showOnline={!isGroup}
-                />
+                <div
+                  onClick={(e) => {
+                    if (!isGroup && conv.other_user && onViewProfile) {
+                      e.stopPropagation();
+                      onViewProfile(conv.other_user);
+                    }
+                  }}
+                  className={!isGroup && onViewProfile ? 'cursor-pointer shrink-0' : 'shrink-0'}
+                >
+                  <Avatar
+                    src={avatar}
+                    name={title}
+                    size="md"
+                    isOnline={conv.other_user?.is_online}
+                    showOnline={!isGroup}
+                    hasActiveStatus={hasStatus}
+                  />
+                </div>
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-bold text-[#0B2348] dark:text-white truncate">
@@ -248,7 +274,9 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2 mt-0.5">
-                    <p className="text-xs text-slate-600 dark:text-slate-400 truncate">{preview}</p>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 truncate">
+                      <FormattedMessageText text={preview} />
+                    </p>
                     <div className="flex items-center gap-1.5 shrink-0">
                       {conv.member_state?.is_pinned && (
                         <Pin className="w-3 h-3 text-slate-400" aria-label="Pinned" />
@@ -264,7 +292,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
                     </div>
                   </div>
                 </div>
-              </motion.button>
+              </motion.div>
             );
           })
         )}
@@ -334,13 +362,23 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
                     onClick={() => void handleStartDirectChat(u)}
                     className="w-full px-4 py-3 flex items-center gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                   >
-                    <Avatar src={u.avatar_url} name={u.full_name} size="sm" isOnline={u.is_online} showOnline />
+                    <Avatar
+                      src={u.avatar_url}
+                      name={u.full_name}
+                      size="sm"
+                      isOnline={u.is_online}
+                      showOnline
+                      hasActiveStatus={Boolean(activeStatusUserIds?.has(u.id))}
+                    />
                     <div className="min-w-0 flex-1">
                       <p className="text-sm font-semibold text-[#0B2348] dark:text-white truncate">
                         {u.full_name}
                       </p>
                       <p className="text-xs text-slate-500 font-mono truncate">
-                        {u.admission_number} · {u.programme_level || 'ND 2'}
+                        {u.admission_number?.startsWith('NOADM-') || u.admission_number?.startsWith('TEMP-')
+                          ? 'No Admission No.'
+                          : u.admission_number}{' '}
+                        · {u.programme_level || 'ND 2'}
                       </p>
                     </div>
                   </button>

@@ -53,6 +53,53 @@
   background: conic-gradient(from 40deg, #06B6D4, #087A45, #2563EB, #06B6D4);
 }
 
+/* Animated gradient ring for users with an active 24h Status */
+@keyframes zacastStatusSpin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes zacastPulseGlow {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(8, 122, 69, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 7px rgba(8, 122, 69, 0);
+  }
+}
+
+.zacast-status-ring-animated {
+  background: conic-gradient(from 0deg, #087A45, #10B981, #06B6D4, #087A45);
+  animation: zacastStatusSpin 4.5s linear infinite;
+}
+
+.zacast-call-pulse {
+  animation: zacastPulseGlow 1.9s ease-out infinite;
+}
+
+/* Crisp readable chat typography */
+.chat-message-text {
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-size: 0.92rem;
+  font-weight: 450;
+  line-height: 1.48;
+  letter-spacing: -0.004em;
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+}
+
+/* WhatsApp-style subtle dark call doodle background */
+.wa-call-doodle {
+  background-color: #0b141a;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px),
+    radial-gradient(rgba(8, 122, 69, 0.09) 1px, transparent 1px);
+  background-size: 28px 28px;
+  background-position: 0 0, 14px 14px;
+}
+
 /* Custom subtle scrollbars */
 ::-webkit-scrollbar {
   width: 6px;

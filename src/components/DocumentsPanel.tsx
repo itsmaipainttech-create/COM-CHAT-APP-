@@ -21,10 +21,12 @@ import {
   formatFileSize,
   formatTimeShort,
   getAllowedDocumentExtensions,
+  getLatestAppRelease,
   isAllowedDocumentFile,
   supabase,
   triggerRemotePush,
 } from '../lib/supabase';
+import { extractSupabaseErrorMessage, validateDocumentTitle } from '../lib/validation';
 import {
   batchSignStorageUrls,
   compressImageForFastUpload,
@@ -32,7 +34,7 @@ import {
   signSingleStorageUrl,
   triggerFastDownloadLink,
 } from '../lib/mediaSpeed';
-import type { AppRole, DocumentCategory, DocumentRecord, Profile } from '../types/database';
+import type { AppReleaseRecord, AppRole, DocumentCategory, DocumentRecord, Profile } from '../types/database';
 
 interface DocumentsPanelProps {
   currentUser: Profile;
@@ -66,6 +68,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
   const [isPublished, setIsPublished] = useState(true);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [latestApk, setLatestApk] = useState<(AppReleaseRecord & { public_url: string }) | null>(null);
 
   const isAdmin = globalRole === 'super_admin' || globalRole === 'admin';
 
@@ -73,7 +76,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [{ data: docs, error: docErr }, { data: cats }] = await Promise.all([
+      const [{ data: docs, error: docErr }, { data: cats }, apkRes] = await Promise.all([
         supabase
           .from('documents')
           .select(
@@ -84,12 +87,14 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
           .order('is_pinned', { ascending: false })
           .order('created_at', { ascending: false }),
         supabase.from('document_categories').select('*').order('name'),
+        getLatestAppRelease(),
       ]);
 
       if (docErr) throw docErr;
       const loadedDocs = (docs || []) as DocumentRecord[];
       setDocuments(loadedDocs);
       setCategories((cats || []) as DocumentCategory[]);
+      setLatestApk(apkRes);
 
       // Pre-warm signed URLs in one batch so document downloads open instantaneously
       const pathsToWarm = loadedDocs.filter((d) => d.is_published).map((d) => d.storage_path);
@@ -97,7 +102,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
         void batchSignStorageUrls('documents', pathsToWarm, 3600);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to load department documents.');
+      setErrorMsg(extractSupabaseErrorMessage(err, 'Unable to load department documents.'));
     } finally {
       setLoading(false);
     }
@@ -178,6 +183,12 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
     e.preventDefault();
     if (!isAdmin) return;
     setErrorMsg(null);
+
+    const titleErr = validateDocumentTitle(title);
+    if (titleErr) {
+      setErrorMsg(titleErr);
+      return;
+    }
 
     if (!editingDoc && !selectedFile) {
       setErrorMsg('Please choose a document file to upload.');
@@ -263,7 +274,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
       setUploadOpen(false);
       await loadDocuments();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to save document.');
+      setErrorMsg(extractSupabaseErrorMessage(err, 'Unable to save document.'));
     } finally {
       setUploading(false);
     }
@@ -417,13 +428,62 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
           </div>
         </div>
 
+        {latestApk && (
+          <div className="rounded-2xl bg-[#0B2348] text-white p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-semibold text-emerald-300">Official Android App (APK)</p>
+              <p className="text-sm font-bold truncate mt-0.5">
+                ZACAST CS CONNECT v{latestApk.version_name}
+              </p>
+              <p className="text-[11px] text-white/75 truncate">
+                {latestApk.file_name} · {formatFileSize(latestApk.file_size_bytes)}
+                {latestApk.release_notes ? ` · ${latestApk.release_notes}` : ''}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  triggerFastDownloadLink(latestApk.public_url, latestApk.file_name);
+                  void supabase.rpc('increment_apk_download', { p_release_id: latestApk.id });
+                }}
+                className="min-h-[38px] px-3.5 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" /> Download APK
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (navigator.share) {
+                    try {
+                      await navigator.share({
+                        title: `ZACAST CS CONNECT v${latestApk.version_name} APK`,
+                        text: `Download ZACAST CS CONNECT Android App (v${latestApk.version_name}):`,
+                        url: latestApk.public_url,
+                      });
+                      return;
+                    } catch {
+                      // fallback copy
+                    }
+                  }
+                  await navigator.clipboard?.writeText(latestApk.public_url);
+                  setErrorMsg('APK download link copied so you can share it!');
+                }}
+                className="min-h-[38px] px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold cursor-pointer"
+              >
+                Share
+              </button>
+            </div>
+          </div>
+        )}
+
         {errorMsg && (
           <div className="rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 px-4 py-3 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 min-w-0">
               <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{errorMsg}</span>
+              <span className="break-words">{errorMsg}</span>
             </div>
-            <button type="button" onClick={() => setErrorMsg(null)} className="cursor-pointer">
+            <button type="button" onClick={() => setErrorMsg(null)} className="cursor-pointer shrink-0">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -608,21 +668,21 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
               exit={{ opacity: 0, scale: 0.96, y: 10 }}
               transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               onSubmit={handleSubmitDocument}
-              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto scroll-smooth-touch"
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto overflow-x-hidden scroll-smooth-touch"
             >
-              <div className="flex items-center justify-between">
-                <h3 className="text-base font-bold text-[#0B2348] dark:text-white">
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <h3 className="text-base font-bold text-[#0B2348] dark:text-white truncate">
                   {editingDoc ? 'Edit Document' : 'Upload Department Document'}
                 </h3>
-                <button type="button" onClick={() => setUploadOpen(false)} className="cursor-pointer">
+                <button type="button" onClick={() => setUploadOpen(false)} className="cursor-pointer shrink-0 p-1">
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
               {!editingDoc && (
-                <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-2xl p-5 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 text-center transition-colors">
-                  <Plus className="w-7 h-7 text-[#087A45] mb-1.5" />
-                  <span className="text-xs font-semibold text-[#0B2348] dark:text-white">
+                <label className="w-full min-w-0 overflow-hidden flex flex-col items-center justify-center border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-2xl p-5 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 text-center transition-colors">
+                  <Plus className="w-7 h-7 text-[#087A45] mb-1.5 shrink-0" />
+                  <span className="w-full max-w-full text-xs font-semibold text-[#0B2348] dark:text-white break-all [overflow-wrap:anywhere] line-clamp-3 px-1">
                     {selectedFile ? `${selectedFile.name} (${formatFileSize(selectedFile.size)})` : 'Select PDF, Word, PowerPoint, Excel, or Image'}
                   </span>
                   <input

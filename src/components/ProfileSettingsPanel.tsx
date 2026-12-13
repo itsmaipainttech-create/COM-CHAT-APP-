@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Camera,
+  Download,
   ExternalLink,
   Fingerprint,
   KeyRound,
@@ -12,14 +13,17 @@ import {
   Share2,
   Shield,
   ShieldCheck,
+  Smartphone,
   Sun,
   Unlock,
   UserCheck,
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { getRoleDisplayLabel, supabase } from '../lib/supabase';
-import { compressImageForFastUpload } from '../lib/mediaSpeed';
+import { formatFileSize, getLatestAppRelease, getRoleDisplayLabel, supabase } from '../lib/supabase';
+import { formatDisplayAdmission } from '../data/nd2StudentsRoster';
+import { extractSupabaseErrorMessage, validateFullNameInput, validatePhoneInput } from '../lib/validation';
+import { compressImageForFastUpload, triggerFastDownloadLink } from '../lib/mediaSpeed';
 import {
   clearAppLockConfig,
   configureAppLockPin,
@@ -30,7 +34,7 @@ import {
   updateAppLockSettings,
   verifyAppLockPin,
 } from '../lib/appLock';
-import type { AppRole, Profile, UserPreferences } from '../types/database';
+import type { AppReleaseRecord, AppRole, Profile, UserPreferences } from '../types/database';
 import { Avatar } from './Avatar';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -77,6 +81,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
   const [confirmPinInput, setConfirmPinInput] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinSaving, setPinSaving] = useState(false);
+  const [latestApk, setLatestApk] = useState<(AppReleaseRecord & { public_url: string }) | null>(null);
 
   useEffect(() => {
     setFullName(currentUser.full_name);
@@ -88,6 +93,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
 
   useEffect(() => {
     void isBiometricSupported().then(setBioSupport);
+    void getLatestAppRelease().then(setLatestApk);
   }, []);
 
   useEffect(() => {
@@ -197,8 +203,18 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSaving(true);
     setStatusMsg(null);
+    const nameErr = validateFullNameInput(fullName);
+    if (nameErr) {
+      setStatusMsg(nameErr);
+      return;
+    }
+    const phoneErr = validatePhoneInput(phone);
+    if (phoneErr) {
+      setStatusMsg(phoneErr);
+      return;
+    }
+    setSaving(true);
     const { error } = await supabase
       .from('profiles')
       .update({
@@ -210,7 +226,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
       .eq('id', currentUser.id);
     setSaving(false);
     if (error) {
-      setStatusMsg(error.message);
+      setStatusMsg(extractSupabaseErrorMessage(error, 'Failed to save profile.'));
     } else {
       setStatusMsg('Profile saved.');
       onProfileUpdated();
@@ -268,7 +284,8 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
           <div className="text-center sm:text-left flex-1 min-w-0">
             <h2 className="text-xl font-bold text-[#0B2348] dark:text-white truncate">{currentUser.full_name}</h2>
             <p className="text-xs text-slate-500 font-mono mt-0.5">
-              {currentUser.admission_number} · {getRoleDisplayLabel(globalRole)}
+              {currentUser.serial_number ? `#${currentUser.serial_number} · ` : ''}
+              {formatDisplayAdmission(currentUser.admission_number)} · {getRoleDisplayLabel(globalRole)}
             </p>
             <p className="text-xs text-slate-500 mt-1">
               {currentUser.department} · {currentUser.programme_level || 'ND 2'} · Account: {currentUser.account_status}
@@ -530,6 +547,62 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
           )}
         </div>
 
+        {/* Official Android APK Download & Share */}
+        {latestApk && (
+          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] flex items-center justify-center shrink-0">
+                <Smartphone className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-[#0B2348] dark:text-white">
+                  Android App APK (v{latestApk.version_name})
+                </p>
+                <p className="text-xs text-slate-500 truncate">
+                  {latestApk.file_name} · {formatFileSize(latestApk.file_size_bytes)}
+                </p>
+                {latestApk.release_notes && (
+                  <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">{latestApk.release_notes}</p>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  triggerFastDownloadLink(latestApk.public_url, latestApk.file_name);
+                  void supabase.rpc('increment_apk_download', { p_release_id: latestApk.id });
+                }}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" /> Download APK
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (navigator.share) {
+                    try {
+                      await navigator.share({
+                        title: `ZACAST CS CONNECT v${latestApk.version_name} APK`,
+                        text: `Download ZACAST CS CONNECT Android App (v${latestApk.version_name}):`,
+                        url: latestApk.public_url,
+                      });
+                      return;
+                    } catch {
+                      // fallback copy
+                    }
+                  }
+                  await navigator.clipboard?.writeText(latestApk.public_url);
+                  setStatusMsg('APK download link copied to share with classmates.');
+                }}
+                className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5 text-[#087A45]" /> Share APK
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* About & Developer Contact (Exact specifications) */}
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 text-center space-y-4">
           <div className="w-20 h-20 mx-auto">
@@ -553,7 +626,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
                 <Phone className="w-4 h-4 text-[#087A45]" /> 09133584293
               </a>
               <a
-                href="https://useemaipaint-pixel.github.io/IT-S-MAIPAINT-TECH/"
+                href="https://useemaipaint-pixel.github.io/IT-S-MAIPAINT-TECH-/"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="min-h-[42px] px-4 py-2 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-[#0B2348] dark:text-white text-xs font-semibold inline-flex items-center gap-2 hover:bg-slate-200 dark:hover:bg-slate-700"

@@ -159,6 +159,63 @@ export function extractPollResults(
   };
 }
 
+export const CALL_LOG_PREFIX = '__ZACAST_CALL__:';
+
+export interface CallLogPayload {
+  v: 1;
+  callId: string;
+  callType: 'voice' | 'video';
+  outcome: 'no_answer' | 'missed' | 'declined' | 'ended';
+  durationSeconds?: number;
+}
+
+export function encodeCallLogPayload(payload: Omit<CallLogPayload, 'v'>): string {
+  const clean: CallLogPayload = {
+    v: 1,
+    callId: payload.callId,
+    callType: payload.callType,
+    outcome: payload.outcome,
+    durationSeconds: payload.durationSeconds,
+  };
+  return `${CALL_LOG_PREFIX}${JSON.stringify(clean)}`;
+}
+
+export function parseCallLogPayload(body: string | null | undefined): CallLogPayload | null {
+  if (!body || !body.startsWith(CALL_LOG_PREFIX)) return null;
+  try {
+    const raw = JSON.parse(body.slice(CALL_LOG_PREFIX.length)) as Partial<CallLogPayload>;
+    if (
+      raw &&
+      raw.v === 1 &&
+      typeof raw.callId === 'string' &&
+      (raw.callType === 'voice' || raw.callType === 'video') &&
+      (raw.outcome === 'no_answer' ||
+        raw.outcome === 'missed' ||
+        raw.outcome === 'declined' ||
+        raw.outcome === 'ended')
+    ) {
+      return {
+        v: 1,
+        callId: raw.callId,
+        callType: raw.callType,
+        outcome: raw.outcome,
+        durationSeconds: typeof raw.durationSeconds === 'number' ? raw.durationSeconds : undefined,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function formatCallDurationLabel(seconds?: number): string {
+  if (!seconds || seconds <= 0) return '';
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  if (mins === 0) return `${secs} sec`;
+  return `${mins} min ${secs.toString().padStart(2, '0')} sec`;
+}
+
 export function formatMessagePreview(
   body: string | null | undefined,
   messageType?: string
@@ -166,6 +223,15 @@ export function formatMessagePreview(
   const poll = parsePollPayload(body);
   if (poll) {
     return `📊 Poll: ${poll.question}`;
+  }
+  const callLog = parseCallLogPayload(body);
+  if (callLog) {
+    const typeLabel = callLog.callType === 'video' ? 'Video call' : 'Voice call';
+    if (callLog.outcome === 'no_answer') return `📞 ${typeLabel} · No answer`;
+    if (callLog.outcome === 'missed') return `📞 Missed ${typeLabel.toLowerCase()}`;
+    if (callLog.outcome === 'declined') return `📞 ${typeLabel} · Declined`;
+    const dur = formatCallDurationLabel(callLog.durationSeconds);
+    return `📞 ${typeLabel}${dur ? ` · ${dur}` : ''}`;
   }
   if (body && body.trim().length > 0) {
     return body;

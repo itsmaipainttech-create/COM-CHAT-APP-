@@ -32,30 +32,52 @@ export function admissionToAuthEmail(admissionNumber: string): string {
   return `${safe}@students.zacast.edu.ng`;
 }
 
+export function nameToFallbackAuthEmail(fullName: string): string {
+  const slug = fullName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '.')
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 32) || 'student';
+  const suffix =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(36).slice(2, 10);
+  return `${slug}.${suffix}@students.zacast.edu.ng`;
+}
+
 export function validateRegistrationFields(input: {
   fullName: string;
-  admissionNumber: string;
+  admissionNumber?: string;
   phoneNumber: string;
   password: string;
   email?: string;
 }): { valid: boolean; errors: Record<string, string> } {
   const errors: Record<string, string> = {};
-  if (input.fullName.trim().length < 3) {
+  const trimmedName = input.fullName.trim();
+  if (trimmedName.length < 3) {
     errors.fullName = 'Enter your full name (at least 3 characters).';
+  } else if (trimmedName.length > 80) {
+    errors.fullName = 'Full name cannot exceed 80 characters.';
   }
-  const adm = normalizeAdmissionNumber(input.admissionNumber);
-  if (adm.length < 4) {
-    errors.admissionNumber = 'Enter a valid ZACAST admission number.';
+
+  const rawAdm = (input.admissionNumber || '').trim();
+  if (rawAdm.length > 0) {
+    const adm = normalizeAdmissionNumber(rawAdm);
+    if (adm.length < 4 || adm.length > 30) {
+      errors.admissionNumber = 'Admission number must be 4 to 30 characters (or leave blank).';
+    }
   }
+
   const digits = input.phoneNumber.replace(/\D/g, '');
   if (digits.length < 10 || digits.length > 15) {
-    errors.phoneNumber = 'Enter a valid phone number (10–15 digits).';
+    errors.phoneNumber = 'Enter a valid WhatsApp / phone number (10–15 digits).';
   }
   if (input.password.length < 8) {
     errors.password = 'Password must be at least 8 characters long.';
   }
   if (input.email && input.email.trim().length > 0 && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.email.trim())) {
-    errors.email = 'Enter a valid recovery email address.';
+    errors.email = 'Enter a valid Gmail or email address.';
   }
   return { valid: Object.keys(errors).length === 0, errors };
 }
@@ -189,5 +211,37 @@ export async function triggerRemotePush(params: {
     await supabase.functions.invoke('send-push', { body: params });
   } catch {
     // Non-blocking: push Edge Function may not have VAPID/FCM secrets configured yet
+  }
+}
+
+export async function getLatestAppRelease(): Promise<{
+  id: string;
+  version_name: string;
+  release_notes: string;
+  storage_path: string;
+  file_name: string;
+  file_size_bytes: number | null;
+  uploaded_by: string | null;
+  is_active: boolean;
+  download_count: number;
+  created_at: string;
+  public_url: string;
+} | null> {
+  try {
+    const { data, error } = await supabase
+      .from('app_releases')
+      .select('*')
+      .eq('is_active', true)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error || !data) return null;
+    const { data: pub } = supabase.storage.from('app-releases').getPublicUrl(data.storage_path);
+    return {
+      ...data,
+      public_url: pub.publicUrl,
+    };
+  } catch {
+    return null;
   }
 }

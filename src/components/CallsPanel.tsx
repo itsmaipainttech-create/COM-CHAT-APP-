@@ -1,16 +1,25 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Phone, PhoneIncoming, PhoneMissed, PhoneOutgoing, Video, Users } from 'lucide-react';
 import { formatTimeShort, supabase } from '../lib/supabase';
+import { formatDisplayAdmission } from '../data/nd2StudentsRoster';
 import type { CallRecord, Profile } from '../types/database';
 import { Avatar } from './Avatar';
 
 interface CallsPanelProps {
   currentUser: Profile;
   allProfiles: Profile[];
+  activeStatusUserIds?: Set<string>;
+  onViewProfile?: (user: Profile) => void;
   onStartCall: (target: Profile, callType: 'voice' | 'video', conversationId: string | null) => void;
 }
 
-export const CallsPanel: React.FC<CallsPanelProps> = ({ currentUser, allProfiles, onStartCall }) => {
+export const CallsPanel: React.FC<CallsPanelProps> = ({
+  currentUser,
+  allProfiles,
+  activeStatusUserIds,
+  onViewProfile,
+  onStartCall,
+}) => {
   const [calls, setCalls] = useState<CallRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -50,7 +59,7 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({ currentUser, allProfiles
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <h2 className="text-lg font-bold text-[#0B2348] dark:text-white">Calls</h2>
-            <p className="text-xs text-slate-500">WebRTC peer-to-peer voice and video calls</p>
+            <p className="text-xs text-slate-500">High-clarity WebRTC voice and video calls with ring alerts</p>
           </div>
           <button
             type="button"
@@ -64,18 +73,33 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({ currentUser, allProfiles
         {pickerOpen && (
           <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-2">
             <p className="text-xs font-bold text-[#0B2348] dark:text-white">Select classmate to call</p>
-            <div className="max-h-56 overflow-y-auto scroll-smooth-touch divide-y divide-slate-100 dark:divide-slate-800">
+            <div className="max-h-60 overflow-y-auto scroll-smooth-touch divide-y divide-slate-100 dark:divide-slate-800">
               {allProfiles
                 .filter((p) => p.id !== currentUser.id)
                 .map((p) => (
                   <div key={p.id} className="py-2.5 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <Avatar src={p.avatar_url} name={p.full_name} size="sm" />
+                    <button
+                      type="button"
+                      onClick={() => onViewProfile?.(p)}
+                      className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+                    >
+                      <Avatar
+                        src={p.avatar_url}
+                        name={p.full_name}
+                        size="sm"
+                        isOnline={p.is_online}
+                        showOnline
+                        hasActiveStatus={activeStatusUserIds?.has(p.id)}
+                      />
                       <div className="min-w-0">
-                        <p className="text-xs font-semibold truncate">{p.full_name}</p>
-                        <p className="text-[11px] text-slate-500 font-mono truncate">{p.admission_number}</p>
+                        <p className="text-xs font-semibold truncate text-[#0B2348] dark:text-white">
+                          {p.full_name}
+                        </p>
+                        <p className="text-[11px] text-slate-500 font-mono truncate">
+                          {formatDisplayAdmission(p.admission_number)}
+                        </p>
                       </div>
-                    </div>
+                    </button>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
@@ -125,8 +149,19 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({ currentUser, allProfiles
                 const isMissed = c.call_status === 'missed' || c.call_status === 'rejected';
                 return (
                   <div key={c.id} className="px-4 py-3 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <Avatar src={peer?.avatar_url} name={peer?.full_name || 'Student'} size="md" />
+                    <button
+                      type="button"
+                      onClick={() => peer && onViewProfile?.(peer)}
+                      className="flex items-center gap-3 min-w-0 text-left cursor-pointer"
+                    >
+                      <Avatar
+                        src={peer?.avatar_url}
+                        name={peer?.full_name || 'Student'}
+                        size="md"
+                        isOnline={peer?.is_online}
+                        showOnline
+                        hasActiveStatus={peer ? activeStatusUserIds?.has(peer.id) : false}
+                      />
                       <div className="min-w-0">
                         <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">
                           {peer?.full_name || 'Student'}
@@ -144,16 +179,18 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({ currentUser, allProfiles
                           <span>{formatTimeShort(c.created_at)}</span>
                         </div>
                       </div>
-                    </div>
+                    </button>
                     {peer && (
-                      <button
-                        type="button"
-                        onClick={() => onStartCall(peer, c.call_type, c.conversation_id)}
-                        className="p-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-[#087A45] cursor-pointer"
-                        aria-label="Call back"
-                      >
-                        {c.call_type === 'video' ? <Video className="w-4 h-4" /> : <Phone className="w-4 h-4" />}
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onStartCall(peer, c.call_type, c.conversation_id)}
+                          className="p-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-[#087A45] cursor-pointer"
+                          aria-label="Call back"
+                        >
+                          {c.call_type === 'video' ? <Video className="w-4 h-4" /> : <Phone className="w-4 h-4" />}
+                        </button>
+                      </div>
                     )}
                   </div>
                 );

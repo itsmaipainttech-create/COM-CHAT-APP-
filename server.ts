@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import http from 'http';
 import path from 'path';
@@ -27,7 +28,7 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-// Simple in-memory rate limiter for identity resolution & AI chat
+// Simple in-memory rate limiter for identity resolution, OTP, & AI chat
 const rateMap = new Map<string, { count: number; resetAt: number }>();
 function checkRateLimit(ip: string, maxRequests = 20, windowMs = 60_000): boolean {
   const now = Date.now();
@@ -39,6 +40,84 @@ function checkRateLimit(ip: string, maxRequests = 20, windowMs = 60_000): boolea
   if (entry.count >= maxRequests) return false;
   entry.count += 1;
   return true;
+}
+
+// In-memory hashed OTP store (10 minute TTL, max 5 failed verify attempts)
+const whatsappOtpStore = new Map<
+  string,
+  { codeHash: string; userId: string; fullName: string; expiresAt: number; attempts: number }
+>();
+
+function normalizePhoneDigits(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.startsWith('234')) return digits;
+  if (digits.startsWith('0') && digits.length === 11) return `234${digits.slice(1)}`;
+  return digits;
+}
+
+function hashOtpCode(phoneKey: string, code: string): string {
+  return crypto.createHash('sha256').update(`${phoneKey}:${code}`).digest('hex');
+}
+
+async function sendRealWhatsAppOtpMessage(
+  toDigits: string,
+  code: string
+): Promise<{ sent: boolean; configured: boolean; error?: string }> {
+  const metaToken = process.env.WHATSAPP_ACCESS_TOKEN?.trim();
+  const metaPhoneId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
+  if (metaToken && metaPhoneId && !metaToken.startsWith('YOUR_')) {
+    const res = await fetch(`https://graph.facebook.com/v21.0/${metaPhoneId}/messages`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${metaToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        to: toDigits,
+        type: 'text',
+        text: {
+          body: `ZACAST CS CONNECT verification code: ${code}. Valid for 10 minutes. Do not share this code.`,
+        },
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      return { sent: false, configured: true, error: `WhatsApp API failed (${res.status}): ${body.slice(0, 140)}` };
+    }
+    return { sent: true, configured: true };
+  }
+
+  const twilioSid = process.env.TWILIO_ACCOUNT_SID?.trim();
+  const twilioToken = process.env.TWILIO_AUTH_TOKEN?.trim();
+  const twilioFrom = process.env.TWILIO_WHATSAPP_FROM?.trim();
+  if (twilioSid && twilioToken && twilioFrom && !twilioSid.startsWith('YOUR_')) {
+    const params = new URLSearchParams({
+      From: twilioFrom.startsWith('whatsapp:') ? twilioFrom : `whatsapp:${twilioFrom}`,
+      To: `whatsapp:+${toDigits}`,
+      Body: `ZACAST CS CONNECT verification code: ${code}. Valid for 10 minutes.`,
+    });
+    const authHeader = Buffer.from(`${twilioSid}:${twilioToken}`).toString('base64');
+    const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${twilioSid}/Messages.json`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${authHeader}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: params.toString(),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      return { sent: false, configured: true, error: `Twilio WhatsApp failed (${res.status}): ${body.slice(0, 140)}` };
+    }
+    return { sent: true, configured: true };
+  }
+
+  return {
+    sent: false,
+    configured: false,
+    error: 'WhatsApp OTP gateway is not configured on the server yet. Use Gmail / Email OTP recovery or contact the Department Admin.',
+  };
 }
 
 async function createServer() {
@@ -60,6 +139,141 @@ async function createServer() {
       vapidConfigured: Boolean(process.env.VITE_VAPID_PUBLIC_KEY),
       fcmConfigured: Boolean(process.env.FCM_PROJECT_ID),
     });
+  });
+
+  // Server-side WhatsApp OTP password reset
+  app.post('/api/auth/whatsapp-otp/send', async (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`wa-otp-send:${clientIp}`, 6, 300_000)) {
+      res.status(429).json({ ok: false, error: 'Too many OTP requests. Wait 5 minutes and try again.' });
+      return;
+    }
+
+    const rawPhone = String(req.body?.phone ?? '').trim();
+    const normDigits = normalizePhoneDigits(rawPhone);
+    if (normDigits.length < 10 || normDigits.length > 15) {
+      res.status(400).json({ ok: false, error: 'Enter a valid WhatsApp phone number (10-15 digits).' });
+      return;
+    }
+
+    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+    if (!serviceKey || serviceKey.startsWith('YOUR_')) {
+      res.status(503).json({
+        ok: false,
+        configured: false,
+        error: 'WhatsApp OTP requires server Supabase & WhatsApp credentials. Use Gmail / Email OTP or contact Department Admin.',
+      });
+      return;
+    }
+
+    try {
+      const admin = createClient(SUPABASE_URL, serviceKey);
+      const { data: profiles, error } = await admin
+        .from('profiles')
+        .select('id, full_name, phone_number')
+        .limit(500);
+      if (error) throw error;
+
+      const matched = (profiles || []).find(
+        (p) => normalizePhoneDigits(p.phone_number || '') === normDigits
+      );
+      if (!matched) {
+        res.status(404).json({
+          ok: false,
+          error: 'No ZACAST account was found with that WhatsApp / phone number.',
+        });
+        return;
+      }
+
+      const code = String(crypto.randomInt(100000, 999999));
+      const delivery = await sendRealWhatsAppOtpMessage(normDigits, code);
+      if (!delivery.sent) {
+        res.status(delivery.configured ? 502 : 503).json({
+          ok: false,
+          configured: delivery.configured,
+          error: delivery.error,
+        });
+        return;
+      }
+
+      whatsappOtpStore.set(normDigits, {
+        codeHash: hashOtpCode(normDigits, code),
+        userId: matched.id,
+        fullName: matched.full_name,
+        expiresAt: Date.now() + 10 * 60_000,
+        attempts: 0,
+      });
+
+      res.json({
+        ok: true,
+        message: 'A 6-digit verification code has been sent to your WhatsApp number.',
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Could not dispatch WhatsApp OTP.',
+      });
+    }
+  });
+
+  app.post('/api/auth/whatsapp-otp/verify', async (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`wa-otp-verify:${clientIp}`, 10, 300_000)) {
+      res.status(429).json({ ok: false, error: 'Too many attempts. Please try again later.' });
+      return;
+    }
+
+    const rawPhone = String(req.body?.phone ?? '').trim();
+    const code = String(req.body?.code ?? '').trim();
+    const newPassword = String(req.body?.newPassword ?? '');
+    const normDigits = normalizePhoneDigits(rawPhone);
+
+    if (!/^\d{6}$/.test(code)) {
+      res.status(400).json({ ok: false, error: 'Enter the 6-digit OTP code.' });
+      return;
+    }
+    if (newPassword.length < 8) {
+      res.status(400).json({ ok: false, error: 'New password must be at least 8 characters long.' });
+      return;
+    }
+
+    const entry = whatsappOtpStore.get(normDigits);
+    if (!entry || entry.expiresAt < Date.now()) {
+      whatsappOtpStore.delete(normDigits);
+      res.status(400).json({ ok: false, error: 'OTP expired or not requested. Request a new code.' });
+      return;
+    }
+
+    if (entry.attempts >= 5) {
+      whatsappOtpStore.delete(normDigits);
+      res.status(429).json({ ok: false, error: 'Too many wrong OTP attempts. Request a new code.' });
+      return;
+    }
+
+    if (hashOtpCode(normDigits, code) !== entry.codeHash) {
+      entry.attempts += 1;
+      res.status(401).json({ ok: false, error: 'Incorrect 6-digit OTP code.' });
+      return;
+    }
+
+    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+    if (!serviceKey || serviceKey.startsWith('YOUR_')) {
+      res.status(503).json({ ok: false, configured: false, error: 'Server service role key missing.' });
+      return;
+    }
+
+    try {
+      const admin = createClient(SUPABASE_URL, serviceKey);
+      const { error } = await admin.auth.admin.updateUserById(entry.userId, { password: newPassword });
+      if (error) throw error;
+      whatsappOtpStore.delete(normDigits);
+      res.json({ ok: true, message: 'Password updated successfully! Sign in with your new password.' });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to reset password.',
+      });
+    }
   });
 
   // Server-side ZACAST AI Assistant (Meta AI-style Q&A, study help, & translation)

@@ -18,6 +18,9 @@ import {
   MoreVertical,
   Paperclip,
   Phone,
+  PhoneIncoming,
+  PhoneMissed,
+  PhoneOutgoing,
   Pin,
   Plus,
   Reply,
@@ -28,7 +31,9 @@ import {
   Sparkles,
   Square,
   Strikethrough,
+  Timer,
   Trash2,
+  User,
   UserX,
   Video,
   Volume2,
@@ -46,6 +51,8 @@ import {
   supabase,
   triggerRemotePush,
 } from '../lib/supabase';
+import { formatDisplayAdmission } from '../data/nd2StudentsRoster';
+import { extractSupabaseErrorMessage } from '../lib/validation';
 import {
   batchSignStorageUrls,
   compressImageForFastUpload,
@@ -61,9 +68,11 @@ import {
 import {
   encodePollPayload,
   extractPollResults,
+  formatCallDurationLabel,
   formatMessagePreview,
   isPollReaction,
   makePollReactionKey,
+  parseCallLogPayload,
   parsePollPayload,
 } from '../lib/pollCodec';
 import { EMOJI_CATEGORIES, QUICK_REACTION_EMOJIS } from '../lib/emojiCatalog';
@@ -88,14 +97,22 @@ interface ChatRoomProps {
   globalRole: AppRole;
   isOnline: boolean;
   conversations: ConversationSummary[];
+  activeStatusUserIds?: Set<string>;
   onBack?: () => void;
   onStartCall: (targetUser: Profile, callType: 'voice' | 'video', conversationId: string) => void;
   onOpenGroupInfo?: (groupId: string) => void;
+  onViewProfile?: (profile: Profile) => void;
   onAskAI?: (promptText: string) => void;
   onRefreshConversations: () => void;
 }
 
 const PAGE_SIZE = 30;
+const DISAPPEARING_OPTIONS = [
+  { label: 'Off', seconds: null as number | null },
+  { label: '24 hours', seconds: 24 * 60 * 60 },
+  { label: '7 days', seconds: 7 * 24 * 60 * 60 },
+  { label: '90 days', seconds: 90 * 24 * 60 * 60 },
+];
 
 export const ChatRoom: React.FC<ChatRoomProps> = ({
   conversation,
@@ -103,9 +120,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   globalRole,
   isOnline,
   conversations,
+  activeStatusUserIds,
   onBack,
   onStartCall,
   onOpenGroupInfo,
+  onViewProfile,
   onAskAI,
   onRefreshConversations,
 }) => {
@@ -140,6 +159,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [pollQuestion, setPollQuestion] = useState('');
   const [pollOptions, setPollOptions] = useState<string[]>(['', '']);
   const [pollAllowMultiple, setPollAllowMultiple] = useState(true);
+  const [disappearingModalOpen, setDisappearingModalOpen] = useState(false);
+  const [disappearingSeconds, setDisappearingSeconds] = useState<number | null>(
+    conversation.disappearing_seconds ?? null
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -175,6 +199,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       onRefreshConversations();
     }, 350);
   }, [onRefreshConversations]);
+
+  useEffect(() => {
+    setDisappearingSeconds(conversation.disappearing_seconds ?? null);
+  }, [conversation.id, conversation.disappearing_seconds]);
+
+  useEffect(() => {
+    const t = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -295,24 +328,40 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
         if (unreadIncomingIds.length > 0 && isOnline) {
           const nowIso = new Date().toISOString();
-          await supabase.from('message_receipts').upsert(
-            unreadIncomingIds.map((id) => ({
-              message_id: id,
-              user_id: currentUser.id,
-              delivered_at: nowIso,
-              read_at: nowIso,
-            })),
-            { onConflict: 'message_id,user_id' }
-          );
+          await Promise.all([
+            supabase.from('message_receipts').upsert(
+              unreadIncomingIds.map((id) => ({
+                message_id: id,
+                user_id: currentUser.id,
+                delivered_at: nowIso,
+                read_at: nowIso,
+              })),
+              { onConflict: 'message_id,user_id' }
+            ),
+            supabase
+              .from('notifications')
+              .update({ is_read: true, read_at: nowIso })
+              .eq('recipient_id', currentUser.id)
+              .eq('entity_id', conversation.id)
+              .eq('is_read', false),
+          ]);
+          debouncedRefreshConversations();
         }
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Failed to load messages.');
+        setErrorMsg(extractSupabaseErrorMessage(err, 'Failed to load messages.'));
       } finally {
         setLoading(false);
         setLoadingOlder(false);
       }
     },
-    [conversation.id, conversation.member_state?.cleared_at, currentUser, isOnline, resolveAttachmentUrls]
+    [
+      conversation.id,
+      conversation.member_state?.cleared_at,
+      currentUser,
+      debouncedRefreshConversations,
+      isOnline,
+      resolveAttachmentUrls,
+    ]
   );
 
   // Flush queued messages when back online
@@ -393,15 +442,23 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
             if (msgRecord.sender_id !== currentUser.id && isOnline) {
               const nowIso = new Date().toISOString();
-              void supabase.from('message_receipts').upsert(
-                {
-                  message_id: msgRecord.id,
-                  user_id: currentUser.id,
-                  delivered_at: nowIso,
-                  read_at: nowIso,
-                },
-                { onConflict: 'message_id,user_id' }
-              );
+              await Promise.all([
+                supabase.from('message_receipts').upsert(
+                  {
+                    message_id: msgRecord.id,
+                    user_id: currentUser.id,
+                    delivered_at: nowIso,
+                    read_at: nowIso,
+                  },
+                  { onConflict: 'message_id,user_id' }
+                ),
+                supabase
+                  .from('notifications')
+                  .update({ is_read: true, read_at: nowIso })
+                  .eq('recipient_id', currentUser.id)
+                  .eq('entity_id', conversation.id)
+                  .eq('is_read', false),
+              ]);
             }
             setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 30);
           }
@@ -589,7 +646,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
 
     try {
-      const { data: insertedRow, error } = await supabase
+      const expiresAtIso =
+        disappearingSeconds && disappearingSeconds > 0
+          ? new Date(Date.now() + disappearingSeconds * 1000).toISOString()
+          : null;
+
+      let insRes = await supabase
         .from('messages')
         .insert({
           conversation_id: conversation.id,
@@ -598,6 +660,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           body: trimmed,
           reply_to_message_id: currentReply?.id || null,
           client_msg_id: clientMsgId,
+          ...(expiresAtIso ? { expires_at: expiresAtIso } : {}),
         })
         .select(
           `*,
@@ -605,7 +668,26 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         )
         .single();
 
-      if (error) throw error;
+      if (insRes.error && /expires_at/i.test(insRes.error.message)) {
+        insRes = await supabase
+          .from('messages')
+          .insert({
+            conversation_id: conversation.id,
+            sender_id: currentUser.id,
+            message_type: 'text',
+            body: trimmed,
+            reply_to_message_id: currentReply?.id || null,
+            client_msg_id: clientMsgId,
+          })
+          .select(
+            `*,
+             sender:profiles!messages_sender_id_fkey(id, full_name, avatar_url, admission_number)`
+          )
+          .single();
+      }
+
+      if (insRes.error) throw insRes.error;
+      const insertedRow = insRes.data;
 
       if (insertedRow) {
         const realMsg: MessageRecord = {
@@ -1235,16 +1317,44 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     setErrorMsg('Report submitted to department administrators for review.');
   };
 
+  const handleSetDisappearingSeconds = async (seconds: number | null) => {
+    setDisappearingModalOpen(false);
+    setDisappearingSeconds(seconds);
+    const { error } = await supabase
+      .from('conversations')
+      .update({ disappearing_seconds: seconds })
+      .eq('id', conversation.id);
+    if (error) {
+      setErrorMsg(
+        extractSupabaseErrorMessage(
+          error,
+          'Could not save disappearing timer. Ensure migration 003 is applied in Supabase.'
+        )
+      );
+      return;
+    }
+    const label = DISAPPEARING_OPTIONS.find((o) => o.seconds === seconds)?.label || 'Off';
+    setErrorMsg(
+      seconds
+        ? `Disappearing messages enabled: new messages expire after ${label}.`
+        : 'Disappearing messages turned off for this chat.'
+    );
+    onRefreshConversations();
+  };
+
   const pinnedMessage = useMemo(
     () => messages.find((m) => m.id === conversation.group?.pinned_message_id),
     [messages, conversation.group?.pinned_message_id]
   );
 
   const visibleMessages = useMemo(() => {
-    if (!searchQuery.trim()) return messages;
+    const activeOnly = messages.filter(
+      (m) => !m.expires_at || new Date(m.expires_at).getTime() > nowMs
+    );
+    if (!searchQuery.trim()) return activeOnly;
     const q = searchQuery.toLowerCase();
-    return messages.filter((m) => formatMessagePreview(m.body).toLowerCase().includes(q));
-  }, [messages, searchQuery]);
+    return activeOnly.filter((m) => formatMessagePreview(m.body).toLowerCase().includes(q));
+  }, [messages, nowMs, searchQuery]);
 
   const isMuted =
     conversation.member_state?.muted_until &&
@@ -1425,6 +1535,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               onClick={() => {
                 if (isGroup && conversation.group?.id && onOpenGroupInfo) {
                   onOpenGroupInfo(conversation.group.id);
+                } else if (!isGroup && conversation.other_user && onViewProfile) {
+                  onViewProfile(conversation.other_user);
                 }
               }}
               className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
@@ -1435,9 +1547,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 size="sm"
                 isOnline={conversation.other_user?.is_online}
                 showOnline={!isGroup}
+                hasActiveStatus={Boolean(!isGroup && conversation.other_user?.id && activeStatusUserIds?.has(conversation.other_user.id))}
               />
               <div className="min-w-0 flex-1">
-                <h2 className="text-sm font-bold truncate leading-tight">{chatTitle}</h2>
+                <h2 className="text-sm font-bold truncate leading-tight flex items-center gap-1.5">
+                  <span className="truncate">{chatTitle}</span>
+                  {disappearingSeconds && (
+                    <Timer className="w-3.5 h-3.5 text-emerald-200 shrink-0" aria-label="Disappearing messages active" />
+                  )}
+                </h2>
                 <p className="text-[11px] text-white/85 truncate leading-tight mt-0.5">
                   {typingUsers.length > 0
                     ? `${typingUsers[0]} is typing...`
@@ -1446,10 +1564,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                           conversation.group?.is_announcement_group ? ' · Announcements' : ''
                         }`
                       : conversation.other_user?.is_online
-                        ? 'Online'
+                        ? 'Online · Tap for profile'
                         : conversation.other_user?.last_seen_at
                           ? `Last seen ${formatTimeShort(conversation.other_user.last_seen_at)}`
-                          : conversation.other_user?.admission_number || 'CS Department'}
+                          : `${formatDisplayAdmission(conversation.other_user?.admission_number)} · Tap for profile`}
                 </p>
               </div>
             </button>
@@ -1508,7 +1626,36 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     className="fixed inset-0 z-30"
                     onClick={() => setShowChatMenu(false)}
                   />
-                  <div className="fixed top-14 right-2 w-48 max-w-[calc(100vw-1rem)] rounded-xl bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-800 shadow-xl py-1 z-40 text-xs">
+                  <div className="fixed top-14 right-2 w-56 max-w-[calc(100vw-1rem)] rounded-xl bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-800 shadow-xl py-1 z-40 text-xs">
+                    {!isGroup && conversation.other_user && onViewProfile && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowChatMenu(false);
+                          onViewProfile(conversation.other_user!);
+                        }}
+                        className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
+                      >
+                        <User className="w-3.5 h-3.5 text-[#087A45]" />
+                        View contact profile
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowChatMenu(false);
+                        setDisappearingModalOpen(true);
+                      }}
+                      className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between gap-2 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Timer className="w-3.5 h-3.5 text-[#087A45]" />
+                        Disappearing messages
+                      </span>
+                      <span className="text-[10px] font-semibold text-[#087A45]">
+                        {DISAPPEARING_OPTIONS.find((o) => o.seconds === disappearingSeconds)?.label || 'Off'}
+                      </span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => void togglePinChat()}
@@ -1853,8 +2000,95 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                           );
                         })}
 
-                        {/* Poll Bubble or Text Body */}
+                        {/* Poll Bubble, Call Event Card, or Text Body */}
                         {(() => {
+                          const callLog =
+                            msg.message_type === 'text' ? parseCallLogPayload(msg.body) : null;
+                          if (callLog) {
+                            const isMissedOrUnanswered =
+                              callLog.outcome === 'missed' ||
+                              callLog.outcome === 'no_answer' ||
+                              callLog.outcome === 'declined';
+                            const subtitle =
+                              callLog.outcome === 'no_answer'
+                                ? 'No answer'
+                                : callLog.outcome === 'missed'
+                                  ? 'Missed'
+                                  : callLog.outcome === 'declined'
+                                    ? 'Declined'
+                                    : formatCallDurationLabel(callLog.durationSeconds) || 'Ended';
+                            const CallStateIcon =
+                              callLog.callType === 'video'
+                                ? Video
+                                : isMissedOrUnanswered
+                                  ? isMine
+                                    ? PhoneOutgoing
+                                    : PhoneMissed
+                                  : isMine
+                                    ? PhoneOutgoing
+                                    : PhoneIncoming;
+                            return (
+                              <div className="min-w-[210px] space-y-2">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (!isGroup && conversation.other_user) {
+                                      onStartCall(conversation.other_user, callLog.callType, conversation.id);
+                                    }
+                                  }}
+                                  className="w-full flex items-center gap-3 text-left rounded-xl bg-black/[0.06] dark:bg-black/25 hover:bg-black/[0.1] p-2.5 transition-colors cursor-pointer"
+                                >
+                                  <div
+                                    className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${
+                                      isMissedOrUnanswered
+                                        ? 'bg-red-500/15 text-red-600 dark:text-red-400'
+                                        : 'bg-[#087A45]/15 text-[#087A45] dark:text-emerald-400'
+                                    }`}
+                                  >
+                                    <CallStateIcon className="w-5 h-5" />
+                                  </div>
+                                  <div className="min-w-0 flex-1">
+                                    <p className="text-sm font-bold text-[#0B2348] dark:text-white leading-tight">
+                                      {callLog.callType === 'video' ? 'Video call' : 'Voice call'}
+                                    </p>
+                                    <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                                      {subtitle}
+                                    </p>
+                                  </div>
+                                </button>
+                                {isMissedOrUnanswered && !isGroup && (
+                                  <div className="border-t border-black/10 dark:border-white/10 pt-1.5 flex items-center justify-around gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (conversation.other_user) {
+                                          onStartCall(conversation.other_user, callLog.callType, conversation.id);
+                                        }
+                                      }}
+                                      className="text-xs font-semibold text-[#087A45] dark:text-emerald-400 hover:underline cursor-pointer"
+                                    >
+                                      Call back
+                                    </button>
+                                    {canPost && !recording && (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void startVoiceRecording();
+                                        }}
+                                        className="text-xs font-semibold text-[#087A45] dark:text-emerald-400 hover:underline cursor-pointer"
+                                      >
+                                        Record voice message
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          }
+
                           const pollData =
                             msg.message_type === 'text' ? parsePollPayload(msg.body) : null;
                           if (pollData) {
@@ -1932,7 +2166,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                           }
 
                           return msg.body && msg.message_type !== 'voice' ? (
-                            <p className="text-[14px] leading-relaxed whitespace-pre-wrap break-words">
+                            <p className="chat-message-text whitespace-pre-wrap break-words">
                               <FormattedMessageText text={msg.body} />
                             </p>
                           ) : null;
@@ -2116,25 +2350,25 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Highlighted Text Formatting Toolbar (Appears automatically when user highlights text) */}
+      {/* Highlighted Text Formatting Toolbar (Elevated floating pill so keyboard/composer controls never block it) */}
       <AnimatePresence>
         {canPost && !recording && composerSelection && composerSelection.end > composerSelection.start && (
           <motion.div
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 8 }}
+            initial={{ opacity: 0, y: 8, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 8, scale: 0.98 }}
             transition={{ duration: 0.14 }}
-            className="relative z-20 flex items-center justify-between gap-2 px-3 py-1.5 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800"
+            className="relative z-30 mx-2 sm:mx-4 mb-2.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-lg px-3 py-2 flex items-center justify-between gap-2"
           >
-            <div className="flex items-center gap-1 overflow-x-auto">
-              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mr-1 whitespace-nowrap">
+            <div className="flex items-center gap-1.5 overflow-x-auto">
+              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mr-0.5 whitespace-nowrap">
                 Format:
               </span>
               <button
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => handleApplyTextFormat('bold')}
-                className="min-h-[32px] px-2.5 rounded-lg bg-[#F4F6F8] dark:bg-slate-800 hover:bg-[#E6F4EC] dark:hover:bg-emerald-950/60 text-[#0B2348] dark:text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                className="min-h-[34px] px-2.5 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 hover:bg-[#E6F4EC] dark:hover:bg-emerald-950/60 text-[#0B2348] dark:text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0"
               >
                 <Bold className="w-3.5 h-3.5" /> Bold
               </button>
@@ -2142,7 +2376,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => handleApplyTextFormat('italic')}
-                className="min-h-[32px] px-2.5 rounded-lg bg-[#F4F6F8] dark:bg-slate-800 hover:bg-[#E6F4EC] dark:hover:bg-emerald-950/60 text-[#0B2348] dark:text-white text-xs italic font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                className="min-h-[34px] px-2.5 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 hover:bg-[#E6F4EC] dark:hover:bg-emerald-950/60 text-[#0B2348] dark:text-white text-xs italic font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
               >
                 <Italic className="w-3.5 h-3.5" /> Italic
               </button>
@@ -2150,7 +2384,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => handleApplyTextFormat('strike')}
-                className="min-h-[32px] px-2.5 rounded-lg bg-[#F4F6F8] dark:bg-slate-800 hover:bg-[#E6F4EC] dark:hover:bg-emerald-950/60 text-[#0B2348] dark:text-white text-xs line-through font-medium inline-flex items-center gap-1 cursor-pointer shrink-0"
+                className="min-h-[34px] px-2.5 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 hover:bg-[#E6F4EC] dark:hover:bg-emerald-950/60 text-[#0B2348] dark:text-white text-xs line-through font-medium inline-flex items-center gap-1 cursor-pointer shrink-0"
               >
                 <Strikethrough className="w-3.5 h-3.5" /> Strike
               </button>
@@ -2158,7 +2392,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => handleApplyTextFormat('code')}
-                className="min-h-[32px] px-2.5 rounded-lg bg-[#F4F6F8] dark:bg-slate-800 hover:bg-[#E6F4EC] dark:hover:bg-emerald-950/60 text-[#0B2348] dark:text-white text-xs font-mono inline-flex items-center gap-1 cursor-pointer shrink-0"
+                className="min-h-[34px] px-2.5 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 hover:bg-[#E6F4EC] dark:hover:bg-emerald-950/60 text-[#0B2348] dark:text-white text-xs font-mono inline-flex items-center gap-1 cursor-pointer shrink-0"
               >
                 <Code className="w-3.5 h-3.5" /> Mono
               </button>
@@ -2168,7 +2402,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => setComposerSelection(null)}
               aria-label="Hide formatting bar"
-              className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer shrink-0"
+              className="p-1.5 text-slate-400 hover:text-slate-600 cursor-pointer shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -2552,6 +2786,62 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 >
                   Cancel
                 </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Disappearing Messages Timer Modal */}
+      <AnimatePresence>
+        {disappearingModalOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.14 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              className="w-full max-w-xs rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-xl space-y-4"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-base font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
+                  <Timer className="w-4 h-4 text-[#087A45]" /> Disappearing messages
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setDisappearingModalOpen(false)}
+                  className="p-1 text-slate-400 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                New messages sent in this chat will disappear automatically after the selected duration.
+              </p>
+              <div className="space-y-1.5">
+                {DISAPPEARING_OPTIONS.map((opt) => {
+                  const active = disappearingSeconds === opt.seconds;
+                  return (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      onClick={() => void handleSetDisappearingSeconds(opt.seconds)}
+                      className={`w-full px-3.5 py-2.5 rounded-xl border text-left text-xs font-semibold flex items-center justify-between cursor-pointer ${
+                        active
+                          ? 'border-[#087A45] bg-[#E6F4EC] dark:bg-emerald-950/40 text-[#087A45] dark:text-emerald-300'
+                          : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      {active && <Check className="w-4 h-4" />}
+                    </button>
+                  );
+                })}
               </div>
             </motion.div>
           </motion.div>

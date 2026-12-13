@@ -8,6 +8,7 @@ import {
   Bell,
   CircleDot,
   FileText,
+  GraduationCap,
   Lock,
   MessageSquare,
   Phone,
@@ -44,11 +45,13 @@ import { StatusPanel } from './components/StatusPanel';
 import { CallsPanel } from './components/CallsPanel';
 import { CallOverlay, type ActiveCallSession } from './components/CallOverlay';
 import { DocumentsPanel } from './components/DocumentsPanel';
+import { DirectoryPanel } from './components/DirectoryPanel';
 import { NotificationsPanel } from './components/NotificationsPanel';
 import { ProfileSettingsPanel } from './components/ProfileSettingsPanel';
 import { AdminDashboard } from './components/AdminDashboard';
+import { UserProfileModal } from './components/UserProfileModal';
 import { Avatar } from './components/Avatar';
-import { PWAInstallButton } from './components/PWAInstallButton';
+import { AutoPWAInstallPrompt, PWAInstallButton } from './components/PWAInstallButton';
 
 const CACHED_CONVERSATIONS_KEY = 'zacast_cached_conversations_v1';
 
@@ -81,6 +84,9 @@ export default function App() {
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [allProfiles, setAllProfiles] = useState<Profile[]>([]);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [activeStatusUserIds, setActiveStatusUserIds] = useState<Set<string>>(new Set());
+  const [blockedUserIds, setBlockedUserIds] = useState<Set<string>>(new Set());
+  const [profileModalTarget, setProfileModalTarget] = useState<Profile | null>(null);
   const [loadingChats, setLoadingChats] = useState(false);
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
   const [isAppLocked, setIsAppLocked] = useState(false);
@@ -89,6 +95,11 @@ export default function App() {
   const lockCheckedUserRef = useRef<string | null>(null);
   const hiddenSinceRef = useRef<number | null>(null);
   const convDebounceRef = useRef<number | null>(null);
+  const selectedConvIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    selectedConvIdRef.current = selectedConvId;
+  }, [selectedConvId]);
 
   const globalRole = useMemo(() => getHighestRole(roles), [roles]);
   const isAdmin = globalRole === 'super_admin' || globalRole === 'admin';
@@ -125,7 +136,9 @@ export default function App() {
       try {
         const { App: CapApp } = await import('@capacitor/app');
         await CapApp.addListener('backButton', ({ canGoBack }) => {
-          if (selectedConvId) {
+          if (profileModalTarget) {
+            setProfileModalTarget(null);
+          } else if (selectedConvId) {
             setSelectedConvId(null);
           } else if (aiChatOpen) {
             setAiChatOpen(false);
@@ -141,7 +154,7 @@ export default function App() {
         // Ignore
       }
     })();
-  }, [activeTab, aiChatOpen, selectedConvId]);
+  }, [activeTab, aiChatOpen, profileModalTarget, selectedConvId]);
 
   // Auth listener & initial app-lock check
   useEffect(() => {
@@ -172,7 +185,7 @@ export default function App() {
     return () => sub.subscription.unsubscribe();
   }, [syncAppLockFlag]);
 
-  // Auto-lock when app goes to background and returns (Web visibilitychange + Native appStateChange)
+  // Auto-lock when app goes to background and returns
   useEffect(() => {
     if (!authUserId) return;
 
@@ -217,6 +230,30 @@ export default function App() {
       removeCapListener?.();
     };
   }, [authUserId]);
+
+  const loadActiveStatusUsers = useCallback(async () => {
+    try {
+      const { data } = await supabase
+        .from('statuses')
+        .select('user_id')
+        .gt('expires_at', new Date().toISOString());
+      setActiveStatusUserIds(new Set((data || []).map((r) => r.user_id)));
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const loadBlockedUsers = useCallback(async (uid: string) => {
+    try {
+      const { data } = await supabase
+        .from('blocked_users')
+        .select('blocked_id')
+        .eq('blocker_id', uid);
+      setBlockedUserIds(new Set((data || []).map((r) => r.blocked_id)));
+    } catch {
+      // Ignore
+    }
+  }, []);
 
   const loadUserContext = useCallback(async (uid: string) => {
     const [{ data: prof }, { data: roleRows }, { data: prefRow }, { data: dirProfiles }] = await Promise.all([
@@ -276,20 +313,28 @@ export default function App() {
 
       const groupByConv = new Map((groupRows || []).map((g) => [g.conversation_id, g]));
       const memByConv = new Map(memberships.map((m) => [m.conversation_id, m]));
+      const nowIso = new Date().toISOString();
 
       const summaries: ConversationSummary[] = (convRows || []).map((c) => {
         const myMem = memByConv.get(c.id);
         const membersForConv = (allMembers || []).filter((m) => m.conversation_id === c.id);
         const otherMember = membersForConv.find((m) => m.user_id !== uid);
         const otherProfile = (otherMember?.profile as unknown as Profile) || null;
-        const convMsgs = (lastMsgs || []).filter((m) => m.conversation_id === c.id);
+        const convMsgs = (lastMsgs || []).filter(
+          (m) => m.conversation_id === c.id && (!m.expires_at || m.expires_at > nowIso)
+        );
         const latestMsg = convMsgs[0] || null;
-        const unreadCount = convMsgs.filter(
-          (m) =>
-            m.sender_id !== uid &&
-            (!myMem?.cleared_at || m.created_at > myMem.cleared_at) &&
-            !(m.receipts || []).some((r: { user_id: string; read_at: string | null }) => r.user_id === uid && r.read_at)
-        ).length;
+        const isCurrentlyOpen = selectedConvIdRef.current === c.id;
+        const unreadCount = isCurrentlyOpen
+          ? 0
+          : convMsgs.filter(
+              (m) =>
+                m.sender_id !== uid &&
+                (!myMem?.cleared_at || m.created_at > myMem.cleared_at) &&
+                !(m.receipts || []).some(
+                  (r: { user_id: string; read_at: string | null }) => r.user_id === uid && r.read_at
+                )
+            ).length;
 
         const grp = groupByConv.get(c.id);
         return {
@@ -340,7 +385,9 @@ export default function App() {
     void loadUserContext(authUserId);
     void loadConversations(authUserId);
     void loadNotifications(authUserId);
-  }, [authUserId, loadConversations, loadNotifications, loadUserContext]);
+    void loadActiveStatusUsers();
+    void loadBlockedUsers(authUserId);
+  }, [authUserId, loadActiveStatusUsers, loadBlockedUsers, loadConversations, loadNotifications, loadUserContext]);
 
   // Online presence heartbeat & Realtime subscriptions
   useEffect(() => {
@@ -363,18 +410,45 @@ export default function App() {
       if (convDebounceRef.current) window.clearTimeout(convDebounceRef.current);
       convDebounceRef.current = window.setTimeout(() => {
         void loadConversations(authUserId);
-      }, 350);
+      }, 300);
     };
 
     const convChannel = supabase
       .channel(`user-sync:${authUserId}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, scheduleConvRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'conversation_members' }, scheduleConvRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'statuses' }, () => {
+        void loadActiveStatusUsers();
+      })
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'notifications', filter: `recipient_id=eq.${authUserId}` },
-        () => {
+        (payload) => {
           void loadNotifications(authUserId);
+          // Show instant browser notification if user enabled alerts
+          if (
+            payload.eventType === 'INSERT' &&
+            typeof Notification !== 'undefined' &&
+            Notification.permission === 'granted' &&
+            localStorage.getItem(`zacast_alerts_enabled:${authUserId}`) === '1'
+          ) {
+            const rec = payload.new as Partial<NotificationRecord>;
+            if (
+              rec &&
+              rec.title &&
+              (document.hidden ||
+                (rec.entity_type === 'conversation' && rec.entity_id !== selectedConvIdRef.current))
+            ) {
+              try {
+                new Notification(rec.title, {
+                  body: rec.body || 'New update on ZACAST CS CONNECT',
+                  icon: `${import.meta.env.BASE_URL}icons/icon-192.png`,
+                });
+              } catch {
+                // Ignore Notification errors on mobile WebViews
+              }
+            }
+          }
         }
       )
       .subscribe();
@@ -387,6 +461,7 @@ export default function App() {
           callId: payload.callId,
           direction: 'incoming',
           callType: payload.callType || 'voice',
+          conversationId: payload.conversationId || null,
           peer: payload.caller as Profile,
           offerSdp: payload.offer,
         });
@@ -399,7 +474,7 @@ export default function App() {
       void supabase.removeChannel(convChannel);
       void supabase.removeChannel(incomingCallsChannel);
     };
-  }, [authUserId, isOnline, loadConversations, loadNotifications]);
+  }, [authUserId, isOnline, loadActiveStatusUsers, loadConversations, loadNotifications]);
 
   // Service worker deep-link listener
   useEffect(() => {
@@ -420,6 +495,36 @@ export default function App() {
     navigator.serviceWorker.addEventListener('message', handler);
     return () => navigator.serviceWorker.removeEventListener('message', handler);
   }, []);
+
+  const handleSelectConversation = useCallback((convId: string) => {
+    setAiChatOpen(false);
+    setSelectedConvId(convId);
+    // Clear unread badge immediately in UI when chat is opened
+    setConversations((prev) =>
+      prev.map((c) => (c.id === convId ? { ...c, unread_count: 0 } : c))
+    );
+  }, []);
+
+  const handleOpenDirectChatWithUser = async (target: Profile) => {
+    if (!profile) return;
+    const existing = conversations.find(
+      (c) => c.conversation_type === 'direct' && c.other_user?.id === target.id
+    );
+    if (existing) {
+      setActiveTab('chats');
+      handleSelectConversation(existing.id);
+      return;
+    }
+
+    const { data: convId } = await supabase.rpc('get_or_create_direct_conversation', {
+      p_other_user_id: target.id,
+    });
+    if (convId) {
+      await loadConversations(profile.id);
+      setActiveTab('chats');
+      handleSelectConversation(convId as string);
+    }
+  };
 
   const handleStartCall = async (
     targetUser: Profile,
@@ -444,6 +549,7 @@ export default function App() {
         callId: data.id,
         direction: 'outgoing',
         callType,
+        conversationId,
         peer: targetUser,
       });
     }
@@ -477,12 +583,8 @@ export default function App() {
   );
 
   const renderCurrentContent = () => {
-    // 1. Splash screen (2s animated entrance + smooth exit)
-    if (showSplash) {
-      return null;
-    }
+    if (showSplash) return null;
 
-    // 2. Offline screen
     if (!isOnline && !viewCachedOffline) {
       return (
         <OfflineScreen
@@ -494,7 +596,6 @@ export default function App() {
       );
     }
 
-    // 3. Auth gate
     if (!authReady) {
       return (
         <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A]">
@@ -507,7 +608,6 @@ export default function App() {
       return <AuthScreen onSignedIn={() => void recheckConnection()} />;
     }
 
-    // 4. Account status gate (pending / suspended)
     if (profile && profile.account_status !== 'active') {
       return (
         <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-6">
@@ -582,109 +682,362 @@ export default function App() {
       {!showSplash && gateView ? (
         gateView
       ) : !showSplash ? (
-    <div className="h-[100dvh] w-full max-w-full flex flex-col overflow-hidden bg-[#F4F6F8] dark:bg-[#0B111A] text-[#0B2348] dark:text-slate-100">
-      {/* Cached Offline Banner */}
-      {!isOnline && viewCachedOffline && (
-        <div className="bg-amber-600 text-white px-4 py-1.5 text-xs font-medium flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <WifiOff className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Offline mode — showing cached chats. New text messages are queued until online.</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => void recheckConnection()}
-            className="underline font-semibold cursor-pointer shrink-0"
-          >
-            Retry
-          </button>
-        </div>
-      )}
-
-      {/* Top App Bar (Hidden on mobile inside active ChatRoom so header doesn't double up) */}
-      <header
-        className={`${
-          hideMobileChrome ? 'hidden lg:flex' : 'flex'
-        } items-center justify-between gap-2 sm:gap-4 px-2.5 sm:px-4 h-14 w-full max-w-full bg-[#0B2348] text-white shrink-0 border-b border-white/10`}
-      >
-        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
-          <div className="w-8 h-8 rounded-lg bg-white p-0.5 flex items-center justify-center shrink-0">
-            <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-full h-full object-contain" />
-          </div>
-          <span className="text-sm sm:text-base font-extrabold tracking-tight whitespace-nowrap truncate">
-            ZACAST CS CONNECT
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-          <div className="hidden sm:block">
-            <PWAInstallButton compact />
-          </div>
-
-          {appLockEnabled && (
-            <button
-              type="button"
-              onClick={() => setIsAppLocked(true)}
-              aria-label="Lock app"
-              title="Lock App"
-              className="p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer transition-transform active:scale-95"
-            >
-              <Lock className="w-4 h-4" />
-            </button>
+        <div className="h-[100dvh] w-full max-w-full flex flex-col overflow-hidden bg-[#F4F6F8] dark:bg-[#0B111A] text-[#0B2348] dark:text-slate-100">
+          {!isOnline && viewCachedOffline && (
+            <div className="bg-amber-600 text-white px-4 py-1.5 text-xs font-medium flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <WifiOff className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Offline mode — showing cached chats. New text messages are queued until online.</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void recheckConnection()}
+                className="underline font-semibold cursor-pointer shrink-0"
+              >
+                Retry
+              </button>
+            </div>
           )}
 
-          {isAdmin && (
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('admin');
-                setSelectedConvId(null);
-              }}
-              aria-label="Admin Dashboard"
-              className={`min-h-[36px] px-2.5 sm:px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                activeTab === 'admin' ? 'bg-[#087A45] text-white' : 'bg-white/10 hover:bg-white/20 text-white'
-              }`}
-            >
-              <Shield className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Admin</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('notifications');
-              setSelectedConvId(null);
-            }}
-            aria-label="Notifications"
-            className="relative p-2 rounded-full hover:bg-white/10 min-w-[40px] min-h-[40px] flex items-center justify-center cursor-pointer"
+          {/* Top App Bar */}
+          <header
+            className={`${
+              hideMobileChrome ? 'hidden lg:flex' : 'flex'
+            } items-center justify-between gap-2 sm:gap-3 px-2.5 sm:px-4 h-14 w-full max-w-full bg-[#0B2348] text-white shrink-0 border-b border-white/10`}
           >
-            <Bell className="w-5 h-5" />
-            {totalUnreadNotifications > 0 && (
-              <span className="absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#087A45] text-[10px] font-bold flex items-center justify-center tabular-nums">
-                {totalUnreadNotifications}
+            <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
+              <div className="w-8 h-8 rounded-lg bg-white p-0.5 flex items-center justify-center shrink-0">
+                <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-full h-full object-contain" />
+              </div>
+              <span className="text-sm sm:text-base font-extrabold tracking-tight whitespace-nowrap truncate">
+                ZACAST CS CONNECT
               </span>
-            )}
-          </button>
+            </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('profile');
-              setSelectedConvId(null);
-            }}
-            aria-label="Profile and Settings"
-            className="p-0.5 rounded-full hover:ring-2 hover:ring-[#087A45] cursor-pointer"
+            <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+              <div className="hidden sm:block">
+                <PWAInstallButton compact />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('directory');
+                  setSelectedConvId(null);
+                }}
+                aria-label="ND 2 Students Directory"
+                title="All 215 ND 2 Students"
+                className={`min-h-[36px] px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  activeTab === 'directory' ? 'bg-[#087A45] text-white' : 'bg-white/10 hover:bg-white/20 text-white'
+                }`}
+              >
+                <GraduationCap className="w-4 h-4" />
+                <span className="hidden md:inline">Students</span>
+              </button>
+
+              {appLockEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setIsAppLocked(true)}
+                  aria-label="Lock app"
+                  title="Lock App"
+                  className="p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer transition-transform active:scale-95"
+                >
+                  <Lock className="w-4 h-4" />
+                </button>
+              )}
+
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('admin');
+                    setSelectedConvId(null);
+                  }}
+                  aria-label="Admin Dashboard"
+                  className={`min-h-[36px] px-2.5 sm:px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    activeTab === 'admin' ? 'bg-[#087A45] text-white' : 'bg-white/10 hover:bg-white/20 text-white'
+                  }`}
+                >
+                  <Shield className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Admin</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('notifications');
+                  setSelectedConvId(null);
+                }}
+                aria-label="Notifications"
+                className="relative p-2 rounded-full hover:bg-white/10 min-w-[40px] min-h-[40px] flex items-center justify-center cursor-pointer"
+              >
+                <Bell className="w-5 h-5" />
+                {totalUnreadNotifications > 0 && (
+                  <span className="absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#087A45] text-[10px] font-bold flex items-center justify-center tabular-nums">
+                    {totalUnreadNotifications}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('profile');
+                  setSelectedConvId(null);
+                }}
+                aria-label="Profile and Settings"
+                className="p-0.5 rounded-full hover:ring-2 hover:ring-[#087A45] cursor-pointer"
+              >
+                <Avatar
+                  src={profile?.avatar_url}
+                  name={profile?.full_name || 'User'}
+                  size="sm"
+                  hasActiveStatus={profile ? activeStatusUserIds.has(profile.id) : false}
+                />
+              </button>
+            </div>
+          </header>
+
+          {/* Main Content Area */}
+          <div className="flex-1 flex min-h-0 overflow-hidden">
+            {/* Desktop Navigation Rail */}
+            <aside className="hidden lg:flex flex-col justify-between w-20 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 py-3 shrink-0">
+              <nav className="flex flex-col items-center gap-1.5 px-2">
+                {navItems.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setActiveTab(item.id)}
+                      className={`relative w-full py-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-emerald-400'
+                          : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <Icon className="w-5 h-5" />
+                      <span>{item.label}</span>
+                      {item.badge && item.badge > 0 ? (
+                        <span className="absolute top-1.5 right-2 min-w-[18px] h-4 px-1 rounded-full bg-[#087A45] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                          {item.badge}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('directory')}
+                  className={`relative w-full py-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    activeTab === 'directory'
+                      ? 'bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-emerald-400'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <GraduationCap className="w-5 h-5" />
+                  <span>Students</span>
+                </button>
+              </nav>
+
+              <div className="flex flex-col items-center gap-1.5 px-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('profile')}
+                  className={`w-full py-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    activeTab === 'profile'
+                      ? 'bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-emerald-400'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <User className="w-5 h-5" />
+                  <span>Profile</span>
+                </button>
+              </div>
+            </aside>
+
+            {/* Active View */}
+            <main className="flex-1 min-w-0 h-full overflow-hidden">
+              {!profile ? (
+                <div className="h-full flex items-center justify-center text-xs text-slate-500">
+                  Loading profile...
+                </div>
+              ) : (
+                <AnimatePresence mode="wait">
+                  <motion.div
+                    key={activeTab}
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -4 }}
+                    transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                    className="h-full w-full"
+                  >
+                    {activeTab === 'chats' ? (
+                      <div className="h-full flex">
+                        <div
+                          className={`${
+                            selectedConversation || aiChatOpen
+                              ? 'hidden lg:block lg:w-96 border-r border-slate-200 dark:border-slate-800'
+                              : 'w-full lg:w-96 lg:border-r lg:border-slate-200 dark:lg:border-slate-800'
+                          } h-full shrink-0`}
+                        >
+                          <ChatsPanel
+                            conversations={conversations}
+                            selectedConversationId={selectedConvId}
+                            currentUser={profile}
+                            allProfiles={allProfiles}
+                            activeStatusUserIds={activeStatusUserIds}
+                            loading={loadingChats}
+                            isAIOpen={aiChatOpen && !selectedConversation}
+                            onSelectConversation={(conv) => handleSelectConversation(conv.id)}
+                            onViewProfile={(peer) => setProfileModalTarget(peer)}
+                            onOpenAI={() => {
+                              setSelectedConvId(null);
+                              setAiChatOpen(true);
+                            }}
+                            onRefresh={() => void loadConversations(profile.id)}
+                          />
+                        </div>
+
+                        <div
+                          className={`${
+                            selectedConversation || aiChatOpen ? 'flex-1' : 'hidden lg:flex lg:flex-1'
+                          } h-full min-w-0`}
+                        >
+                          {selectedConversation ? (
+                            <ChatRoom
+                              conversation={selectedConversation}
+                              currentUser={profile}
+                              globalRole={globalRole}
+                              isOnline={isOnline}
+                              conversations={conversations}
+                              activeStatusUserIds={activeStatusUserIds}
+                              onBack={() => setSelectedConvId(null)}
+                              onStartCall={(peer, callType, convId) => void handleStartCall(peer, callType, convId)}
+                              onOpenGroupInfo={(gid) => {
+                                setSelectedGroupId(gid);
+                                setActiveTab('groups');
+                              }}
+                              onViewProfile={(peer) => setProfileModalTarget(peer)}
+                              onAskAI={(promptText) => {
+                                setSelectedConvId(null);
+                                setAiPrefillPrompt(promptText);
+                                setAiChatOpen(true);
+                              }}
+                              onRefreshConversations={() => void loadConversations(profile.id)}
+                            />
+                          ) : aiChatOpen ? (
+                            <AIChatPanel
+                              currentUser={profile}
+                              prefillPrompt={aiPrefillPrompt}
+                              onConsumePrefill={() => setAiPrefillPrompt(null)}
+                              onBack={() => setAiChatOpen(false)}
+                            />
+                          ) : (
+                            <div className="w-full h-full flex flex-col items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-8 text-center">
+                              <img
+                                src={`${import.meta.env.BASE_URL}zacast-logo.png`}
+                                alt="ZACAST Logo"
+                                className="w-28 h-28 object-contain opacity-30 mb-4"
+                              />
+                              <h3 className="text-lg font-bold text-[#0B2348] dark:text-white">ZACAST CS CONNECT</h3>
+                              <p className="mt-1 text-xs text-slate-500 max-w-xs">
+                                Select a conversation on the left, ask ZACAST AI, or tap New to message any ND 2 Computer Science member.
+                              </p>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ) : activeTab === 'groups' ? (
+                      <GroupsPanel
+                        currentUser={profile}
+                        globalRole={globalRole}
+                        allProfiles={allProfiles}
+                        conversations={conversations}
+                        activeStatusUserIds={activeStatusUserIds}
+                        initialSelectedGroupId={selectedGroupId}
+                        onViewProfile={(peer) => setProfileModalTarget(peer)}
+                        onOpenGroupChat={(convId) => {
+                          setSelectedGroupId(null);
+                          setActiveTab('chats');
+                          handleSelectConversation(convId);
+                        }}
+                        onRefresh={() => void loadConversations(profile.id)}
+                      />
+                    ) : activeTab === 'status' ? (
+                      <StatusPanel
+                        currentUser={profile}
+                        allProfiles={allProfiles}
+                        onStatusesChanged={() => void loadActiveStatusUsers()}
+                      />
+                    ) : activeTab === 'calls' ? (
+                      <CallsPanel
+                        currentUser={profile}
+                        allProfiles={allProfiles}
+                        activeStatusUserIds={activeStatusUserIds}
+                        onViewProfile={(peer) => setProfileModalTarget(peer)}
+                        onStartCall={(peer, type, cid) => void handleStartCall(peer, type, cid)}
+                      />
+                    ) : activeTab === 'documents' ? (
+                      <DocumentsPanel currentUser={profile} globalRole={globalRole} isOnline={isOnline} />
+                    ) : activeTab === 'directory' ? (
+                      <DirectoryPanel
+                        currentUser={profile}
+                        allProfiles={allProfiles}
+                        activeStatusUserIds={activeStatusUserIds}
+                        onMessageStudent={(target) => void handleOpenDirectChatWithUser(target)}
+                        onStartCall={(target, type, cid) => void handleStartCall(target, type, cid)}
+                        onViewProfile={(target) => setProfileModalTarget(target)}
+                      />
+                    ) : activeTab === 'notifications' ? (
+                      <NotificationsPanel
+                        currentUser={profile}
+                        notifications={notifications}
+                        onRefresh={() => void loadNotifications(profile.id)}
+                        onNavigateEntity={(n) => {
+                          if (n.entity_type === 'conversation' && n.entity_id) {
+                            setActiveTab('chats');
+                            handleSelectConversation(n.entity_id);
+                          } else if (n.entity_type === 'document') {
+                            setActiveTab('documents');
+                          }
+                        }}
+                      />
+                    ) : activeTab === 'profile' ? (
+                      <ProfileSettingsPanel
+                        currentUser={profile}
+                        globalRole={globalRole}
+                        preferences={preferences}
+                        theme={theme}
+                        onToggleTheme={setTheme}
+                        onProfileUpdated={() => void loadUserContext(profile.id)}
+                        onLockNow={() => setIsAppLocked(true)}
+                        onAppLockChanged={() => syncAppLockFlag(profile.id)}
+                        onSignOut={() => void handleSignOut()}
+                      />
+                    ) : activeTab === 'admin' && isAdmin ? (
+                      <AdminDashboard
+                        currentUser={profile}
+                        globalRole={globalRole}
+                        onRefreshProfiles={() => void loadUserContext(profile.id)}
+                      />
+                    ) : null}
+                  </motion.div>
+                </AnimatePresence>
+              )}
+            </main>
+          </div>
+
+          {/* Mobile Bottom Navigation Bar */}
+          <nav
+            className={`${
+              hideMobileChrome ? 'hidden' : 'grid lg:hidden'
+            } grid-cols-5 items-center h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 pb-safe shrink-0`}
+            aria-label="Main navigation"
           >
-            <Avatar src={profile?.avatar_url} name={profile?.full_name || 'User'} size="sm" />
-          </button>
-        </div>
-      </header>
-
-      {/* Main Content Area */}
-      <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Desktop Navigation Rail */}
-        <aside className="hidden lg:flex flex-col justify-between w-20 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 py-3 shrink-0">
-          <nav className="flex flex-col items-center gap-1.5 px-2">
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = activeTab === item.id;
@@ -692,17 +1045,25 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`relative w-full py-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-emerald-400'
-                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    setSelectedConvId(null);
+                  }}
+                  className={`relative h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold cursor-pointer transition-colors ${
+                    active ? 'text-[#087A45] dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
                   }`}
                 >
+                  {active && (
+                    <motion.span
+                      layoutId="mobile-nav-pill"
+                      transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                      className="absolute top-0 inset-x-3 h-[2.5px] rounded-b-full bg-[#087A45] dark:bg-emerald-400"
+                    />
+                  )}
                   <Icon className="w-5 h-5" />
                   <span>{item.label}</span>
                   {item.badge && item.badge > 0 ? (
-                    <span className="absolute top-1.5 right-2 min-w-[18px] h-4 px-1 rounded-full bg-[#087A45] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                    <span className="absolute top-1.5 right-3 min-w-[16px] h-4 px-1 rounded-full bg-[#087A45] text-white text-[9px] font-bold flex items-center justify-center tabular-nums">
                       {item.badge}
                     </span>
                   ) : null}
@@ -711,226 +1072,42 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex flex-col items-center gap-1.5 px-2">
-            <button
-              type="button"
-              onClick={() => setActiveTab('profile')}
-              className={`w-full py-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
-                activeTab === 'profile'
-                  ? 'bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-emerald-400'
-                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              <User className="w-5 h-5" />
-              <span>Profile</span>
-            </button>
-          </div>
-        </aside>
+          {/* Auto PWA Install Banner on Web Links */}
+          {authUserId && profile && <AutoPWAInstallPrompt />}
 
-        {/* Active View with Smooth Tab Transitions */}
-        <main className="flex-1 min-w-0 h-full overflow-hidden">
-          {!profile ? (
-            <div className="h-full flex items-center justify-center text-xs text-slate-500">
-              Loading profile...
-            </div>
-          ) : (
-            <AnimatePresence mode="wait">
-              <motion.div
-                key={activeTab}
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -4 }}
-                transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-                className="h-full w-full"
-              >
-                {activeTab === 'chats' ? (
-                  <div className="h-full flex">
-                    <div
-                      className={`${
-                        selectedConversation || aiChatOpen
-                          ? 'hidden lg:block lg:w-96 border-r border-slate-200 dark:border-slate-800'
-                          : 'w-full lg:w-96 lg:border-r lg:border-slate-200 dark:lg:border-slate-800'
-                      } h-full shrink-0`}
-                    >
-                      <ChatsPanel
-                        conversations={conversations}
-                        selectedConversationId={selectedConvId}
-                        currentUser={profile}
-                        allProfiles={allProfiles}
-                        loading={loadingChats}
-                        isAIOpen={aiChatOpen && !selectedConversation}
-                        onSelectConversation={(conv) => {
-                          setAiChatOpen(false);
-                          setSelectedConvId(conv.id);
-                        }}
-                        onOpenAI={() => {
-                          setSelectedConvId(null);
-                          setAiChatOpen(true);
-                        }}
-                        onRefresh={() => void loadConversations(profile.id)}
-                      />
-                    </div>
-
-                    <div
-                      className={`${
-                        selectedConversation || aiChatOpen ? 'flex-1' : 'hidden lg:flex lg:flex-1'
-                      } h-full min-w-0`}
-                    >
-                      {selectedConversation ? (
-                        <ChatRoom
-                          conversation={selectedConversation}
-                          currentUser={profile}
-                          globalRole={globalRole}
-                          isOnline={isOnline}
-                          conversations={conversations}
-                          onBack={() => setSelectedConvId(null)}
-                          onStartCall={(peer, callType, convId) => void handleStartCall(peer, callType, convId)}
-                          onOpenGroupInfo={(gid) => {
-                            setSelectedGroupId(gid);
-                            setActiveTab('groups');
-                          }}
-                          onAskAI={(promptText) => {
-                            setSelectedConvId(null);
-                            setAiPrefillPrompt(promptText);
-                            setAiChatOpen(true);
-                          }}
-                          onRefreshConversations={() => void loadConversations(profile.id)}
-                        />
-                      ) : aiChatOpen ? (
-                        <AIChatPanel
-                          currentUser={profile}
-                          prefillPrompt={aiPrefillPrompt}
-                          onConsumePrefill={() => setAiPrefillPrompt(null)}
-                          onBack={() => setAiChatOpen(false)}
-                        />
-                      ) : (
-                        <div className="w-full h-full flex flex-col items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-8 text-center">
-                          <img
-                            src={`${import.meta.env.BASE_URL}zacast-logo.png`}
-                            alt="ZACAST Logo"
-                            className="w-28 h-28 object-contain opacity-30 mb-4"
-                          />
-                          <h3 className="text-lg font-bold text-[#0B2348] dark:text-white">ZACAST CS CONNECT</h3>
-                          <p className="mt-1 text-xs text-slate-500 max-w-xs">
-                            Select a conversation on the left, ask ZACAST AI, or tap New to message any ND 2 Computer Science member.
-                          </p>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ) : activeTab === 'groups' ? (
-                  <GroupsPanel
-                    currentUser={profile}
-                    globalRole={globalRole}
-                    allProfiles={allProfiles}
-                    conversations={conversations}
-                    initialSelectedGroupId={selectedGroupId}
-                    onOpenGroupChat={(convId) => {
-                      setSelectedGroupId(null);
-                      setActiveTab('chats');
-                      setSelectedConvId(convId);
-                    }}
-                    onRefresh={() => void loadConversations(profile.id)}
-                  />
-                ) : activeTab === 'status' ? (
-                  <StatusPanel currentUser={profile} allProfiles={allProfiles} />
-                ) : activeTab === 'calls' ? (
-                  <CallsPanel
-                    currentUser={profile}
-                    allProfiles={allProfiles}
-                    onStartCall={(peer, type, cid) => void handleStartCall(peer, type, cid)}
-                  />
-                ) : activeTab === 'documents' ? (
-                  <DocumentsPanel currentUser={profile} globalRole={globalRole} isOnline={isOnline} />
-                ) : activeTab === 'notifications' ? (
-                  <NotificationsPanel
-                    currentUser={profile}
-                    notifications={notifications}
-                    onRefresh={() => void loadNotifications(profile.id)}
-                    onNavigateEntity={(n) => {
-                      if (n.entity_type === 'conversation' && n.entity_id) {
-                        setActiveTab('chats');
-                        setSelectedConvId(n.entity_id);
-                      } else if (n.entity_type === 'document') {
-                        setActiveTab('documents');
-                      }
-                    }}
-                  />
-                ) : activeTab === 'profile' ? (
-                  <ProfileSettingsPanel
-                    currentUser={profile}
-                    globalRole={globalRole}
-                    preferences={preferences}
-                    theme={theme}
-                    onToggleTheme={setTheme}
-                    onProfileUpdated={() => void loadUserContext(profile.id)}
-                    onLockNow={() => setIsAppLocked(true)}
-                    onAppLockChanged={() => syncAppLockFlag(profile.id)}
-                    onSignOut={() => void handleSignOut()}
-                  />
-                ) : activeTab === 'admin' && isAdmin ? (
-                  <AdminDashboard
-                    currentUser={profile}
-                    globalRole={globalRole}
-                    onRefreshProfiles={() => void loadUserContext(profile.id)}
-                  />
-                ) : null}
-              </motion.div>
-            </AnimatePresence>
-          )}
-        </main>
-      </div>
-
-      {/* Mobile Bottom Navigation Bar */}
-      <nav
-        className={`${
-          hideMobileChrome ? 'hidden' : 'grid lg:hidden'
-        } grid-cols-5 items-center h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 pb-safe shrink-0`}
-        aria-label="Main navigation"
-      >
-        {navItems.map((item) => {
-          const Icon = item.icon;
-          const active = activeTab === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                setActiveTab(item.id);
-                setSelectedConvId(null);
+          {/* Peer Profile Modal */}
+          {profileModalTarget && profile && (
+            <UserProfileModal
+              profile={profileModalTarget}
+              currentUserId={profile.id}
+              hasActiveStatus={activeStatusUserIds.has(profileModalTarget.id)}
+              isBlocked={blockedUserIds.has(profileModalTarget.id)}
+              onClose={() => setProfileModalTarget(null)}
+              onMessage={(t) => {
+                setProfileModalTarget(null);
+                void handleOpenDirectChatWithUser(t);
               }}
-              className={`relative h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold cursor-pointer transition-colors ${
-                active ? 'text-[#087A45] dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
-              }`}
-            >
-              {active && (
-                <motion.span
-                  layoutId="mobile-nav-pill"
-                  transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-                  className="absolute top-0 inset-x-3 h-[2.5px] rounded-b-full bg-[#087A45] dark:bg-emerald-400"
-                />
-              )}
-              <Icon className="w-5 h-5" />
-              <span>{item.label}</span>
-              {item.badge && item.badge > 0 ? (
-                <span className="absolute top-1.5 right-3 min-w-[16px] h-4 px-1 rounded-full bg-[#087A45] text-white text-[9px] font-bold flex items-center justify-center tabular-nums">
-                  {item.badge}
-                </span>
-              ) : null}
-            </button>
-          );
-        })}
-      </nav>
+              onCall={(t, callType) => {
+                setProfileModalTarget(null);
+                void handleStartCall(t, callType, null);
+              }}
+              onBlockChanged={() => void loadBlockedUsers(profile.id)}
+            />
+          )}
 
-      {/* Active WebRTC Call Overlay */}
-      {activeCall && profile && (
-        <CallOverlay
-          session={activeCall}
-          currentUser={profile}
-          onClose={() => setActiveCall(null)}
-        />
-      )}
-    </div>
+          {/* Active WebRTC Call Overlay */}
+          {activeCall && profile && (
+            <CallOverlay
+              session={activeCall}
+              currentUser={profile}
+              soundEnabled={preferences?.sound_enabled ?? true}
+              vibrationEnabled={preferences?.vibration_enabled ?? true}
+              onViewProfile={(peer) => setProfileModalTarget(peer)}
+              onCallLogged={() => void loadConversations(profile.id)}
+              onClose={() => setActiveCall(null)}
+            />
+          )}
+        </div>
       ) : null}
     </MotionConfig>
   );

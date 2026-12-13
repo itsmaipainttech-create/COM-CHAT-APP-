@@ -4,7 +4,9 @@ import {
   Camera,
   Check,
   Copy,
+  Globe,
   KeyRound,
+  Lock,
   LogOut,
   Plus,
   Search,
@@ -17,6 +19,8 @@ import {
   X,
 } from 'lucide-react';
 import { getRoleDisplayLabel, supabase } from '../lib/supabase';
+import { formatDisplayAdmission } from '../data/nd2StudentsRoster';
+import { extractSupabaseErrorMessage, validateGroupForm } from '../lib/validation';
 import { compressImageForFastUpload } from '../lib/mediaSpeed';
 import type {
   AppRole,
@@ -33,7 +37,9 @@ interface GroupsPanelProps {
   allProfiles: Profile[];
   conversations: ConversationSummary[];
   initialSelectedGroupId?: string | null;
+  activeStatusUserIds?: Set<string>;
   onOpenGroupChat: (conversationId: string) => void;
+  onViewProfile?: (profile: Profile) => void;
   onRefresh: () => void;
 }
 
@@ -51,7 +57,9 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
   allProfiles,
   conversations,
   initialSelectedGroupId,
+  activeStatusUserIds,
   onOpenGroupChat,
+  onViewProfile,
   onRefresh,
 }) => {
   const [groups, setGroups] = useState<GroupInfo[]>([]);
@@ -67,12 +75,14 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
   const [newDesc, setNewDesc] = useState('');
   const [newAnnouncementOnly, setNewAnnouncementOnly] = useState(false);
   const [newApprovalRequired, setNewApprovalRequired] = useState(false);
+  const [newIsPrivate, setNewIsPrivate] = useState(false);
   const [addMemberId, setAddMemberId] = useState('');
   const [feedback, setFeedback] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [newAvatarFile, setNewAvatarFile] = useState<File | null>(null);
   const [newAvatarPreview, setNewAvatarPreview] = useState<string | null>(null);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [joiningGroupId, setJoiningGroupId] = useState<string | null>(null);
 
   const isGlobalAdmin = globalRole === 'super_admin' || globalRole === 'admin';
 
@@ -189,8 +199,15 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
 
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isGlobalAdmin || !newName.trim()) return;
+    if (!isGlobalAdmin) return;
     setFeedback(null);
+
+    const formErr = validateGroupForm({ name: newName, description: newDesc });
+    if (formErr) {
+      setFeedback(formErr);
+      return;
+    }
+
     try {
       let avatarUrl: string | null = null;
       if (newAvatarFile) {
@@ -209,20 +226,25 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
         .single();
       if (convErr || !conv) throw convErr || new Error('Failed to create conversation.');
 
-      const { data: grp, error: grpErr } = await supabase
-        .from('groups')
-        .insert({
-          conversation_id: conv.id,
-          name: newName.trim(),
-          description: newDesc.trim(),
-          avatar_url: avatarUrl,
-          created_by: currentUser.id,
-          is_announcement_group: newAnnouncementOnly,
-          join_approval_required: newApprovalRequired,
-        })
-        .select('*')
-        .single();
-      if (grpErr || !grp) throw grpErr || new Error('Failed to create group.');
+      const payload: Record<string, unknown> = {
+        conversation_id: conv.id,
+        name: newName.trim(),
+        description: newDesc.trim(),
+        avatar_url: avatarUrl,
+        created_by: currentUser.id,
+        is_announcement_group: newAnnouncementOnly,
+        join_approval_required: newApprovalRequired,
+        is_private: newIsPrivate,
+      };
+
+      let grpRes = await supabase.from('groups').insert(payload).select('*').single();
+      // Graceful fallback if migration 003 hasn't added is_private column yet
+      if (grpRes.error && /is_private/i.test(grpRes.error.message)) {
+        const { is_private: _ignored, ...legacyPayload } = payload;
+        grpRes = await supabase.from('groups').insert(legacyPayload).select('*').single();
+      }
+      if (grpRes.error || !grpRes.data) throw grpRes.error || new Error('Failed to create group.');
+      const grp = grpRes.data;
 
       await Promise.all([
         supabase.from('group_members').insert({
@@ -241,13 +263,43 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
       setCreateOpen(false);
       setNewName('');
       setNewDesc('');
+      setNewIsPrivate(false);
       if (newAvatarPreview) URL.revokeObjectURL(newAvatarPreview);
       setNewAvatarFile(null);
       setNewAvatarPreview(null);
       onRefresh();
       await loadGroups();
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Unable to create group.');
+      setFeedback(extractSupabaseErrorMessage(err, 'Unable to create group.'));
+    }
+  };
+
+  const handleJoinPublicGroup = async (group: GroupInfo) => {
+    setJoiningGroupId(group.id);
+    setFeedback(null);
+    try {
+      const { data, error } = await supabase.rpc('join_public_group', {
+        p_group_id: group.id,
+      });
+      if (error) throw error;
+      if (data && !data.ok) {
+        setFeedback(data.error || 'Could not join group.');
+        return;
+      }
+      if (data?.status === 'pending_approval') {
+        setFeedback('Join request sent to the group leader/admin.');
+      } else {
+        setFeedback(`Joined ${group.name}!`);
+      }
+      onRefresh();
+      await loadGroups();
+      if (data?.conversation_id && data?.status !== 'pending_approval') {
+        onOpenGroupChat(data.conversation_id as string);
+      }
+    } catch (err) {
+      setFeedback(extractSupabaseErrorMessage(err, 'Unable to join public group.'));
+    } finally {
+      setJoiningGroupId(null);
     }
   };
 
@@ -445,6 +497,8 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
             filteredGroups.map((g) => {
               const conv = conversations.find((c) => c.id === g.conversation_id);
               const roleText = getRoleDisplayLabel(globalRole, g.my_group_role);
+              const isMember = Boolean(g.my_group_role);
+              const isPrivate = Boolean(g.is_private);
               return (
                 <div
                   key={g.id}
@@ -458,32 +512,55 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          if (g.conversation_id) onOpenGroupChat(g.conversation_id);
+                          if (isMember && g.conversation_id) onOpenGroupChat(g.conversation_id);
                           else setSelectedGroup(g);
                         }}
                         className="text-sm font-bold text-[#0B2348] dark:text-white truncate hover:underline text-left cursor-pointer"
                       >
                         {g.name}
                       </button>
-                      {conv && conv.unread_count > 0 && (
-                        <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#087A45] text-white text-[11px] font-bold flex items-center justify-center tabular-nums">
-                          {conv.unread_count}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold inline-flex items-center gap-0.5 ${
+                            isPrivate
+                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                              : 'bg-emerald-50 text-[#087A45] dark:bg-emerald-950/50 dark:text-emerald-300'
+                          }`}
+                        >
+                          {isPrivate ? <Lock className="w-2.5 h-2.5" /> : <Globe className="w-2.5 h-2.5" />}
+                          {isPrivate ? 'Private' : 'Public'}
                         </span>
-                      )}
+                        {conv && conv.unread_count > 0 && (
+                          <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#087A45] text-white text-[11px] font-bold flex items-center justify-center tabular-nums">
+                            {conv.unread_count}
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
                       {g.my_group_role === 'leader' || isGlobalAdmin ? `${roleText} · ` : ''}
                       {g.is_announcement_group ? 'Announcements only' : g.description || 'Department group'}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedGroup(g)}
-                    aria-label={`Manage ${g.name}`}
-                    className="p-2 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
-                  >
-                    <Settings className="w-4 h-4" />
-                  </button>
+                  {!isMember && !isPrivate ? (
+                    <button
+                      type="button"
+                      disabled={joiningGroupId === g.id}
+                      onClick={() => void handleJoinPublicGroup(g)}
+                      className="min-h-[34px] px-3 rounded-lg bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-60"
+                    >
+                      {joiningGroupId === g.id ? 'Joining...' : 'Join'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedGroup(g)}
+                      aria-label={`Manage ${g.name}`}
+                      className="p-2 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer shrink-0"
+                    >
+                      <Settings className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
               );
             })
@@ -596,7 +673,34 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                 <h4 className="text-sm font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
                   <Shield className="w-4 h-4 text-[#087A45]" /> Group Leadership Settings
                 </h4>
-                <div className="flex flex-wrap gap-4 text-xs">
+                <div className="flex flex-col gap-2.5 text-xs">
+                  {isGlobalAdmin && (
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(selectedGroup.is_private)}
+                        onChange={async (e) => {
+                          const val = e.target.checked;
+                          const { error } = await supabase
+                            .from('groups')
+                            .update({ is_private: val })
+                            .eq('id', selectedGroup.id);
+                          if (error) {
+                            setFeedback(extractSupabaseErrorMessage(error, 'Run migration 003 to enable private group controls.'));
+                            return;
+                          }
+                          setSelectedGroup({ ...selectedGroup, is_private: val });
+                          setFeedback(
+                            val
+                              ? 'Group is now Private — only selected members & Admins can access it.'
+                              : 'Group is now Public — any student can discover and join it.'
+                          );
+                          void loadGroups();
+                        }}
+                      />
+                      <span>Private Group (visible only to selected members &amp; Admins)</span>
+                    </label>
+                  )}
                   <label className="flex items-center gap-2 cursor-pointer">
                     <input
                       type="checkbox"
@@ -699,24 +803,31 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
                 {members.map((m) => (
                   <div key={m.id} className="px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5">
-                    <div className="flex items-center gap-3 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (m.profile && onViewProfile) onViewProfile(m.profile);
+                      }}
+                      className="flex items-center gap-3 min-w-0 text-left cursor-pointer hover:opacity-85"
+                    >
                       <Avatar
                         src={m.profile?.avatar_url}
                         name={m.profile?.full_name || 'Member'}
                         size="sm"
+                        hasActiveStatus={Boolean(m.profile?.id && activeStatusUserIds?.has(m.profile.id))}
                       />
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-[#0B2348] dark:text-white truncate">
                           {m.profile?.full_name || 'Student'}
                         </p>
                         <p className="text-[11px] text-slate-500 font-mono truncate">
-                          {m.profile?.admission_number} ·{' '}
+                          {formatDisplayAdmission(m.profile?.admission_number)} ·{' '}
                           <span className={m.group_role === 'leader' ? 'text-[#087A45] font-semibold' : ''}>
                             {m.group_role === 'leader' ? 'Group Leader' : 'Member'}
                           </span>
                         </p>
                       </div>
-                    </div>
+                    </button>
                     {canManageSelected && m.user_id !== currentUser.id && (
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
@@ -839,7 +950,15 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                 className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
               />
             </div>
-            <label className="flex items-center gap-2 text-xs">
+            <label className="flex items-center gap-2 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={newIsPrivate}
+                onChange={(e) => setNewIsPrivate(e.target.checked)}
+              />
+              <span>Private Group (only selected users &amp; Admin — unchecked means Public)</span>
+            </label>
+            <label className="flex items-center gap-2 text-xs cursor-pointer">
               <input
                 type="checkbox"
                 checked={newAnnouncementOnly}
@@ -847,13 +966,13 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
               />
               Announcement-only (only Group Leaders &amp; Admins can post)
             </label>
-            <label className="flex items-center gap-2 text-xs">
+            <label className="flex items-center gap-2 text-xs cursor-pointer">
               <input
                 type="checkbox"
                 checked={newApprovalRequired}
                 onChange={(e) => setNewApprovalRequired(e.target.checked)}
               />
-              Require approval when joining with invite code
+              Require approval when joining
             </label>
             <div className="flex justify-end gap-2 pt-2">
               <button

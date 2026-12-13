@@ -1,13 +1,36 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
-import { Eye, EyeOff, Lock, Phone, User, GraduationCap, Mail, ArrowLeft, AlertCircle, CheckCircle2 } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  GraduationCap,
+  KeyRound,
+  Lock,
+  Mail,
+  MessageCircle,
+  Phone,
+  Sparkles,
+  User,
+} from 'lucide-react';
 import {
   admissionToAuthEmail,
+  nameToFallbackAuthEmail,
   normalizeAdmissionNumber,
   resolveLoginIdentity,
   supabase,
   validateRegistrationFields,
 } from '../lib/supabase';
+import {
+  extractSupabaseErrorMessage,
+  validateEmailInput,
+  validatePasswordInput,
+  validatePhoneInput,
+} from '../lib/validation';
+import { findRosterStudentByAdmission } from '../data/nd2StudentsRoster';
+import { Avatar } from './Avatar';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface AuthScreenProps {
@@ -15,6 +38,14 @@ interface AuthScreenProps {
 }
 
 type AuthMode = 'login' | 'register' | 'recovery';
+type RecoveryChannel = 'email' | 'whatsapp';
+
+interface DetectedRosterInfo {
+  serialNumber: number;
+  fullName: string;
+  admissionNumber: string;
+  avatarUrl: string | null;
+}
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
   const [mode, setMode] = useState<AuthMode>('login');
@@ -35,17 +66,84 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
   const [programmeLevel, setProgrammeLevel] = useState('ND 2');
   const [registerPassword, setRegisterPassword] = useState('');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [detectedRoster, setDetectedRoster] = useState<DetectedRosterInfo | null>(null);
 
-  // Recovery field
-  const [recoveryIdentifier, setRecoveryIdentifier] = useState('');
+  // Recovery fields (Gmail OTP & WhatsApp OTP)
+  const [recoveryChannel, setRecoveryChannel] = useState<RecoveryChannel>('email');
+  const [recoveryEmailInput, setRecoveryEmailInput] = useState('');
+  const [recoveryPhoneInput, setRecoveryPhoneInput] = useState('');
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpCode, setOtpCode] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [waNotConfigured, setWaNotConfigured] = useState(false);
+
+  // Live admission number auto-detection (local 215 PDF roster + DB student_roster avatar)
+  useEffect(() => {
+    const trimmed = admissionNumber.trim();
+    if (!trimmed) {
+      setDetectedRoster(null);
+      return;
+    }
+
+    const localMatch = findRosterStudentByAdmission(trimmed);
+    if (localMatch) {
+      setDetectedRoster({
+        serialNumber: localMatch.serialNumber,
+        fullName: localMatch.fullName,
+        admissionNumber: localMatch.admissionNumber,
+        avatarUrl: null,
+      });
+      setFullName(localMatch.fullName);
+      setFieldErrors((prev) => {
+        const next = { ...prev };
+        delete next.fullName;
+        delete next.admissionNumber;
+        return next;
+      });
+    } else {
+      setDetectedRoster(null);
+    }
+
+    let cancelled = false;
+    const norm = normalizeAdmissionNumber(trimmed);
+    const timer = window.setTimeout(async () => {
+      try {
+        const { data } = await supabase
+          .from('student_roster')
+          .select('serial_number, full_name, admission_number, avatar_url')
+          .eq('admission_number_normalized', norm)
+          .maybeSingle();
+        if (!cancelled && data) {
+          setDetectedRoster({
+            serialNumber: data.serial_number,
+            fullName: data.full_name,
+            admissionNumber: data.admission_number,
+            avatarUrl: data.avatar_url || null,
+          });
+          setFullName(data.full_name);
+        }
+      } catch {
+        // Table student_roster may not exist before migration 003
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [admissionNumber]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setInfoMsg(null);
 
-    if (identifier.trim().length < 2 || loginPassword.length < 1) {
-      setErrorMsg('Enter your admission number or full name and your password.');
+    if (identifier.trim().length < 2) {
+      setErrorMsg('Enter your Admission Number or Full Name (at least 2 characters).');
+      return;
+    }
+    if (loginPassword.length < 1) {
+      setErrorMsg('Enter your password.');
       return;
     }
 
@@ -53,7 +151,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
     try {
       const resolved = await resolveLoginIdentity(identifier);
       if (!resolved.ok || !resolved.email) {
-        setErrorMsg(resolved.error || 'Could not resolve account.');
+        setErrorMsg(resolved.error || 'Could not find that account.');
         return;
       }
 
@@ -80,7 +178,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
         onSignedIn();
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Sign-in failed. Please try again.');
+      setErrorMsg(extractSupabaseErrorMessage(err, 'Sign-in failed. Please try again.'));
     } finally {
       setLoading(false);
     }
@@ -103,37 +201,51 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
 
     setLoading(true);
     try {
-      // Check duplicate admission number via secure RPC
-      const { data: available, error: availErr } = await supabase.rpc('is_admission_number_available', {
-        p_admission_number: admissionNumber,
-      });
-      if (availErr) {
-        setErrorMsg(
-          'Database setup is required before registering. Run migrations 001 and 002 in Supabase SQL Editor.'
-        );
-        return;
-      }
-      if (available === false) {
-        setFieldErrors({ admissionNumber: 'This admission number is already registered.' });
-        setErrorMsg('An account with this admission number already exists. Sign in instead.');
-        return;
+      const cleanAdm = admissionNumber.trim();
+      if (cleanAdm.length > 0) {
+        const { data: available, error: availErr } = await supabase.rpc('is_admission_number_available', {
+          p_admission_number: cleanAdm,
+        });
+        if (availErr) {
+          setErrorMsg(
+            'Database setup is required before registering. Run migrations in Supabase SQL Editor.'
+          );
+          return;
+        }
+        if (available === false) {
+          setFieldErrors({ admissionNumber: 'This admission number is already registered.' });
+          setErrorMsg('An account with this admission number already exists. Sign in instead.');
+          return;
+        }
       }
 
       const authEmail =
         recoveryEmail.trim().length > 0
           ? recoveryEmail.trim().toLowerCase()
-          : admissionToAuthEmail(admissionNumber);
+          : cleanAdm.length > 0
+            ? admissionToAuthEmail(cleanAdm)
+            : nameToFallbackAuthEmail(fullName);
+
+      const userMeta: Record<string, string | number> = {
+        full_name: fullName.trim(),
+        phone_number: phoneNumber.trim(),
+        programme_level: programmeLevel,
+      };
+      if (cleanAdm.length > 0) {
+        userMeta.admission_number = cleanAdm.toUpperCase();
+      }
+      if (detectedRoster?.serialNumber) {
+        userMeta.serial_number = detectedRoster.serialNumber;
+      }
+      if (detectedRoster?.avatarUrl) {
+        userMeta.avatar_url = detectedRoster.avatarUrl;
+      }
 
       const { data, error } = await supabase.auth.signUp({
         email: authEmail,
         password: registerPassword,
         options: {
-          data: {
-            full_name: fullName.trim(),
-            admission_number: admissionNumber.trim().toUpperCase(),
-            phone_number: phoneNumber.trim(),
-            programme_level: programmeLevel,
-          },
+          data: userMeta,
         },
       });
 
@@ -151,57 +263,184 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
       } else {
         setInfoMsg(
           recoveryEmail.trim()
-            ? 'Account created! Check your email to confirm your address, or sign in once verified.'
-            : 'Account created! You can now sign in with your admission number or full name.'
+            ? 'Account created! Check your Gmail/email to confirm your address, or sign in once verified.'
+            : 'Account created! You can now sign in with your full name or admission number.'
         );
         setMode('login');
-        setIdentifier(normalizeAdmissionNumber(admissionNumber).toUpperCase());
+        setIdentifier(cleanAdm.length > 0 ? normalizeAdmissionNumber(cleanAdm).toUpperCase() : fullName.trim());
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Registration failed.');
+      setErrorMsg(extractSupabaseErrorMessage(err, 'Registration failed.'));
     } finally {
       setLoading(false);
     }
   };
 
-  const handleRecovery = async (e: React.FormEvent) => {
+  const resetRecoveryState = (channel: RecoveryChannel) => {
+    setRecoveryChannel(channel);
+    setOtpSent(false);
+    setOtpCode('');
+    setNewPassword('');
+    setWaNotConfigured(false);
+    setErrorMsg(null);
+    setInfoMsg(null);
+  };
+
+  const handleSendEmailOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setInfoMsg(null);
-    if (recoveryIdentifier.trim().length < 2) {
-      setErrorMsg('Enter your admission number, full name, or recovery email.');
+
+    const emailErr = validateEmailInput(recoveryEmailInput, true);
+    if (emailErr) {
+      setErrorMsg(emailErr);
       return;
     }
 
     setLoading(true);
     try {
-      let emailToReset = recoveryIdentifier.trim();
-      if (!emailToReset.includes('@')) {
-        const resolved = await resolveLoginIdentity(emailToReset);
-        if (!resolved.ok || !resolved.email) {
-          setErrorMsg(resolved.error || 'No account found.');
-          return;
-        }
-        emailToReset = resolved.email;
-      }
-
-      if (emailToReset.endsWith('@students.zacast.edu.ng')) {
-        setInfoMsg(
-          'This account was registered without a personal recovery email. Please contact a Department Admin or Super Admin to reset your password.'
-        );
-        return;
-      }
-
-      const { error } = await supabase.auth.resetPasswordForEmail(emailToReset, {
-        redirectTo: window.location.origin,
+      const cleanEmail = recoveryEmailInput.trim().toLowerCase();
+      const { error } = await supabase.auth.signInWithOtp({
+        email: cleanEmail,
+        options: {
+          shouldCreateUser: false,
+        },
       });
       if (error) {
         setErrorMsg(error.message);
         return;
       }
-      setInfoMsg('Password reset instructions have been sent to your recovery email address.');
+      setOtpSent(true);
+      setInfoMsg(`A 6-digit OTP code has been sent to ${cleanEmail}. Check your inbox or spam folder.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Password recovery request failed.');
+      setErrorMsg(extractSupabaseErrorMessage(err, 'Could not send Gmail/Email OTP.'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyEmailOtpAndReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setInfoMsg(null);
+
+    const code = otpCode.trim();
+    if (!/^\d{6}$/.test(code)) {
+      setErrorMsg('Enter the exact 6-digit OTP code from your email.');
+      return;
+    }
+    const passErr = validatePasswordInput(newPassword);
+    if (passErr) {
+      setErrorMsg(passErr);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const cleanEmail = recoveryEmailInput.trim().toLowerCase();
+      const { data, error } = await supabase.auth.verifyOtp({
+        email: cleanEmail,
+        token: code,
+        type: 'email',
+      });
+      if (error || !data.session) {
+        setErrorMsg(error?.message || 'Invalid or expired OTP code.');
+        return;
+      }
+
+      const { error: updateErr } = await supabase.auth.updateUser({
+        password: newPassword,
+      });
+      if (updateErr) {
+        setErrorMsg(updateErr.message);
+        return;
+      }
+
+      setInfoMsg('Password reset complete! Signing you in...');
+      onSignedIn();
+    } catch (err) {
+      setErrorMsg(extractSupabaseErrorMessage(err, 'OTP verification failed.'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSendWhatsAppOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setInfoMsg(null);
+    setWaNotConfigured(false);
+
+    const phoneErr = validatePhoneInput(recoveryPhoneInput);
+    if (phoneErr) {
+      setErrorMsg(phoneErr);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const res = await fetch('/api/auth/whatsapp-otp/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: recoveryPhoneInput.trim() }),
+      });
+      const json = await res.json().catch(() => ({ ok: false, error: 'Server unreachable.' }));
+      if (!res.ok || !json.ok) {
+        if (json.configured === false) {
+          setWaNotConfigured(true);
+        }
+        setErrorMsg(json.error || 'Could not send WhatsApp OTP.');
+        return;
+      }
+      setOtpSent(true);
+      setInfoMsg(json.message || '6-digit OTP sent to your WhatsApp number.');
+    } catch {
+      setWaNotConfigured(true);
+      setErrorMsg('WhatsApp OTP service is unavailable right now. Use Gmail / Email OTP or contact Admin.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyWhatsAppOtpAndReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setInfoMsg(null);
+
+    const code = otpCode.trim();
+    if (!/^\d{6}$/.test(code)) {
+      setErrorMsg('Enter the exact 6-digit OTP sent to your WhatsApp.');
+      return;
+    }
+    const passErr = validatePasswordInput(newPassword);
+    if (passErr) {
+      setErrorMsg(passErr);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const res = await fetch('/api/auth/whatsapp-otp/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phone: recoveryPhoneInput.trim(),
+          code,
+          newPassword,
+        }),
+      });
+      const json = await res.json().catch(() => ({ ok: false, error: 'Verification failed.' }));
+      if (!res.ok || !json.ok) {
+        setErrorMsg(json.error || 'Invalid or expired OTP code.');
+        return;
+      }
+      setInfoMsg(json.message || 'Password updated! Sign in with your new password.');
+      setMode('login');
+      setOtpSent(false);
+      setOtpCode('');
+      setNewPassword('');
+    } catch (err) {
+      setErrorMsg(extractSupabaseErrorMessage(err, 'Failed to verify WhatsApp OTP.'));
     } finally {
       setLoading(false);
     }
@@ -226,17 +465,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
             Stay connected across your department.
           </h2>
           <p className="mt-4 text-sm text-slate-300 leading-relaxed">
-            Private messaging, ND 2 course groups, official department documents, status updates, and real-time voice/video communication in one platform.
+            Private messaging, ND 2 course groups, official department documents, 24h status updates, student directory, and real-time voice/video calls.
           </p>
 
           <div className="mt-8 grid grid-cols-2 gap-4 text-xs text-slate-200 border-t border-white/15 pt-6">
             <div>
-              <p className="font-semibold text-white">Real-time Sync</p>
-              <p className="mt-1 text-slate-300">Shared Android &amp; PWA workspace</p>
+              <p className="font-semibold text-white">215 ND 2 Roster</p>
+              <p className="mt-1 text-slate-300">Auto-detects name &amp; S/N from admission no.</p>
             </div>
             <div>
               <p className="font-semibold text-white">Department Docs</p>
-              <p className="mt-1 text-slate-300">Verified lecture notes &amp; notices</p>
+              <p className="mt-1 text-slate-300">Verified lecture notes &amp; official APK</p>
             </div>
           </div>
         </div>
@@ -246,7 +485,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           <PWAInstallButton compact />
         </div>
 
-        {/* Subtle watermark emblem */}
         <img
           src={`${import.meta.env.BASE_URL}zacast-logo.png`}
           alt=""
@@ -256,7 +494,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
       </div>
 
       {/* Right Auth Form Column */}
-      <div className="flex-1 flex flex-col justify-between p-4 sm:p-8 lg:p-12">
+      <div className="flex-1 flex flex-col justify-between p-4 sm:p-8 lg:p-12 overflow-y-auto">
         <div className="flex items-center justify-between lg:justify-end">
           <div className="flex items-center gap-3 lg:hidden">
             <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-10 h-10 object-contain" />
@@ -274,28 +512,28 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           initial={{ opacity: 0, y: 14, scale: 0.985 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-          className="w-full max-w-md mx-auto my-8 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm"
+          className="w-full max-w-md mx-auto my-6 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm"
         >
           {/* Header */}
-          <div className="text-center mb-6">
-            <div className="w-16 h-16 mx-auto mb-3 hidden lg:flex items-center justify-center">
+          <div className="text-center mb-5">
+            <div className="w-14 h-14 mx-auto mb-3 hidden lg:flex items-center justify-center">
               <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-full h-full object-contain" />
             </div>
             <h2 className="text-xl font-bold text-[#0B2348] dark:text-white">
               {mode === 'login' && 'Sign in to your account'}
               {mode === 'register' && 'Create student account'}
-              {mode === 'recovery' && 'Account recovery'}
+              {mode === 'recovery' && 'Reset password with OTP'}
             </h2>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               {mode === 'login' && 'Use your Admission Number or Full Name with your password'}
-              {mode === 'register' && 'Register with your official ZACAST ND 2 details'}
-              {mode === 'recovery' && 'Recover access using your registered recovery email'}
+              {mode === 'register' && 'Enter your Admission Number to auto-fill, or sign up with your name'}
+              {mode === 'recovery' && 'Receive a 6-digit OTP via Gmail or WhatsApp number'}
             </p>
           </div>
 
           {/* Mode Tabs */}
           {mode !== 'recovery' && (
-            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl mb-6">
+            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl mb-5">
               <button
                 type="button"
                 onClick={() => {
@@ -354,8 +592,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
                     type="text"
                     value={identifier}
                     onChange={(e) => setIdentifier(e.target.value)}
-                    placeholder="e.g. ND2/CS/24/001 or Usman Abubakar"
+                    placeholder="e.g. 36201 or USMAN ABUBAKAR"
                     required
+                    minLength={2}
                     autoComplete="username"
                     className="w-full min-h-[44px] pl-10 pr-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
                   />
@@ -393,10 +632,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
                   type="button"
                   onClick={() => {
                     setMode('recovery');
-                    setErrorMsg(null);
-                    setInfoMsg(null);
+                    resetRecoveryState('email');
                   }}
-                  className="text-xs font-medium text-[#087A45] hover:underline cursor-pointer"
+                  className="text-xs font-semibold text-[#087A45] hover:underline cursor-pointer"
                 >
                   Forgot password?
                 </button>
@@ -414,7 +652,55 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
 
           {/* REGISTER FORM */}
           {mode === 'register' && (
-            <form onSubmit={handleRegister} className="space-y-3.5">
+            <form onSubmit={handleRegister} noValidate className="space-y-3.5">
+              {/* Admission Number First so Auto-Detect Fills Full Name & Photo Immediately */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Admission Number <span className="font-normal text-slate-400">(Optional)</span>
+                </label>
+                <div className="relative">
+                  <GraduationCap className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={admissionNumber}
+                    onChange={(e) => {
+                      setAdmissionNumber(e.target.value);
+                      if (fieldErrors.admissionNumber) {
+                        setFieldErrors((p) => ({ ...p, admissionNumber: '' }));
+                      }
+                    }}
+                    placeholder="e.g. 36201 (leave blank if you don't have one)"
+                    className="w-full min-h-[44px] pl-10 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+                  />
+                </div>
+                {fieldErrors.admissionNumber && (
+                  <p className="mt-1 text-[11px] text-red-600">{fieldErrors.admissionNumber}</p>
+                )}
+              </div>
+
+              {/* Detected ND 2 Student Banner */}
+              {detectedRoster && (
+                <div className="rounded-xl bg-[#E6F4EC] dark:bg-emerald-950/50 border border-[#087A45]/30 p-3 flex items-center gap-3">
+                  <Avatar
+                    src={detectedRoster.avatarUrl}
+                    name={detectedRoster.fullName}
+                    size="md"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#087A45]">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Detected ND 2 Student · S/N #{detectedRoster.serialNumber}</span>
+                    </div>
+                    <p className="text-xs font-extrabold text-[#0B2348] dark:text-white truncate mt-0.5">
+                      {detectedRoster.fullName}
+                    </p>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 font-mono">
+                      Admission No: {detectedRoster.admissionNumber}
+                    </p>
+                  </div>
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Full Name *
@@ -424,46 +710,38 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
                   <input
                     type="text"
                     value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    placeholder="e.g. Aisha Bala"
+                    onChange={(e) => {
+                      setFullName(e.target.value);
+                      if (fieldErrors.fullName) {
+                        setFieldErrors((p) => ({ ...p, fullName: '' }));
+                      }
+                    }}
+                    placeholder="Auto-filled from admission no. or enter your name"
                     required
+                    minLength={3}
+                    maxLength={80}
                     className="w-full min-h-[44px] pl-10 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
                   />
                 </div>
                 {fieldErrors.fullName && <p className="mt-1 text-[11px] text-red-600">{fieldErrors.fullName}</p>}
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Unique Admission Number *
-                </label>
-                <div className="relative">
-                  <GraduationCap className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={admissionNumber}
-                    onChange={(e) => setAdmissionNumber(e.target.value)}
-                    placeholder="e.g. ND2/CS/24/015"
-                    required
-                    className="w-full min-h-[44px] pl-10 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
-                  />
-                </div>
-                {fieldErrors.admissionNumber && (
-                  <p className="mt-1 text-[11px] text-red-600">{fieldErrors.admissionNumber}</p>
-                )}
-              </div>
-
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Phone Number *
+                    WhatsApp / Phone *
                   </label>
                   <div className="relative">
                     <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                     <input
                       type="tel"
                       value={phoneNumber}
-                      onChange={(e) => setPhoneNumber(e.target.value)}
+                      onChange={(e) => {
+                        setPhoneNumber(e.target.value);
+                        if (fieldErrors.phoneNumber) {
+                          setFieldErrors((p) => ({ ...p, phoneNumber: '' }));
+                        }
+                      }}
                       placeholder="08012345678"
                       required
                       className="w-full min-h-[44px] pl-10 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
@@ -492,15 +770,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Recovery Email (optional, recommended for reset)
+                  Gmail / Recovery Email <span className="font-normal text-slate-400">(for OTP reset)</span>
                 </label>
                 <div className="relative">
                   <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
                     type="email"
                     value={recoveryEmail}
-                    onChange={(e) => setRecoveryEmail(e.target.value)}
-                    placeholder="student@example.com"
+                    onChange={(e) => {
+                      setRecoveryEmail(e.target.value);
+                      if (fieldErrors.email) {
+                        setFieldErrors((p) => ({ ...p, email: '' }));
+                      }
+                    }}
+                    placeholder="yourname@gmail.com"
                     className="w-full min-h-[44px] pl-10 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
                   />
                 </div>
@@ -509,14 +792,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Password * (min 8 characters)
+                  Password * <span className="font-normal text-slate-400">(min 8 chars)</span>
                 </label>
                 <div className="relative">
                   <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
                     type={showPassword ? 'text' : 'password'}
                     value={registerPassword}
-                    onChange={(e) => setRegisterPassword(e.target.value)}
+                    onChange={(e) => {
+                      setRegisterPassword(e.target.value);
+                      if (fieldErrors.password) {
+                        setFieldErrors((p) => ({ ...p, password: '' }));
+                      }
+                    }}
                     placeholder="Create a strong password"
                     required
                     minLength={8}
@@ -544,30 +832,201 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
             </form>
           )}
 
-          {/* RECOVERY FORM */}
+          {/* RECOVERY FORM: Gmail OTP & WhatsApp OTP */}
           {mode === 'recovery' && (
-            <form onSubmit={handleRecovery} className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                  Admission Number, Full Name, or Email
-                </label>
-                <input
-                  type="text"
-                  value={recoveryIdentifier}
-                  onChange={(e) => setRecoveryIdentifier(e.target.value)}
-                  placeholder="Enter your admission number or email"
-                  required
-                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
-                />
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => resetRecoveryState('email')}
+                  className={`min-h-[38px] rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                    recoveryChannel === 'email'
+                      ? 'bg-white dark:bg-slate-900 text-[#0B2348] dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  <Mail className="w-3.5 h-3.5" /> Gmail / Email OTP
+                </button>
+                <button
+                  type="button"
+                  onClick={() => resetRecoveryState('whatsapp')}
+                  className={`min-h-[38px] rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                    recoveryChannel === 'whatsapp'
+                      ? 'bg-white dark:bg-slate-900 text-[#0B2348] dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  <MessageCircle className="w-3.5 h-3.5" /> WhatsApp OTP
+                </button>
               </div>
 
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full min-h-[46px] rounded-xl bg-[#0B2348] hover:bg-[#14376d] disabled:opacity-60 text-white font-semibold text-sm transition-colors cursor-pointer"
-              >
-                {loading ? 'Sending reset...' : 'Send Recovery Instructions'}
-              </button>
+              {recoveryChannel === 'email' && !otpSent && (
+                <form onSubmit={handleSendEmailOtp} className="space-y-3.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                      Registered Gmail / Email Address *
+                    </label>
+                    <div className="relative">
+                      <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="email"
+                        value={recoveryEmailInput}
+                        onChange={(e) => setRecoveryEmailInput(e.target.value)}
+                        placeholder="yourname@gmail.com"
+                        required
+                        className="w-full min-h-[44px] pl-10 pr-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full min-h-[46px] rounded-xl bg-[#0B2348] hover:bg-[#14376d] disabled:opacity-60 text-white font-semibold text-sm transition-colors cursor-pointer"
+                  >
+                    {loading ? 'Sending 6-digit OTP...' : 'Send 6-Digit Gmail OTP'}
+                  </button>
+                </form>
+              )}
+
+              {recoveryChannel === 'email' && otpSent && (
+                <form onSubmit={handleVerifyEmailOtpAndReset} className="space-y-3.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      6-Digit Email OTP Code *
+                    </label>
+                    <div className="relative">
+                      <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={otpCode}
+                        onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
+                        placeholder="123456"
+                        required
+                        className="w-full min-h-[44px] pl-10 pr-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-base font-mono tracking-[0.25em] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      New Password * (min 8 characters)
+                    </label>
+                    <input
+                      type="password"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="Enter new password"
+                      required
+                      minLength={8}
+                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full min-h-[46px] rounded-xl bg-[#087A45] hover:bg-[#066337] disabled:opacity-60 text-white font-semibold text-sm cursor-pointer"
+                  >
+                    {loading ? 'Verifying OTP...' : 'Verify OTP & Update Password'}
+                  </button>
+                </form>
+              )}
+
+              {recoveryChannel === 'whatsapp' && !otpSent && (
+                <form onSubmit={handleSendWhatsAppOtp} className="space-y-3.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                      Registered WhatsApp Number *
+                    </label>
+                    <div className="relative">
+                      <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="tel"
+                        value={recoveryPhoneInput}
+                        onChange={(e) => setRecoveryPhoneInput(e.target.value)}
+                        placeholder="08012345678 or 2348012345678"
+                        required
+                        className="w-full min-h-[44px] pl-10 pr-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full min-h-[46px] rounded-xl bg-[#087A45] hover:bg-[#066337] disabled:opacity-60 text-white font-semibold text-sm cursor-pointer"
+                  >
+                    {loading ? 'Sending WhatsApp OTP...' : 'Send 6-Digit WhatsApp OTP'}
+                  </button>
+
+                  {waNotConfigured && (
+                    <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 p-3 space-y-2 text-xs text-amber-900 dark:text-amber-200">
+                      <p>
+                        Automated WhatsApp OTP requires server WhatsApp API credentials. You can reset immediately with <strong>Gmail / Email OTP</strong> or message the Department Admin on WhatsApp:
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        <a
+                          href={`https://wa.me/2349133584293?text=${encodeURIComponent(
+                            `Assalamu Alaikum Admin, please assist me with password recovery for my ZACAST CS CONNECT number ${recoveryPhoneInput || ''}.`
+                          )}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-3 py-1.5 rounded-lg bg-[#087A45] text-white font-semibold inline-flex items-center gap-1"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" /> Message Admin on WhatsApp
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => resetRecoveryState('email')}
+                          className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-amber-300 font-semibold cursor-pointer"
+                        >
+                          Use Gmail OTP
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </form>
+              )}
+
+              {recoveryChannel === 'whatsapp' && otpSent && (
+                <form onSubmit={handleVerifyWhatsAppOtpAndReset} className="space-y-3.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      6-Digit WhatsApp OTP Code *
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={otpCode}
+                      onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
+                      placeholder="123456"
+                      required
+                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-base font-mono tracking-[0.25em] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      New Password * (min 8 characters)
+                    </label>
+                    <input
+                      type="password"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="Enter new password"
+                      required
+                      minLength={8}
+                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full min-h-[46px] rounded-xl bg-[#087A45] hover:bg-[#066337] disabled:opacity-60 text-white font-semibold text-sm cursor-pointer"
+                  >
+                    {loading ? 'Updating password...' : 'Verify OTP & Reset Password'}
+                  </button>
+                </form>
+              )}
 
               <button
                 type="button"
@@ -581,7 +1040,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
                 <ArrowLeft className="w-4 h-4" />
                 Back to Sign In
               </button>
-            </form>
+            </div>
           )}
         </motion.div>
 
