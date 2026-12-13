@@ -1,13 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  AudioLines,
   Check,
   Copy,
   Languages,
   RefreshCw,
   Send,
   Sparkles,
+  Square,
   Trash2,
+  Volume2,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import {
@@ -19,6 +22,12 @@ import {
   type AIMode,
   type AITargetLanguage,
 } from '../lib/aiAssistant';
+import {
+  playZacastSpeech,
+  stopZacastSpeech,
+  type AIVoicePreset,
+} from '../lib/aiVoiceClient';
+import { AIVoiceOverlay } from './AIVoiceOverlay';
 import { FormattedMessageText } from '../lib/textFormatter';
 import { formatTimeShort } from '../lib/supabase';
 import type { Profile } from '../types/database';
@@ -88,12 +97,17 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   const [targetLang, setTargetLang] = useState<AITargetLanguage>('Auto');
   const [thinking, setThinking] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voicePreset, setVoicePreset] = useState<AIVoicePreset>('Kore');
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     setMessages(loadAIChatHistory(currentUser.id));
   }, [currentUser.id]);
+
+  useEffect(() => () => stopZacastSpeech(), []);
 
   useEffect(() => {
     saveAIChatHistory(currentUser.id, messages);
@@ -181,8 +195,45 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   };
 
   const handleClear = () => {
+    stopZacastSpeech();
+    setSpeakingMsgId(null);
     clearAIChatHistory(currentUser.id);
     setMessages([]);
+  };
+
+  const handleToggleListen = async (msgId: string, text: string) => {
+    if (speakingMsgId === msgId) {
+      stopZacastSpeech();
+      setSpeakingMsgId(null);
+      return;
+    }
+    setSpeakingMsgId(msgId);
+    try {
+      await playZacastSpeech(text, voicePreset);
+    } catch {
+      // Ignore playback failure
+    } finally {
+      setSpeakingMsgId((prev) => (prev === msgId ? null : prev));
+    }
+  };
+
+  const handleVoiceTurnComplete = (userText: string, aiText: string) => {
+    const now = new Date().toISOString();
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: crypto.randomUUID(),
+        role: 'user',
+        text: userText,
+        createdAt: now,
+      },
+      {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        text: aiText,
+        createdAt: now,
+      },
+    ]);
   };
 
   const activeModeKey =
@@ -216,18 +267,35 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
           </div>
         </div>
 
-        {messages.length > 0 && (
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            onClick={handleClear}
-            title="Clear AI chat"
-            aria-label="Clear AI chat"
-            className="min-h-[36px] px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+            onClick={() => {
+              stopZacastSpeech();
+              setSpeakingMsgId(null);
+              setVoiceOpen(true);
+            }}
+            title="Start ZACAST AI voice chat"
+            aria-label="Start ZACAST AI voice chat"
+            className="min-h-[36px] px-2.5 rounded-xl bg-[#00A884] hover:bg-[#029474] text-[#07111A] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer shadow-xs"
           >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Clear</span>
+            <AudioLines className="w-3.5 h-3.5" />
+            <span>Voice</span>
           </button>
-        )}
+
+          {messages.length > 0 && (
+            <button
+              type="button"
+              onClick={handleClear}
+              title="Clear AI chat"
+              aria-label="Clear AI chat"
+              className="min-h-[36px] px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Clear</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Mode & Translation Target Bar */}
@@ -334,21 +402,39 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
 
                   <div className="flex items-center justify-between gap-3 mt-1.5">
                     {!isMine && !msg.error ? (
-                      <button
-                        type="button"
-                        onClick={() => void handleCopy(msg.id, msg.text)}
-                        className="text-[10px] font-semibold text-slate-500 hover:text-[#087A45] inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        {copiedId === msg.id ? (
-                          <>
-                            <Check className="w-3 h-3 text-[#087A45]" /> Copied
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3 h-3" /> Copy
-                          </>
-                        )}
-                      </button>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(msg.id, msg.text)}
+                          className="text-[10px] font-semibold text-slate-500 hover:text-[#087A45] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          {copiedId === msg.id ? (
+                            <>
+                              <Check className="w-3 h-3 text-[#087A45]" /> Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" /> Copy
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleListen(msg.id, msg.text)}
+                          aria-label={speakingMsgId === msg.id ? 'Stop reading aloud' : 'Listen to reply'}
+                          className="text-[10px] font-semibold text-slate-500 hover:text-[#087A45] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          {speakingMsgId === msg.id ? (
+                            <>
+                              <Square className="w-2.5 h-2.5 text-emerald-500 fill-current" /> Stop
+                            </>
+                          ) : (
+                            <>
+                              <Volume2 className="w-3 h-3" /> Listen
+                            </>
+                          )}
+                        </button>
+                      </div>
                     ) : msg.error ? (
                       <button
                         type="button"
@@ -423,6 +509,22 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         </div>
 
         <button
+          type="button"
+          onClick={() => {
+            stopZacastSpeech();
+            setSpeakingMsgId(null);
+            setVoiceOpen(true);
+          }}
+          title="Open Gemini-style voice chat"
+          aria-label="Open ZACAST AI voice chat"
+          className="w-11 h-11 rounded-full zacast-ai-ring p-[2px] flex items-center justify-center shrink-0 cursor-pointer shadow-xs transition-transform active:scale-95"
+        >
+          <span className="w-full h-full rounded-full bg-[#0B2348] flex items-center justify-center text-emerald-300">
+            <AudioLines className="w-4 h-4" />
+          </span>
+        </button>
+
+        <button
           type="submit"
           disabled={thinking || !draft.trim()}
           aria-label="Send to ZACAST AI"
@@ -431,6 +533,16 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
           <Send className="w-4 h-4" />
         </button>
       </form>
+
+      {voiceOpen && (
+        <AIVoiceOverlay
+          history={messages}
+          selectedVoice={voicePreset}
+          onChangeVoice={setVoicePreset}
+          onTurnComplete={handleVoiceTurnComplete}
+          onClose={() => setVoiceOpen(false)}
+        />
+      )}
     </div>
   );
 };

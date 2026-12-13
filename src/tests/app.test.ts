@@ -19,6 +19,11 @@ import {
 } from '../lib/fontPreferences';
 import { askZacastAI } from '../lib/aiAssistant';
 import {
+  decodeInt16Base64ToFloat32,
+  downsampleTo16kHz,
+  float32ToInt16Base64,
+} from '../lib/aiVoiceClient';
+import {
   enqueueOutgoingMessage,
   loadQueuedMessages,
   removeQueuedMessage,
@@ -499,6 +504,47 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
       expect(reply).toBe('Wa alaikumussalam!');
       expect(fetchSpy).toHaveBeenCalledTimes(2);
       fetchSpy.mockRestore();
+    });
+
+    it('encodes and decodes 16-bit PCM audio cleanly and launches ZACAST AI voice overlay', () => {
+      const sampleInput = new Float32Array([0, 0.5, -0.5, 0.25]);
+      const encoded = float32ToInt16Base64(sampleInput);
+      const decoded = decodeInt16Base64ToFloat32(encoded);
+      expect(decoded).toHaveLength(4);
+      expect(Math.abs(decoded[1] - 0.5)).toBeLessThan(0.001);
+      expect(Math.abs(decoded[2] + 0.5)).toBeLessThan(0.001);
+
+      const resampled = downsampleTo16kHz(new Float32Array(48), 48000);
+      expect(resampled).toHaveLength(16);
+
+      Element.prototype.scrollIntoView = vi.fn();
+      render(
+        React.createElement(AIChatPanel, {
+          currentUser: {
+            id: 'u-ai-voice-1',
+            full_name: 'Usman Abubakar',
+            admission_number: '36201',
+            serial_number: 41,
+            phone_number: '09133584293',
+            avatar_url: null,
+            about: '',
+            department: 'Computer Science',
+            programme_level: 'ND 2',
+            is_verified: true,
+            account_status: 'active',
+            is_online: true,
+            last_seen_at: null,
+            created_at: '2026-12-12T10:00:00Z',
+            updated_at: '2026-12-12T10:00:00Z',
+          },
+        })
+      );
+
+      const voiceBtn = screen.getByRole('button', { name: /start zacast ai voice chat/i });
+      fireEvent.click(voiceBtn);
+      expect(screen.getByRole('dialog', { name: /zacast ai voice chat/i })).toBeInTheDocument();
+      expect(screen.getByText('ZACAST AI Voice')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /close voice chat/i }));
     });
   });
 

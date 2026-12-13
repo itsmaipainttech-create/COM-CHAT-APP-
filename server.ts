@@ -5,7 +5,8 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, Modality, ThinkingLevel, type LiveServerMessage } from '@google/genai';
+import { WebSocketServer, WebSocket } from 'ws';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,6 +28,95 @@ function getGeminiClient(): GoogleGenAI | null {
     },
   });
 }
+
+let cachedLiveAi: GoogleGenAI | null = null;
+let cachedLiveKey = '';
+function getLiveGeminiClient(): GoogleGenAI | null {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (!key || key.startsWith('YOUR_')) return null;
+  if (!cachedLiveAi || cachedLiveKey !== key) {
+    cachedLiveKey = key;
+    cachedLiveAi = new GoogleGenAI({
+      apiKey: key,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedLiveAi;
+}
+
+const ALLOWED_AI_VOICES = new Set(['Kore', 'Zephyr', 'Puck', 'Fenrir', 'Charon']);
+function normalizeAiVoice(raw: unknown): string {
+  const candidate = String(raw ?? 'Kore').trim();
+  return ALLOWED_AI_VOICES.has(candidate) ? candidate : 'Kore';
+}
+
+function stripSpeechFormatting(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, ' code snippet ')
+    .replace(/[*_`~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 3500);
+}
+
+async function synthesizeZacastSpeech(
+  text: string,
+  voiceName: string
+): Promise<{ audioBase64: string; mimeType: string } | null> {
+  const liveAi = getLiveGeminiClient();
+  if (!liveAi) return null;
+
+  const cleanText = stripSpeechFormatting(text);
+  if (!cleanText) return null;
+
+  const validVoice = normalizeAiVoice(voiceName);
+  const candidateTtsModels = ['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'];
+
+  for (const ttsModel of candidateTtsModels) {
+    try {
+      const response = await liveAi.models.generateContent({
+        model: ttsModel,
+        contents: [{ role: 'user', parts: [{ text: cleanText }] }],
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: validVoice },
+            },
+          },
+        },
+      });
+      const parts = response.candidates?.[0]?.content?.parts ?? [];
+      for (const part of parts) {
+        if (part.inlineData?.data) {
+          return {
+            audioBase64: part.inlineData.data,
+            mimeType: part.inlineData.mimeType || 'audio/wav',
+          };
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes('NOT_FOUND') && !msg.includes('not found') && !msg.includes('404')) {
+        throw err;
+      }
+    }
+  }
+  return null;
+}
+
+const ZACAST_AI_BASE_INSTRUCTION = [
+  'You are ZACAST AI, an intelligent, friendly academic and communication assistant built into ZACAST CS CONNECT for Computer Science Department (ND 2) students and lecturers at Zamfara College of Arts, Science and Technology (ZACAST).',
+  'Capabilities:',
+  '- Answer questions clearly and concisely in English, Hausa, Arabic, French, or whatever language the user writes or speaks in.',
+  '- Translate text accurately between Hausa, English, Arabic, French, Yoruba, Igbo, and Nigerian Pidgin while preserving tone and meaning.',
+  '- Help ND 2 Computer Science students understand programming, algorithms, databases, networking, and assignments, and summarize lecture notes cleanly.',
+].join('\n');
 
 // Simple in-memory rate limiter for identity resolution, OTP, & AI chat
 const rateMap = new Map<string, { count: number; resetAt: number }>();
@@ -394,6 +484,179 @@ async function createServer() {
     }
   });
 
+  // Server-side ZACAST AI Text-to-Speech (gemini-3.8-flash-lite-tts)
+  app.options('/api/ai/tts', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.status(204).end();
+  });
+
+  app.post('/api/ai/tts', async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`ai-tts:${clientIp}`, 30, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many voice requests. Please wait a minute.' });
+      return;
+    }
+
+    const text = String(req.body?.text ?? '').trim();
+    const voiceName = normalizeAiVoice(req.body?.voiceName);
+    if (!text) {
+      res.status(400).json({ ok: false, error: 'Text is required for speech playback.' });
+      return;
+    }
+
+    try {
+      const audio = await synthesizeZacastSpeech(text, voiceName);
+      if (!audio) {
+        res.status(503).json({ ok: false, error: 'Voice synthesis is unavailable right now.' });
+        return;
+      }
+      res.json({ ok: true, audioBase64: audio.audioBase64, mimeType: audio.mimeType });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to generate ZACAST AI voice.';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // Server-side ZACAST AI Voice Turn (Transcribe -> Reply -> TTS)
+  app.options('/api/ai/voice-turn', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.status(204).end();
+  });
+
+  app.post('/api/ai/voice-turn', express.json({ limit: '15mb' }), async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`ai-voice:${clientIp}`, 25, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many voice turns. Please wait a minute.' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        ok: false,
+        error: 'GEMINI_API_KEY is not configured yet on the server.',
+      });
+      return;
+    }
+
+    const audioBase64 = String(req.body?.audioBase64 ?? '').trim();
+    const mimeType = String(req.body?.mimeType ?? 'audio/webm').trim();
+    const voiceName = normalizeAiVoice(req.body?.voiceName);
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+
+    if (!audioBase64) {
+      res.status(400).json({ ok: false, error: 'Audio recording is required.' });
+      return;
+    }
+
+    try {
+      let transcript = '';
+      const transcribeModels = ['gemini-3.5-transcribe', 'gemini-2.5-flash'];
+      for (const modelName of transcribeModels) {
+        try {
+          const transRes = await ai.models.generateContent({
+            model: modelName,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { inlineData: { mimeType, data: audioBase64 } },
+                  {
+                    text: 'Transcribe this speech accurately in its original language (Hausa, English, Arabic, French, or Nigerian Pidgin). Return only the spoken words.',
+                  },
+                ],
+              },
+            ],
+          });
+          transcript = (transRes.text || '').trim();
+          if (transcript) break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes('NOT_FOUND') && !msg.includes('not found') && !msg.includes('404')) {
+            throw err;
+          }
+        }
+      }
+
+      if (!transcript) {
+        res.status(422).json({ ok: false, error: 'Could not hear clear speech. Please try speaking again.' });
+        return;
+      }
+
+      const historyContents = rawHistory
+        .slice(-8)
+        .filter(
+          (item: { role?: unknown; text?: unknown }) =>
+            item &&
+            (item.role === 'user' || item.role === 'assistant') &&
+            typeof item.text === 'string' &&
+            item.text.trim().length > 0
+        )
+        .map((item: { role: 'user' | 'assistant'; text: string }) => ({
+          role: item.role === 'assistant' ? ('model' as const) : ('user' as const),
+          parts: [{ text: item.text.slice(0, 3000) }],
+        }));
+
+      const voiceSystemInstruction = `${ZACAST_AI_BASE_INSTRUCTION}\n- You are currently in a live voice conversation. Keep your spoken response warm, natural, helpful, and concise (2 to 5 sentences unless asked for detail), without markdown symbols.`;
+
+      let reply = '';
+      for (const modelName of ['gemini-4-hydrogen', 'gemini-2.5-flash']) {
+        try {
+          const chatRes = await ai.models.generateContent({
+            model: modelName,
+            contents: [...historyContents, { role: 'user', parts: [{ text: transcript }] }],
+            config: {
+              systemInstruction: voiceSystemInstruction,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
+          });
+          reply = (chatRes.text || '').trim();
+          if (reply) break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes('NOT_FOUND') && !msg.includes('not found') && !msg.includes('404')) {
+            throw err;
+          }
+        }
+      }
+
+      if (!reply) {
+        res.status(502).json({ ok: false, error: 'ZACAST AI could not generate a reply.' });
+        return;
+      }
+
+      let audioPayload: { audioBase64: string; mimeType: string } | null = null;
+      try {
+        audioPayload = await synthesizeZacastSpeech(reply, voiceName);
+      } catch {
+        // Non-fatal: client falls back to browser speech synthesis if TTS is rate-limited
+      }
+
+      res.json({
+        ok: true,
+        transcript,
+        reply,
+        audioBase64: audioPayload?.audioBase64 ?? null,
+        mimeType: audioPayload?.mimeType ?? null,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Voice turn failed.';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
   // Trusted server-side identity resolution (Admission Number OR Full Name -> Auth email handle)
   app.post('/api/auth/resolve-identity', async (req, res) => {
     const clientIp = req.ip || 'unknown';
@@ -582,6 +845,144 @@ export class ErrorOverlay extends HTMLElement {}
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  const liveWss = new WebSocketServer({ noServer: true });
+  httpServer.on('upgrade', (request, socket, head) => {
+    try {
+      const parsedUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      if (parsedUrl.pathname !== '/api/ai/live') {
+        return;
+      }
+      liveWss.handleUpgrade(request, socket, head, (ws) => {
+        liveWss.emit('connection', ws, request, parsedUrl);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  liveWss.on('connection', async (clientWs: WebSocket, _request: http.IncomingMessage, parsedUrl?: URL) => {
+    const liveAi = getLiveGeminiClient();
+    if (!liveAi) {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify({ type: 'error', message: 'GEMINI_API_KEY is not configured on the server.' }));
+      }
+      clientWs.close();
+      return;
+    }
+
+    const voiceName = normalizeAiVoice(parsedUrl?.searchParams.get('voice'));
+    let geminiSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let clientClosed = false;
+
+    const sendToClient = (payload: Record<string, unknown>) => {
+      if (!clientClosed && clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    try {
+      geminiSession = await liveAi.live.connect({
+        model: 'gemini-4-live',
+        config: {
+          responseModalities: [Modality.AUDIO],
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName },
+            },
+          },
+          systemInstruction: `${ZACAST_AI_BASE_INSTRUCTION}\n- You are speaking in a real-time Gemini-style voice conversation. Speak naturally, warmly, and concisely in whichever language the user speaks (Hausa, English, Arabic, French, or Pidgin).`,
+        },
+        callbacks: {
+          onopen: () => {
+            sendToClient({ type: 'ready', voiceName });
+          },
+          onmessage: (message: LiveServerMessage) => {
+            const content = message.serverContent;
+            if (content?.interrupted) {
+              sendToClient({ type: 'interrupted' });
+            }
+            if (content?.inputTranscription?.text) {
+              sendToClient({ type: 'inputTranscript', text: content.inputTranscription.text });
+            }
+            if (content?.outputTranscription?.text) {
+              sendToClient({ type: 'outputTranscript', text: content.outputTranscription.text });
+            }
+            for (const part of content?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                sendToClient({
+                  type: 'audio',
+                  data: part.inlineData.data,
+                  mimeType: part.inlineData.mimeType || 'audio/pcm;rate=24000',
+                });
+              }
+            }
+            if (content?.turnComplete) {
+              sendToClient({ type: 'turnComplete' });
+            }
+          },
+          onerror: (err: unknown) => {
+            const msg = err instanceof Error ? err.message : 'Gemini Live connection error.';
+            sendToClient({ type: 'error', message: msg });
+          },
+          onclose: () => {
+            sendToClient({ type: 'closed' });
+            if (!clientClosed && clientWs.readyState === WebSocket.OPEN) {
+              clientWs.close();
+            }
+          },
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not open Gemini Live voice session.';
+      sendToClient({ type: 'error', message: msg });
+      clientWs.close();
+      return;
+    }
+
+    clientWs.on('message', (raw) => {
+      if (!geminiSession) return;
+      try {
+        const msg = JSON.parse(raw.toString()) as {
+          type?: string;
+          data?: string;
+          audio?: string;
+          text?: string;
+        };
+        const audioData = msg.data || msg.audio;
+        if ((msg.type === 'audio' || (!msg.type && audioData)) && audioData) {
+          geminiSession.sendRealtimeInput({
+            audio: { data: audioData, mimeType: 'audio/pcm;rate=16000' },
+          });
+        } else if (msg.type === 'audioStreamEnd') {
+          geminiSession.sendRealtimeInput({ audioStreamEnd: true });
+        } else if (msg.type === 'text' && msg.text) {
+          geminiSession.sendClientContent({
+            turns: [{ role: 'user', parts: [{ text: msg.text }] }],
+            turnComplete: true,
+          });
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    });
+
+    const cleanupSession = () => {
+      if (clientClosed) return;
+      clientClosed = true;
+      try {
+        geminiSession?.close();
+      } catch {
+        // Ignore close error
+      }
+      geminiSession = null;
+    };
+
+    clientWs.on('close', cleanupSession);
+    clientWs.on('error', cleanupSession);
+  });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`ZACAST CS CONNECT server listening on http://0.0.0.0:${PORT}`);
