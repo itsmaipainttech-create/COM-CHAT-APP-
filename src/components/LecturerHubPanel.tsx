@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
   BookOpen,
-  Check,
   CircleDot,
   FileText,
   GraduationCap,
@@ -27,23 +26,6 @@ interface LecturerHubPanelProps {
   onViewProfile: (student: Profile) => void;
   onProfileUpdated: () => void;
 }
-
-const STANDARD_ND2_COURSES = [
-  'COM 211 (Data Structures)',
-  'COM 212 (Systems Programming)',
-  'COM 213 (Unified Modeling Language)',
-  'COM 214 (File Organization)',
-  'COM 215 (Computer Packages II)',
-  'COM 216 (Computer Troubleshooting)',
-  'COM 221 (Basic Fortran)',
-  'COM 222 (Seminar on Computer & Society)',
-  'COM 223 (Basic Hardware Maintenance)',
-  'COM 224 (Management Information System)',
-  'COM 225 (Web Technology)',
-  'COM 226 (Project)',
-  'GNS 201 (Use of English II)',
-  'EED 216 (Practice of Entrepreneurship)',
-];
 
 export const LecturerHubPanel: React.FC<LecturerHubPanelProps> = ({
   currentUser,
@@ -81,9 +63,8 @@ export const LecturerHubPanel: React.FC<LecturerHubPanelProps> = ({
     }
   };
 
-  const toggleCourse = (courseName: string) => {
-    const exists = courses.includes(courseName);
-    const next = exists ? courses.filter((c) => c !== courseName) : [...courses, courseName];
+  const removeCourse = (courseName: string) => {
+    const next = courses.filter((c) => c !== courseName);
     void persistCourses(next);
   };
 
@@ -232,7 +213,7 @@ export const LecturerHubPanel: React.FC<LecturerHubPanelProps> = ({
           </button>
         </div>
 
-        {/* Courses Taught Selector */}
+        {/* Courses Taught Selector (All courses entered explicitly) */}
         <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-5 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <div>
@@ -241,7 +222,7 @@ export const LecturerHubPanel: React.FC<LecturerHubPanelProps> = ({
                 Courses You Teach ({courses.length})
               </h3>
               <p className="text-xs text-slate-500 dark:text-[#8696A0] mt-0.5">
-                Tap any ND 2 course to assign it to your profile, or add your own custom course code
+                Enter every course code and title you teach below so students can see them on your profile
               </p>
             </div>
             {savingCourses && (
@@ -249,34 +230,38 @@ export const LecturerHubPanel: React.FC<LecturerHubPanelProps> = ({
             )}
           </div>
 
-          <div className="flex flex-wrap gap-2">
-            {Array.from(new Set([...STANDARD_ND2_COURSES, ...courses])).map((course) => {
-              const active = courses.includes(course);
-              return (
-                <button
+          {courses.length === 0 ? (
+            <p className="text-xs text-slate-500 dark:text-[#8696A0] bg-[#F4F6F8] dark:bg-[#202C33] rounded-xl px-3.5 py-3">
+              No courses added yet. Type each course code and title below and tap Add Course.
+            </p>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {courses.map((course) => (
+                <span
                   key={course}
-                  type="button"
-                  disabled={savingCourses}
-                  onClick={() => toggleCourse(course)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 border transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-[#087A45] dark:bg-[#00A884] text-white border-transparent'
-                      : 'bg-slate-50 dark:bg-[#202C33] text-slate-700 dark:text-[#D1D7DB] border-slate-200 dark:border-[#2A3942] hover:bg-slate-100'
-                  }`}
+                  className="px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 bg-[#087A45] dark:bg-[#00A884] text-white"
                 >
-                  {active && <Check className="w-3.5 h-3.5" />}
                   <span>{course}</span>
-                </button>
-              );
-            })}
-          </div>
+                  <button
+                    type="button"
+                    disabled={savingCourses}
+                    onClick={() => removeCourse(course)}
+                    aria-label={`Remove ${course}`}
+                    className="hover:opacity-75 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
 
           <form onSubmit={handleAddCustomCourse} className="flex flex-col sm:flex-row gap-2">
             <input
               type="text"
               value={customCourse}
               onChange={(e) => setCustomCourse(e.target.value)}
-              placeholder="Add custom course e.g. COM 121 (Programming in C)"
+              placeholder="Type your course code & title..."
               className="flex-1 min-h-[40px] px-3.5 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] text-xs sm:text-sm text-slate-900 dark:text-[#E9EDEF] focus:outline-none focus:ring-2 focus:ring-[#00A884]"
             />
             <button

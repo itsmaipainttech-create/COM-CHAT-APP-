@@ -69,43 +69,59 @@ Deno.serve(async (req) => {
         ? `Translate this into ${targetLanguage}:\n\n${message}`
         : message;
 
-    const geminiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': 'aistudio-build',
-        },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemInstruction }] },
-          contents: [...historyContents, { role: 'user', parts: [{ text: userPrompt }] }],
-          generationConfig: {
-            thinkingConfig: { thinkingLevel: 'LOW' },
-          },
-        }),
+    const candidateModels = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-4-hydrogen'];
+    let reply = '';
+    let lastStatus = 500;
+    let lastErrorMessage = 'ZACAST AI request failed.';
+
+    for (const modelName of candidateModels) {
+      const requestBody: Record<string, unknown> = {
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [...historyContents, { role: 'user', parts: [{ text: userPrompt }] }],
+      };
+      if (modelName === 'gemini-4-hydrogen' || modelName === 'gemini-2.5-flash') {
+        requestBody.generationConfig = {
+          thinkingConfig: { thinkingLevel: 'LOW' },
+        };
       }
-    );
 
-    const payload = await geminiRes.json();
-    if (!geminiRes.ok) {
-      const errMsg = payload?.error?.message || 'ZACAST AI request failed.';
-      return new Response(
-        JSON.stringify({ ok: false, error: errMsg }),
-        { status: geminiRes.status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      const geminiRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'aistudio-build',
+          },
+          body: JSON.stringify(requestBody),
+        }
       );
-    }
 
-    const parts = payload?.candidates?.[0]?.content?.parts || [];
-    const reply = parts
-      .map((p: { text?: string }) => p.text || '')
-      .join('')
-      .trim();
+      const payload = await geminiRes.json().catch(() => ({}));
+      if (!geminiRes.ok) {
+        lastStatus = geminiRes.status;
+        lastErrorMessage = payload?.error?.message || `Gemini API returned ${geminiRes.status}`;
+        if (geminiRes.status === 404 || geminiRes.status === 400) {
+          continue;
+        }
+        return new Response(
+          JSON.stringify({ ok: false, error: lastErrorMessage }),
+          { status: geminiRes.status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      const parts = payload?.candidates?.[0]?.content?.parts || [];
+      reply = parts
+        .map((p: { text?: string }) => p.text || '')
+        .join('')
+        .trim();
+      if (reply) break;
+    }
 
     if (!reply) {
       return new Response(
-        JSON.stringify({ ok: false, error: 'ZACAST AI returned an empty response.' }),
-        { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        JSON.stringify({ ok: false, error: lastErrorMessage || 'ZACAST AI returned an empty response.' }),
+        { status: lastStatus === 200 ? 502 : lastStatus, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
 

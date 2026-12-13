@@ -740,7 +740,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                   required
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder="e.g. COM 211 Data Structures Lecture Notes"
+                  placeholder="e.g. Lecture Notes / Assignment 1"
                   className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
                 />
               </div>

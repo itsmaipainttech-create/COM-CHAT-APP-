@@ -14,9 +14,7 @@ export interface AIChatMessage {
 
 const HISTORY_KEY_PREFIX = 'zacast_ai_history_v1_';
 const MAX_HISTORY_ITEMS = 40;
-const HOSTED_AI_ENDPOINT =
-  import.meta.env.VITE_AI_API_URL ||
-  'https://ais-pre-o2tpwr5luzxqdhel4odbv3-220468006737.europe-west3.run.app/api/ai/chat';
+const HOSTED_AI_ENDPOINT = (import.meta.env.VITE_AI_API_URL || '').trim();
 
 export function loadAIChatHistory(userId: string): AIChatMessage[] {
   try {
@@ -106,6 +104,7 @@ export async function askZacastAI(params: {
   };
 
   let lastNonStaticError: string | null = null;
+  let edgeNotDeployed = false;
 
   // 1. On web runtime, try same-origin Express /api/ai/chat first (gracefully skips 404/405/HTML static responses)
   if (!Capacitor.isNativePlatform()) {
@@ -119,7 +118,7 @@ export async function askZacastAI(params: {
     }
   }
 
-  // 2. Fallback to Supabase Edge Function `zacast-ai` if deployed with GEMINI_API_KEY
+  // 2. Fallback to Supabase Edge Function `zacast-ai` (works on Android APK, GitHub Pages, & everywhere)
   try {
     const { data, error } = await supabase.functions.invoke('zacast-ai', {
       body: payload,
@@ -128,28 +127,49 @@ export async function askZacastAI(params: {
     if (!error && edgeData?.ok && edgeData.reply) {
       return edgeData.reply;
     }
-    if (edgeData?.error && !edgeData.error.includes('not configured')) {
+    if (error) {
+      const ctx = (error as { context?: Response }).context;
+      if (ctx && typeof ctx.json === 'function') {
+        const statusCode = ctx.status;
+        const errJson = (await ctx.json().catch(() => null)) as { code?: string; error?: string; message?: string } | null;
+        if (statusCode === 404 || errJson?.code === 'NOT_FOUND') {
+          edgeNotDeployed = true;
+        } else if (errJson?.error) {
+          lastNonStaticError = errJson.error;
+        } else if (errJson?.message) {
+          lastNonStaticError = errJson.message;
+        }
+      }
+    } else if (edgeData?.error) {
       lastNonStaticError = edgeData.error;
     }
   } catch {
-    // Fall through to hosted API endpoint
+    // Fall through to optional hosted API endpoint
   }
 
-  // 3. Fallback to hosted AI Studio Express API endpoint (works from GitHub Pages PWA & Capacitor Android APK!)
-  const hostedUrl = HOSTED_AI_ENDPOINT.trim();
+  // 3. Optional hosted Express API endpoint (when VITE_AI_API_URL is configured to a public URL)
   const isAlreadySameOrigin =
-    typeof window !== 'undefined' && hostedUrl.startsWith(window.location.origin);
+    typeof window !== 'undefined' && HOSTED_AI_ENDPOINT.startsWith(window.location.origin);
 
-  if (hostedUrl && !isAlreadySameOrigin) {
-    const hosted = await postJsonAiEndpoint(hostedUrl, payload);
+  if (HOSTED_AI_ENDPOINT && !isAlreadySameOrigin) {
+    const hosted = await postJsonAiEndpoint(HOSTED_AI_ENDPOINT, payload);
     if (hosted.reply) return hosted.reply;
     if (hosted.fatalError) {
       throw new Error(hosted.fatalError);
     }
   }
 
+  if (lastNonStaticError) {
+    throw new Error(lastNonStaticError);
+  }
+
+  if (edgeNotDeployed) {
+    throw new Error(
+      'ZACAST AI Edge Function (zacast-ai) is not deployed on Supabase yet. Deploy supabase/functions/zacast-ai with GEMINI_API_KEY in Supabase Dashboard so AI works on APK & GitHub Pages.'
+    );
+  }
+
   throw new Error(
-    lastNonStaticError ||
-      'Unable to reach ZACAST AI right now. Check your internet connection and try again.'
+    'Unable to reach ZACAST AI right now. Check your internet connection or Supabase zacast-ai function and try again.'
   );
 }
