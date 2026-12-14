@@ -17,12 +17,13 @@ import {
   ND2_STUDENTS_ROSTER,
   formatDisplayAdmission,
 } from '../data/nd2StudentsRoster';
-import { sendPendingStudentMessage, supabase } from '../lib/supabase';
-import type { Profile, StudentRosterRow } from '../types/database';
+import { getDepartmentSelection, sendPendingStudentMessage, supabase } from '../lib/supabase';
+import type { AppRole, Profile, StudentRosterRow } from '../types/database';
 import { Avatar } from './Avatar';
 
 interface DirectoryPanelProps {
   currentUser: Profile;
+  globalRole?: AppRole;
   allProfiles: Profile[];
   activeStatusUserIds?: Set<string>;
   onMessageStudent: (target: Profile) => void;
@@ -45,6 +46,7 @@ interface UnifiedStudentRow {
 
 export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
   currentUser,
+  globalRole = 'user',
   allProfiles,
   activeStatusUserIds,
   onMessageStudent,
@@ -58,11 +60,22 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
   const [pendingSending, setPendingSending] = useState(false);
   const [pendingNotice, setPendingNotice] = useState<string | null>(null);
 
+  const canSwitchLevel =
+    globalRole === 'super_admin' ||
+    Boolean(currentUser.is_lecturer && (currentUser.programme_level || '').toLowerCase().includes('all'));
+
+  const [adminLevelView, setAdminLevelView] = useState<'ND 1' | 'ND 2'>(() => {
+    const saved = getDepartmentSelection()?.programmeLevel;
+    if (saved === 'ND 1' || saved === 'ND 2') return saved;
+    return currentUser.programme_level === 'ND 1' ? 'ND 1' : 'ND 2';
+  });
+
+  const activeLevel = canSwitchLevel ? adminLevelView : currentUser.programme_level || 'ND 2';
+
   const includeCsNd2Roster = useMemo(() => {
     const isCsDept = !currentUser.department || currentUser.department === 'Computer Science';
-    const level = currentUser.programme_level || 'ND 2';
-    return isCsDept && (level === 'ND 2' || level.includes('All') || Boolean(currentUser.is_lecturer));
-  }, [currentUser.department, currentUser.programme_level, currentUser.is_lecturer]);
+    return isCsDept && activeLevel === 'ND 2';
+  }, [activeLevel, currentUser.department]);
 
   const [rosterOverrides, setRosterOverrides] = useState<Map<number, StudentRosterRow>>(() => {
     try {
@@ -106,10 +119,26 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
     };
   }, []);
 
+  const scopedDirectoryProfiles = useMemo(() => {
+    const myDeptName = (currentUser.department || 'Computer Science').toLowerCase();
+    return allProfiles.filter((p) => {
+      if (globalRole !== 'super_admin') {
+        const sameDept =
+          currentUser.department_id && p.department_id
+            ? p.department_id === currentUser.department_id
+            : (p.department || 'Computer Science').toLowerCase() === myDeptName;
+        if (!sameDept) return false;
+      }
+      const pLevel = p.programme_level || 'ND 2';
+      if (p.is_lecturer && pLevel.toLowerCase().includes('all')) return true;
+      return pLevel === activeLevel;
+    });
+  }, [activeLevel, allProfiles, currentUser.department, currentUser.department_id, globalRole]);
+
   const { rows, registeredCount } = useMemo(() => {
     const profileByNormAdm = new Map<string, Profile>();
     const profileBySerial = new Map<number, Profile>();
-    for (const p of allProfiles) {
+    for (const p of scopedDirectoryProfiles) {
       if (p.serial_number) profileBySerial.set(p.serial_number, p);
       const norm = p.admission_number?.trim().replace(/\s+/g, '').toLowerCase();
       if (norm && !norm.startsWith('temp-') && !norm.startsWith('noadm-')) {
@@ -140,8 +169,8 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
         })
       : [];
 
-    // Include registered users in the user's scoped department & level
-    for (const p of allProfiles) {
+    // Include registered users strictly matching active department & level
+    for (const p of scopedDirectoryProfiles) {
       if (!usedProfileIds.has(p.id)) {
         unified.push({
           key: `profile-${p.id}`,
@@ -156,9 +185,9 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
 
     return {
       rows: unified,
-      registeredCount: allProfiles.length,
+      registeredCount: scopedDirectoryProfiles.length,
     };
-  }, [allProfiles, includeCsNd2Roster, rosterOverrides]);
+  }, [includeCsNd2Roster, rosterOverrides, scopedDirectoryProfiles]);
 
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -212,25 +241,45 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
           <div>
             <h2 className="font-display text-lg font-extrabold text-[#007A33] dark:text-[#E9EDEF] flex items-center gap-2">
               <GraduationCap className="w-5 h-5 text-[#087A45] dark:text-[#00A884]" />
-              {currentUser.department || 'Computer Science'} · {currentUser.programme_level || 'ND 2'} Directory
+              {currentUser.department || 'Computer Science'} · {activeLevel} Directory
             </h2>
             <p className="text-xs text-slate-500 dark:text-[#8696A0] mt-0.5">
               {includeCsNd2Roster
                 ? 'All 215 official ND 2 Computer Science students, lecturers & active accounts'
-                : `Students & lecturers in ${currentUser.department || 'Department'} (${currentUser.programme_level || 'ND 1'})`}
+                : `Registered students & lecturers in ${currentUser.department || 'Department'} (${activeLevel})`}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setPendingTarget({ name: search.trim(), admissionNumber: '' });
-              setPendingBody('');
-            }}
-            className="min-h-[40px] px-3.5 rounded-xl bg-[#00843D] hover:bg-[#006B31] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
-          >
-            <UserPlus className="w-4 h-4 text-[#FACC15]" />
-            <span>Message Unregistered Student</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {canSwitchLevel && (
+              <div className="inline-flex rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-1">
+                {(['ND 1', 'ND 2'] as const).map((lvl) => (
+                  <button
+                    key={lvl}
+                    type="button"
+                    onClick={() => setAdminLevelView(lvl)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                      adminLevelView === lvl
+                        ? 'bg-[#00843D] text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {lvl}
+                  </button>
+                ))}
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setPendingTarget({ name: search.trim(), admissionNumber: '' });
+                setPendingBody('');
+              }}
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#00843D] hover:bg-[#006B31] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+            >
+              <UserPlus className="w-4 h-4 text-[#FACC15]" />
+              <span>Message Unregistered Student</span>
+            </button>
+          </div>
         </div>
 
         {pendingNotice && (

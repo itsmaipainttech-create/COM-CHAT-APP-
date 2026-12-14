@@ -333,8 +333,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (workspaceDeptId !== 'all') {
         const userDeptId = u.department_id;
         if (userDeptId && userDeptId !== workspaceDeptId) return false;
-        if (!userDeptId && activeWorkspaceDept && u.department && u.department !== activeWorkspaceDept.name) {
-          return false;
+        if (!userDeptId && activeWorkspaceDept) {
+          const userDeptName = (u.department || 'Computer Science').toLowerCase();
+          if (userDeptName !== activeWorkspaceDept.name.toLowerCase()) return false;
         }
       }
       if (workspaceLevel !== 'All') {
@@ -346,6 +347,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return true;
     });
   }, [activeWorkspaceDept, users, workspaceDeptId, workspaceLevel]);
+
+  const showCsNd2RosterTab = useMemo(() => {
+    const deptOk = workspaceDeptId === 'all' || activeWorkspaceDept?.name === 'Computer Science';
+    const levelOk = workspaceLevel === 'All' || workspaceLevel === 'ND 2';
+    return deptOk && levelOk;
+  }, [activeWorkspaceDept?.name, workspaceDeptId, workspaceLevel]);
+
+  useEffect(() => {
+    if (subTab === 'roster' && !showCsNd2RosterTab) {
+      setSubTab('users');
+    }
+  }, [showCsNd2RosterTab, subTab]);
 
   const scopedLecturerInvites = useMemo(() => {
     return lecturerInvites.filter((inv) => {
@@ -1147,7 +1160,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           { id: 'lecturers' as const, label: `Lecturers (${scopedLecturerInvites.length})`, icon: BookOpen },
         ]
       : []),
-    { id: 'roster' as const, label: 'CS ND 2 Roster (215)', icon: GraduationCap },
+    ...(showCsNd2RosterTab
+      ? [{ id: 'roster' as const, label: 'CS ND 2 Roster (215)', icon: GraduationCap }]
+      : []),
     { id: 'apk' as const, label: `Android APK (${apkReleases.length})`, icon: Smartphone },
     ...(isSuperAdmin
       ? [{ id: 'tester' as const, label: 'Feature Tester', icon: FlaskConical }]

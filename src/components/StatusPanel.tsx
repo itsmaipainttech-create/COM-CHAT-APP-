@@ -174,16 +174,15 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
       const rows = ((statusRows || []) as StatusRecord[])
         .filter((r) => isStatusActive(r))
         .filter((r) => {
-          const deptMatch =
-            !r.department_id ||
-            !currentUser.department_id ||
-            r.department_id === currentUser.department_id;
+          const deptMatch = r.department_id
+            ? !currentUser.department_id || r.department_id === currentUser.department_id
+            : !currentUser.department || currentUser.department === 'Computer Science';
           const myLvl = currentUser.programme_level || 'ND 2';
+          const rowLevel = r.programme_level || 'ND 2';
           const levelMatch =
-            !r.programme_level ||
-            r.programme_level === 'All' ||
+            rowLevel === 'All' ||
             myLvl.includes('All') ||
-            r.programme_level === myLvl;
+            rowLevel === myLvl;
           return deptMatch && levelMatch;
         });
       const allIds = rows.map((r) => r.id);

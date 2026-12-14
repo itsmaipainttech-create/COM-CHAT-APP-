@@ -86,6 +86,7 @@ import {
   VoiceMessagePlayer,
 } from '../components/VoiceMessagePlayer';
 import { AIChatPanel } from '../components/AIChatPanel';
+import { DirectoryPanel } from '../components/DirectoryPanel';
 import {
   ND2_STUDENTS_ROSTER,
   findRosterStudentByAdmission,
@@ -705,6 +706,60 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       expect(resolveBrandLogoUrl('https://cdn.example.com/dept-logo.png')).toBe(
         'https://cdn.example.com/dept-logo.png'
       );
+    });
+
+    it('strictly hides ND 2 students and 215 ND 2 roster from ND 1 students and ND 1 lecturers', () => {
+      render(
+        React.createElement(DirectoryPanel, {
+          currentUser: {
+            id: 'nd1-lec-1',
+            full_name: 'ND 1 Lecturer',
+            admission_number: 'LEC-ND1',
+            serial_number: null,
+            phone_number: '08011112222',
+            avatar_url: null,
+            about: '',
+            department: 'Computer Science',
+            department_id: 'dept-cs',
+            programme_level: 'ND 1',
+            is_lecturer: true,
+            is_verified: true,
+            account_status: 'active',
+            is_online: true,
+            last_seen_at: null,
+            created_at: '2026-12-12T10:00:00Z',
+            updated_at: '2026-12-12T10:00:00Z',
+          },
+          globalRole: 'admin',
+          allProfiles: [
+            {
+              id: 'nd2-stu-1',
+              full_name: 'Usman Abubakar ND2',
+              admission_number: '36201',
+              serial_number: 41,
+              phone_number: '09133584293',
+              avatar_url: null,
+              about: '',
+              department: 'Computer Science',
+              department_id: 'dept-cs',
+              programme_level: 'ND 2',
+              is_verified: true,
+              account_status: 'active',
+              is_online: true,
+              last_seen_at: null,
+              created_at: '2026-12-12T10:00:00Z',
+              updated_at: '2026-12-12T10:00:00Z',
+            },
+          ],
+          onMessageStudent: vi.fn(),
+          onStartCall: vi.fn(),
+          onViewProfile: vi.fn(),
+        })
+      );
+
+      expect(screen.queryByText('Usman Abubakar ND2')).not.toBeInTheDocument();
+      expect(screen.queryByText(/Official ND 2 List/i)).not.toBeInTheDocument();
+      expect(screen.getByText(/Computer Science · ND 1 Directory/i)).toBeInTheDocument();
     });
   });
 });

@@ -122,15 +122,16 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
           my_group_role: roleMap.get(g.id) ?? null,
         }))
         .filter((g) => {
-          if (globalRole === 'super_admin' || g.my_group_role) return true;
-          const matchesDept =
-            !g.department_id || !currentUser.department_id || g.department_id === currentUser.department_id;
+          if (globalRole === 'super_admin') return true;
+          const matchesDept = g.department_id
+            ? !currentUser.department_id || g.department_id === currentUser.department_id
+            : !currentUser.department || currentUser.department === 'Computer Science';
           const myLevel = currentUser.programme_level || 'ND 2';
+          const grpLevel = g.programme_level || 'ND 2';
           const matchesLevel =
-            !g.programme_level ||
-            g.programme_level === 'All' ||
+            grpLevel === 'All' ||
             myLevel.includes('All') ||
-            g.programme_level === myLevel;
+            grpLevel === myLevel;
           return matchesDept && matchesLevel;
         });
       setGroups(enriched);

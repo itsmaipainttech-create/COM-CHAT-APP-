@@ -111,7 +111,7 @@ async function synthesizeZacastSpeech(
   if (!cleanText) return null;
 
   const validVoice = normalizeAiVoice(voiceName);
-  const candidateTtsModels = ['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'];
+  const candidateTtsModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
 
   for (const ttsModel of candidateTtsModels) {
     try {
@@ -477,7 +477,7 @@ async function createServer() {
           : message;
 
       let reply = '';
-      const candidateModels = ['gemini-4-hydrogen', 'gemini-2.5-flash'];
+      const candidateModels = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
       let lastModelErr: unknown = null;
 
       for (const modelName of candidateModels) {
@@ -487,7 +487,9 @@ async function createServer() {
             contents: [...historyContents, { role: 'user', parts: [{ text: userPrompt }] }],
             config: {
               systemInstruction,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              ...(modelName === 'gemini-4-hydrogen'
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
             },
           });
           reply = (response.text || '').trim();
@@ -599,7 +601,7 @@ async function createServer() {
 
     try {
       let transcript = '';
-      const transcribeModels = ['gemini-3.5-transcribe', 'gemini-2.5-flash'];
+      const transcribeModels = ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite'];
       for (const modelName of transcribeModels) {
         try {
           const transRes = await ai.models.generateContent({
@@ -648,14 +650,16 @@ async function createServer() {
       const voiceSystemInstruction = `${ZACAST_AI_BASE_INSTRUCTION}\n- You are currently in a live voice conversation. Keep your spoken response warm, natural, helpful, and concise (2 to 5 sentences unless asked for detail), without markdown symbols.`;
 
       let reply = '';
-      for (const modelName of ['gemini-4-hydrogen', 'gemini-2.5-flash']) {
+      for (const modelName of ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']) {
         try {
           const chatRes = await ai.models.generateContent({
             model: modelName,
             contents: [...historyContents, { role: 'user', parts: [{ text: transcript }] }],
             config: {
               systemInstruction: voiceSystemInstruction,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              ...(modelName === 'gemini-4-hydrogen'
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
             },
           });
           reply = (chatRes.text || '').trim();

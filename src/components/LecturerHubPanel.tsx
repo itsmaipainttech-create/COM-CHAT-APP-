@@ -117,7 +117,7 @@ export const LecturerHubPanel: React.FC<LecturerHubPanelProps> = ({
                 </div>
                 <p className="text-xs text-slate-300 dark:text-[#8696A0] mt-1">
                   {currentUser.staff_code ? `Staff Code: ${currentUser.staff_code} · ` : ''}
-                  Full Admin access to all groups, documents, 215 ND 2 students, and class statuses
+                  Full Admin access to {currentUser.department || 'Computer Science'} ({currentUser.programme_level || 'ND 2'}) groups, documents, students, and class statuses
                 </p>
               </div>
             </div>
@@ -182,9 +182,9 @@ export const LecturerHubPanel: React.FC<LecturerHubPanelProps> = ({
             className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 text-left hover:border-[#087A45] dark:hover:border-[#00A884] transition-colors cursor-pointer"
           >
             <ShieldCheck className="w-6 h-6 text-[#087A45] dark:text-[#00A884] mb-2" />
-            <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">Edit Students &amp; Roster</p>
+            <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">Manage {currentUser.programme_level || 'ND 2'} Members</p>
             <p className="text-[11px] text-slate-500 dark:text-[#8696A0] mt-0.5">
-              Edit student profiles, photos &amp; {ND2_STUDENTS_ROSTER.length} ND 2 records
+              Edit student profiles &amp; manage {currentUser.department || 'Department'} records
             </p>
           </button>
 
@@ -194,9 +194,12 @@ export const LecturerHubPanel: React.FC<LecturerHubPanelProps> = ({
             className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 text-left hover:border-[#087A45] dark:hover:border-[#00A884] transition-colors cursor-pointer"
           >
             <GraduationCap className="w-6 h-6 text-[#087A45] dark:text-[#00A884] mb-2" />
-            <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">ND 2 Directory</p>
+            <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">{currentUser.programme_level || 'ND 2'} Directory</p>
             <p className="text-[11px] text-slate-500 dark:text-[#8696A0] mt-0.5">
-              Browse all {ND2_STUDENTS_ROSTER.length} ND 2 Computer Science students
+              {(!currentUser.department || currentUser.department === 'Computer Science') &&
+              currentUser.programme_level === 'ND 2'
+                ? `Browse all ${ND2_STUDENTS_ROSTER.length} ND 2 Computer Science students`
+                : `Browse ${currentUser.department || 'Department'} (${currentUser.programme_level || 'ND 1'}) students`}
             </p>
           </button>
 

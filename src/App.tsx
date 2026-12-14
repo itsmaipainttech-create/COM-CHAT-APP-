@@ -179,8 +179,10 @@ export default function App() {
         ? p.department_id === myDeptId
         : (p.department || 'Computer Science').toLowerCase() === myDeptName;
       if (!sameDept) return false;
-      if (isAllLevelLec || p.is_lecturer) return true;
-      return (p.programme_level || 'ND 2') === myLevel;
+      if (isAllLevelLec) return true;
+      const peerLevel = p.programme_level || 'ND 2';
+      if (p.is_lecturer && peerLevel.toLowerCase().includes('all')) return true;
+      return peerLevel === myLevel;
     });
   }, [allProfiles, globalRole, profile]);
 
@@ -448,45 +450,76 @@ export default function App() {
       const memByConv = new Map(memberships.map((m) => [m.conversation_id, m]));
       const nowIso = new Date().toISOString();
 
-      const summaries: ConversationSummary[] = (convRows || []).map((c) => {
-        const myMem = memByConv.get(c.id);
-        const membersForConv = (allMembers || []).filter((m) => m.conversation_id === c.id);
-        const otherMember = membersForConv.find((m) => m.user_id !== uid);
-        const otherProfile = (otherMember?.profile as unknown as Profile) || null;
-        const convMsgs = (lastMsgs || []).filter(
-          (m) => m.conversation_id === c.id && (!m.expires_at || m.expires_at > nowIso)
-        );
-        const latestMsg = convMsgs[0] || null;
-        const isCurrentlyOpen = selectedConvIdRef.current === c.id;
-        const unreadCount = isCurrentlyOpen
-          ? 0
-          : convMsgs.filter(
-              (m) =>
-                m.sender_id !== uid &&
-                (!myMem?.cleared_at || m.created_at > myMem.cleared_at) &&
-                !(m.receipts || []).some(
-                  (r: { user_id: string; read_at: string | null }) => r.user_id === uid && r.read_at
-                )
-            ).length;
+      const activeProfile = profileRef.current;
+      const myLevel = activeProfile?.programme_level || 'ND 2';
+      const myDeptId = activeProfile?.department_id;
+      const isAllLevelUser = Boolean(activeProfile?.is_lecturer && myLevel.toLowerCase().includes('all'));
 
-        const grp = groupByConv.get(c.id);
-        return {
-          ...c,
-          other_user: otherProfile,
-          group: grp ? { ...grp, member_count: membersForConv.length } : null,
-          last_message: latestMsg,
-          member_state: myMem
-            ? {
-                is_pinned: myMem.is_pinned,
-                is_archived: myMem.is_archived,
-                muted_until: myMem.muted_until,
-                cleared_at: myMem.cleared_at,
-                member_role: myMem.member_role as 'member' | 'moderator' | 'owner',
-              }
-            : undefined,
-          unread_count: unreadCount,
-        };
-      });
+      const summaries: ConversationSummary[] = (convRows || [])
+        .map((c) => {
+          const myMem = memByConv.get(c.id);
+          const membersForConv = (allMembers || []).filter((m) => m.conversation_id === c.id);
+          const otherMember = membersForConv.find((m) => m.user_id !== uid);
+          const otherProfile = (otherMember?.profile as unknown as Profile) || null;
+          const convMsgs = (lastMsgs || []).filter(
+            (m) => m.conversation_id === c.id && (!m.expires_at || m.expires_at > nowIso)
+          );
+          const latestMsg = convMsgs[0] || null;
+          const isCurrentlyOpen = selectedConvIdRef.current === c.id;
+          const unreadCount = isCurrentlyOpen
+            ? 0
+            : convMsgs.filter(
+                (m) =>
+                  m.sender_id !== uid &&
+                  (!myMem?.cleared_at || m.created_at > myMem.cleared_at) &&
+                  !(m.receipts || []).some(
+                    (r: { user_id: string; read_at: string | null }) => r.user_id === uid && r.read_at
+                  )
+              ).length;
+
+          const grp = groupByConv.get(c.id);
+          return {
+            ...c,
+            other_user: otherProfile,
+            group: grp ? { ...grp, member_count: membersForConv.length } : null,
+            last_message: latestMsg,
+            member_state: myMem
+              ? {
+                  is_pinned: myMem.is_pinned,
+                  is_archived: myMem.is_archived,
+                  muted_until: myMem.muted_until,
+                  cleared_at: myMem.cleared_at,
+                  member_role: myMem.member_role as 'member' | 'moderator' | 'owner',
+                }
+              : undefined,
+            unread_count: unreadCount,
+          };
+        })
+        .filter((summary) => {
+          if (!activeProfile || globalRole === 'super_admin' || isAllLevelUser) return true;
+          if (summary.conversation_type === 'group' && summary.group) {
+            if (myDeptId && summary.group.department_id && summary.group.department_id !== myDeptId) {
+              return false;
+            }
+            const grpLevel = summary.group.programme_level || 'ND 2';
+            if (grpLevel !== 'All' && grpLevel !== myLevel) {
+              return false;
+            }
+          }
+          if (summary.conversation_type === 'direct' && summary.other_user) {
+            if (myDeptId && summary.other_user.department_id && summary.other_user.department_id !== myDeptId) {
+              return false;
+            }
+            const peerLevel = summary.other_user.programme_level || 'ND 2';
+            if (
+              !(summary.other_user.is_lecturer && peerLevel.toLowerCase().includes('all')) &&
+              peerLevel !== myLevel
+            ) {
+              return false;
+            }
+          }
+          return true;
+        });
 
       setConversations(summaries);
       try {
@@ -1226,6 +1259,7 @@ export default function App() {
                     ) : activeTab === 'directory' ? (
                       <DirectoryPanel
                         currentUser={profile}
+                        globalRole={globalRole}
                         allProfiles={scopedProfiles}
                         activeStatusUserIds={activeStatusUserIds}
                         onMessageStudent={(target) => void handleOpenDirectChatWithUser(target)}
@@ -1261,7 +1295,7 @@ export default function App() {
                     ) : activeTab === 'lecturer' && isLecturerUser ? (
                       <LecturerHubPanel
                         currentUser={profile}
-                        allProfiles={allProfiles}
+                        allProfiles={scopedProfiles}
                         onNavigateTab={(tab) => setActiveTab(tab)}
                         onOpenAI={() => {
                           setSelectedConvId(null);

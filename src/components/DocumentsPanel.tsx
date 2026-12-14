@@ -398,13 +398,14 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
     return documents.filter((d) => {
       if (!isAdmin && !d.is_published) return false;
       if (globalRole !== 'super_admin') {
-        const deptOk =
-          !d.department_id || !currentUser.department_id || d.department_id === currentUser.department_id;
+        const deptOk = d.department_id
+          ? !currentUser.department_id || d.department_id === currentUser.department_id
+          : !currentUser.department || currentUser.department === 'Computer Science';
+        const docLevel = d.programme_level || 'ND 2';
         const lvlOk =
-          !d.programme_level ||
-          d.programme_level === 'All' ||
+          docLevel === 'All' ||
           myLevel.includes('All') ||
-          d.programme_level === myLevel;
+          docLevel === myLevel;
         if (!deptOk || !lvlOk) return false;
       }
       if (categoryFilter !== 'all' && d.category_id !== categoryFilter) return false;

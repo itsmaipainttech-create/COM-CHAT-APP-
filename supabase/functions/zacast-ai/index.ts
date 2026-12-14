@@ -97,7 +97,7 @@ async function synthesizeSpeech(
   if (!clean) return null;
 
   const validVoice = normalizeVoice(voiceName);
-  const ttsModels = ['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'];
+  const ttsModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
 
   for (const modelName of ttsModels) {
     try {
@@ -250,10 +250,10 @@ Deno.serve(async (req) => {
         ]
       : [{ text: userPrompt }];
 
-    // Prioritize low-latency models first for instant responses
+    // Prioritize active low-latency Gemini 3.5 / 4 models
     const candidateModels = isVoiceTurn
-      ? ['gemini-2.5-flash', 'gemini-2.5-flash-lite']
-      : ['gemini-2.5-flash', 'gemini-4-hydrogen', 'gemini-2.5-flash-lite'];
+      ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']
+      : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
 
     let rawOutput = '';
     let lastStatus = 500;
@@ -261,9 +261,7 @@ Deno.serve(async (req) => {
 
     for (const modelName of candidateModels) {
       const generationConfig: Record<string, unknown> = {};
-      if (modelName === 'gemini-2.5-flash') {
-        generationConfig.thinkingConfig = { thinkingBudget: 0 };
-      } else if (modelName === 'gemini-4-hydrogen') {
+      if (modelName === 'gemini-4-hydrogen') {
         generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
       }
       if (isVoiceTurn) {

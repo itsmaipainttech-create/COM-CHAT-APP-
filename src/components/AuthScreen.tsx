@@ -153,10 +153,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
     }
   }, []);
 
-  // Live admission number auto-detection (local 215 PDF roster + DB student_roster avatar)
+  // Live admission number auto-detection (ONLY for Computer Science ND 2)
   useEffect(() => {
     const trimmed = admissionNumber.trim();
-    if (!trimmed) {
+    const isCsNd2 = programmeLevel === 'ND 2' && selectedDept.name === 'Computer Science';
+    if (!trimmed || !isCsNd2) {
       setDetectedRoster(null);
       return;
     }
@@ -207,7 +208,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [admissionNumber]);
+  }, [admissionNumber, programmeLevel, selectedDept.name]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -251,6 +252,31 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
       }
 
       if (data.session) {
+        const uid = data.session.user.id;
+        const [{ data: userProf }, { data: userRoles }] = await Promise.all([
+          supabase.from('profiles').select('department, department_id, programme_level, is_lecturer').eq('id', uid).maybeSingle(),
+          supabase.from('user_roles').select('role').eq('user_id', uid),
+        ]);
+        const isSuper = (userRoles || []).some((r) => r.role === 'super_admin');
+        const profLevel = userProf?.programme_level || 'ND 2';
+        const profDept = userProf?.department || 'Computer Science';
+        const isAllLevelLec = Boolean(userProf?.is_lecturer && profLevel.toLowerCase().includes('all'));
+
+        if (!isSuper && !isAllLevelLec && userProf) {
+          const deptMatches =
+            selectedDept.id !== 'default-cs' && userProf.department_id
+              ? userProf.department_id === selectedDept.id
+              : profDept.toLowerCase() === selectedDept.name.toLowerCase();
+          const levelMatches = profLevel.toLowerCase() === programmeLevel.toLowerCase();
+
+          if (!deptMatches || !levelMatches) {
+            await supabase.auth.signOut();
+            setErrorMsg(
+              `Access restricted: This account belongs to ${profDept} (${profLevel}). Tap "Change Dept / ND" above and choose ${profDept} → ${profLevel}.`
+            );
+            return;
+          }
+        }
         onSignedIn();
       }
     } catch (err) {
@@ -1200,12 +1226,23 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
                   </label>
                   <select
                     value={programmeLevel}
-                    onChange={(e) => setProgrammeLevel(e.target.value)}
+                    onChange={(e) => {
+                      const nextLvl = e.target.value;
+                      setProgrammeLevel(nextLvl);
+                      if (nextLvl === 'ND 1' || nextLvl === 'ND 2') {
+                        saveDepartmentSelection({
+                          departmentId: selectedDept.id,
+                          departmentName: selectedDept.name,
+                          departmentCode: selectedDept.code,
+                          departmentLogoUrl: selectedDept.logo_url,
+                          programmeLevel: nextLvl,
+                        });
+                      }
+                    }}
                     className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
                   >
                     <option value="ND 2">ND 2</option>
                     <option value="ND 1">ND 1</option>
-                    <option value="Staff / Lecturer">Staff / Lecturer</option>
                   </select>
                 </div>
               </div>
