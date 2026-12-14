@@ -97,10 +97,14 @@ async function synthesizeSpeech(
   if (!clean) return null;
 
   const validVoice = normalizeVoice(voiceName);
-  const ttsModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+  const ttsModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
 
-  for (const modelName of ttsModels) {
+  for (let i = 0; i < ttsModels.length; i++) {
+    const modelName = ttsModels[i];
     try {
+      if (i === 2) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 11000);
       const res = await fetch(
@@ -128,7 +132,14 @@ async function synthesizeSpeech(
       clearTimeout(timer);
 
       if (!res.ok) {
-        if (res.status === 404 || res.status === 400) continue;
+        if (
+          res.status === 404 ||
+          res.status === 400 ||
+          res.status === 429 ||
+          res.status >= 500
+        ) {
+          continue;
+        }
         break;
       }
 
@@ -250,16 +261,21 @@ Deno.serve(async (req) => {
         ]
       : [{ text: userPrompt }];
 
-    // Prioritize active low-latency Gemini 3.5 / 4 models
+    // Prioritize active low-latency Gemini 3.5 / 4 models with automatic failover on high-demand spikes
     const candidateModels = isVoiceTurn
-      ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']
-      : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+      ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']
+      : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
 
     let rawOutput = '';
     let lastStatus = 500;
     let lastErrorMessage = 'ZACAST AI request failed.';
 
-    for (const modelName of candidateModels) {
+    for (let attempt = 0; attempt < candidateModels.length; attempt++) {
+      const modelName = candidateModels[attempt];
+      if (attempt === 2) {
+        await new Promise((r) => setTimeout(r, 450));
+      }
+
       const generationConfig: Record<string, unknown> = {};
       if (modelName === 'gemini-4-hydrogen') {
         generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
@@ -292,7 +308,12 @@ Deno.serve(async (req) => {
       if (!geminiRes.ok) {
         lastStatus = geminiRes.status;
         lastErrorMessage = payload?.error?.message || `Gemini API returned ${geminiRes.status}`;
-        if (geminiRes.status === 404 || geminiRes.status === 400) {
+        if (
+          geminiRes.status === 404 ||
+          geminiRes.status === 400 ||
+          geminiRes.status === 429 ||
+          geminiRes.status >= 500
+        ) {
           continue;
         }
         return new Response(

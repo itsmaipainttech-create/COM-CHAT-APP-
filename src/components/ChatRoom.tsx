@@ -1658,14 +1658,17 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   return (
     <div className="flex flex-col h-full w-full max-w-full bg-[#EFEAE2] dark:bg-[#0D141E] relative overflow-hidden">
-      {/* Subtle centered ZACAST watermark behind messages */}
-      <div className="pointer-events-none select-none absolute inset-0 flex items-center justify-center z-0">
+      {/* Subtle centered ZACAST logo watermark behind messages */}
+      <div className="pointer-events-none select-none absolute inset-0 flex flex-col items-center justify-center z-0 gap-1.5">
         <img
           src={`${import.meta.env.BASE_URL}zacast-logo.png`}
           alt=""
           aria-hidden="true"
-          className="w-64 h-64 object-contain opacity-[0.04] dark:opacity-[0.05]"
+          className="w-72 h-72 object-contain opacity-[0.075] dark:opacity-[0.06]"
         />
+        <span className="font-display text-[10px] font-extrabold tracking-[0.22em] uppercase text-[#007A33]/20 dark:text-white/15">
+          ZACAST STUDENT CONNECT
+        </span>
       </div>
 
       {/* Chat Header OR WhatsApp Contextual Selection Bar */}

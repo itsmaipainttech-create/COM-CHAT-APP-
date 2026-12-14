@@ -341,8 +341,21 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         })}
       </div>
 
-      {/* Messages */}
-      <div className="flex-1 overflow-y-auto scroll-smooth-touch px-3 sm:px-5 py-4 space-y-3">
+      {/* Messages with centered ZACAST logo watermark */}
+      <div className="relative flex-1 min-h-0 overflow-hidden">
+        <div className="pointer-events-none select-none absolute inset-0 flex flex-col items-center justify-center z-0 gap-1.5">
+          <img
+            src={getDefaultZacastLogoUrl()}
+            alt=""
+            aria-hidden="true"
+            className="w-64 h-64 object-contain opacity-[0.07] dark:opacity-[0.055]"
+          />
+          <span className="font-display text-[10px] font-extrabold tracking-[0.22em] uppercase text-[#007A33]/20 dark:text-white/15">
+            ZACAST STUDENT CONNECT
+          </span>
+        </div>
+
+        <div className="relative z-10 h-full overflow-y-auto scroll-smooth-touch px-3 sm:px-5 py-4 space-y-3">
         {messages.length === 0 ? (
           <div className="max-w-lg mx-auto py-8 text-center space-y-5">
             <div className="w-16 h-16 mx-auto rounded-full zacast-ai-ring p-[3px] shadow-md">
@@ -490,6 +503,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
           </div>
         )}
         <div ref={bottomRef} />
+        </div>
       </div>
 
       {/* Composer */}

@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { MessageSquarePlus, Pin, Search, Send, Sparkles, UserPlus, Users, X, Archive } from 'lucide-react';
-import { formatTimeShort, sendPendingStudentMessage, supabase } from '../lib/supabase';
+import { formatTimeShort, getDefaultZacastLogoUrl, sendPendingStudentMessage, supabase } from '../lib/supabase';
 import { formatMessagePreview } from '../lib/pollCodec';
 import { FormattedMessageText } from '../lib/textFormatter';
 import type { ConversationSummary, Profile } from '../types/database';
@@ -211,8 +211,17 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
         </div>
       </div>
 
-      {/* Chat List */}
-      <div className="flex-1 overflow-y-auto scroll-smooth-touch pb-20 divide-y divide-slate-100 dark:divide-slate-800">
+      {/* Chat List with subtle ZACAST logo watermark */}
+      <div className="relative flex-1 min-h-0 overflow-hidden">
+        <div className="pointer-events-none select-none absolute inset-0 flex items-center justify-center z-0">
+          <img
+            src={getDefaultZacastLogoUrl()}
+            alt=""
+            aria-hidden="true"
+            className="w-56 h-56 object-contain opacity-[0.055] dark:opacity-[0.045]"
+          />
+        </div>
+        <div className="relative z-10 h-full overflow-y-auto scroll-smooth-touch pb-20 divide-y divide-slate-100 dark:divide-slate-800">
         {showAIRow && (
           <motion.button
             type="button"
@@ -348,6 +357,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
             );
           })
         )}
+        </div>
       </div>
 
       {onOpenAI && (

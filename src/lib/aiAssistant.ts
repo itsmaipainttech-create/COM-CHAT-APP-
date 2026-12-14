@@ -123,32 +123,45 @@ export async function askZacastAI(params: {
   }
 
   // 2. Fallback to Supabase Edge Function `zacast-ai` (works on Android APK, GitHub Pages, & everywhere)
-  try {
-    const { data, error } = await supabase.functions.invoke('zacast-ai', {
-      body: payload,
-    });
-    const edgeData = data as { ok?: boolean; reply?: string; error?: string } | null;
-    if (!error && edgeData?.ok && edgeData.reply) {
-      return edgeData.reply;
-    }
-    if (error) {
-      const ctx = (error as { context?: Response }).context;
-      if (ctx && typeof ctx.json === 'function') {
-        const statusCode = ctx.status;
-        const errJson = (await ctx.json().catch(() => null)) as { code?: string; error?: string; message?: string } | null;
-        if (statusCode === 404 || errJson?.code === 'NOT_FOUND') {
-          edgeNotDeployed = true;
-        } else if (errJson?.error) {
-          lastNonStaticError = errJson.error;
-        } else if (errJson?.message) {
-          lastNonStaticError = errJson.message;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, 450));
+      }
+      const { data, error } = await supabase.functions.invoke('zacast-ai', {
+        body: payload,
+      });
+      const edgeData = data as { ok?: boolean; reply?: string; error?: string } | null;
+      if (!error && edgeData?.ok && edgeData.reply) {
+        return edgeData.reply;
+      }
+      let errMsg = edgeData?.error || '';
+      if (error) {
+        const ctx = (error as { context?: Response }).context;
+        if (ctx && typeof ctx.json === 'function') {
+          const statusCode = ctx.status;
+          const errJson = (await ctx.json().catch(() => null)) as { code?: string; error?: string; message?: string } | null;
+          if (statusCode === 404 || errJson?.code === 'NOT_FOUND') {
+            edgeNotDeployed = true;
+            break;
+          } else if (errJson?.error) {
+            errMsg = errJson.error;
+          } else if (errJson?.message) {
+            errMsg = errJson.message;
+          }
         }
       }
-    } else if (edgeData?.error) {
-      lastNonStaticError = edgeData.error;
+      if (errMsg) {
+        lastNonStaticError = /high demand|503|overloaded/i.test(errMsg)
+          ? 'ZACAST AI is experiencing high traffic right now. Please tap Retry in a moment.'
+          : errMsg;
+      }
+      if (!/high demand|503|429|temporarily|busy|overloaded/i.test(errMsg)) {
+        break;
+      }
+    } catch {
+      break;
     }
-  } catch {
-    // Fall through to optional hosted API endpoint
   }
 
   // 3. Optional hosted Express API endpoint (when VITE_AI_API_URL is configured to a public URL)

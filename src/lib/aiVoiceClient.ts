@@ -402,46 +402,62 @@ export async function sendAIVoiceTurn(params: {
   }
 
   // Fallback to Supabase Edge Function `zacast-ai` (`mode: 'voice_turn'`) for Android APK & GitHub Pages
-  const { data, error } = await supabase.functions.invoke('zacast-ai', {
-    body: {
-      mode: 'voice_turn',
-      audioBase64: params.audioBase64,
-      mimeType: params.mimeType,
-      voiceName: params.voiceName,
-      history: compactHistory,
-      departmentName: params.departmentName,
-      programmeLevel: params.programmeLevel,
-    },
-  });
-
-  const edgeData = data as {
-    ok?: boolean;
-    transcript?: string;
-    reply?: string;
-    audioBase64?: string | null;
-    mimeType?: string | null;
-    error?: string;
-  } | null;
-
-  if (!error && edgeData?.ok && edgeData.reply) {
-    return {
-      transcript: edgeData.transcript || 'Voice message',
-      reply: edgeData.reply,
-      audioBase64: edgeData.audioBase64 || null,
-      mimeType: edgeData.mimeType || null,
-    };
-  }
-
-  if (error) {
-    const ctx = (error as { context?: Response }).context;
-    if (ctx && typeof ctx.json === 'function') {
-      const errJson = (await ctx.json().catch(() => null)) as { error?: string; message?: string } | null;
-      if (errJson?.error) throw new Error(errJson.error);
-      if (errJson?.message) throw new Error(errJson.message);
+  let lastEdgeError = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      await new Promise((r) => setTimeout(r, 500));
     }
-  } else if (edgeData?.error) {
-    throw new Error(edgeData.error);
+    const { data, error } = await supabase.functions.invoke('zacast-ai', {
+      body: {
+        mode: 'voice_turn',
+        audioBase64: params.audioBase64,
+        mimeType: params.mimeType,
+        voiceName: params.voiceName,
+        history: compactHistory,
+        departmentName: params.departmentName,
+        programmeLevel: params.programmeLevel,
+      },
+    });
+
+    const edgeData = data as {
+      ok?: boolean;
+      transcript?: string;
+      reply?: string;
+      audioBase64?: string | null;
+      mimeType?: string | null;
+      error?: string;
+    } | null;
+
+    if (!error && edgeData?.ok && edgeData.reply) {
+      return {
+        transcript: edgeData.transcript || 'Voice message',
+        reply: edgeData.reply,
+        audioBase64: edgeData.audioBase64 || null,
+        mimeType: edgeData.mimeType || null,
+      };
+    }
+
+    let errMsg = edgeData?.error || '';
+    if (error) {
+      const ctx = (error as { context?: Response }).context;
+      if (ctx && typeof ctx.json === 'function') {
+        const errJson = (await ctx.json().catch(() => null)) as { error?: string; message?: string } | null;
+        errMsg = errJson?.error || errJson?.message || error.message || '';
+      } else {
+        errMsg = error.message || '';
+      }
+    }
+    lastEdgeError = errMsg;
+    if (!/high demand|503|429|temporarily|busy|overloaded/i.test(errMsg)) {
+      break;
+    }
   }
 
-  throw new Error(lastError || 'Voice chat could not reach ZACAST AI. Check your connection and try again.');
+  if (/high demand|503|overloaded/i.test(lastEdgeError)) {
+    throw new Error('ZACAST Voice server is momentarily busy. Tap the mic and try again in a second.');
+  }
+
+  throw new Error(
+    lastEdgeError || lastError || 'Voice chat could not reach ZACAST AI. Check your connection and try again.'
+  );
 }

@@ -135,7 +135,11 @@ async function synthesizeZacastSpeech(
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.includes('NOT_FOUND') && !msg.includes('not found') && !msg.includes('404')) {
+      const isRetryable =
+        /NOT_FOUND|not found|404|503|429|UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED/i.test(
+          msg
+        );
+      if (!isRetryable) {
         throw err;
       }
     }
@@ -497,8 +501,11 @@ async function createServer() {
         } catch (modelErr) {
           lastModelErr = modelErr;
           const errStr = modelErr instanceof Error ? modelErr.message : String(modelErr);
-          // Retry on alternate model only if the model alias isn't available on this project
-          if (!errStr.includes('NOT_FOUND') && !errStr.includes('not found') && !errStr.includes('404')) {
+          const isRetryable =
+            /NOT_FOUND|not found|404|503|429|UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED/i.test(
+              errStr
+            );
+          if (!isRetryable) {
             throw modelErr;
           }
         }
@@ -622,7 +629,11 @@ async function createServer() {
           if (transcript) break;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          if (!msg.includes('NOT_FOUND') && !msg.includes('not found') && !msg.includes('404')) {
+          const isRetryable =
+            /NOT_FOUND|not found|404|503|429|UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED/i.test(
+              msg
+            );
+          if (!isRetryable) {
             throw err;
           }
         }
@@ -666,7 +677,11 @@ async function createServer() {
           if (reply) break;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          if (!msg.includes('NOT_FOUND') && !msg.includes('not found') && !msg.includes('404')) {
+          const isRetryable =
+            /NOT_FOUND|not found|404|503|429|UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED/i.test(
+              msg
+            );
+          if (!isRetryable) {
             throw err;
           }
         }

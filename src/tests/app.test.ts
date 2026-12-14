@@ -16,6 +16,7 @@ import {
   normalizeAdmissionNumber,
   resolveBrandLogoUrl,
   saveDepartmentSelection,
+  supabase,
   validateRegistrationFields,
 } from '../lib/supabase';
 import {
@@ -35,9 +36,11 @@ import {
 } from '../lib/fontPreferences';
 import { askZacastAI } from '../lib/aiAssistant';
 import {
+  AI_VOICE_PRESETS,
   decodeInt16Base64ToFloat32,
   downsampleTo16kHz,
   float32ToInt16Base64,
+  sendAIVoiceTurn,
 } from '../lib/aiVoiceClient';
 import {
   enqueueOutgoingMessage,
@@ -762,4 +765,87 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       expect(screen.getByText(/Computer Science · ND 1 Directory/i)).toBeInTheDocument();
     });
   });
+
+  describe('ZACAST AI Voice Failover & Logo Watermarks', () => {
+    it('retries sendAIVoiceTurn automatically when Gemini returns a transient 503 high demand error', async () => {
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response(null, { status: 404 }))
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              ok: false,
+              error: 'This model is currently experiencing high demand. Spikes in demand are usually temporary.',
+            }),
+            { status: 503, headers: { 'Content-Type': 'application/json' } }
+          )
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              transcript: 'Hello ZACAST',
+              reply: 'Sannu! Ina taimaka maka?',
+              audioBase64: null,
+              mimeType: null,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+
+      const res = await sendAIVoiceTurn({
+        audioBase64: 'AAAA',
+        mimeType: 'audio/webm',
+        voiceName: 'Kore',
+        history: [],
+      });
+
+      expect(res.transcript).toBe('Hello ZACAST');
+      expect(res.reply).toBe('Sannu! Ina taimaka maka?');
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+
+      fetchSpy.mockRestore();
+    });
+
+    it('exposes all 5 voice presets and renders ZACAST logo watermarks in AI chat and Voice overlay', () => {
+      expect(AI_VOICE_PRESETS.map((v) => v.id)).toEqual(['Kore', 'Zephyr', 'Puck', 'Fenrir', 'Charon']);
+
+      Element.prototype.scrollIntoView = vi.fn();
+      const { container } = render(
+        React.createElement(AIChatPanel, {
+          currentUser: {
+            id: 'u-wm-1',
+            full_name: 'Aisha Bello',
+            admission_number: '36202',
+            serial_number: 42,
+            phone_number: '09133584294',
+            avatar_url: null,
+            about: '',
+            department: 'Computer Science',
+            programme_level: 'ND 2',
+            is_verified: true,
+            account_status: 'active',
+            is_online: true,
+            last_seen_at: null,
+            created_at: '2026-12-12T10:00:00Z',
+            updated_at: '2026-12-12T10:00:00Z',
+          },
+        })
+      );
+
+      const chatWatermarks = container.querySelectorAll('img[src*="zacast-logo.png"]');
+      expect(chatWatermarks.length).toBeGreaterThanOrEqual(1);
+
+      fireEvent.click(screen.getByRole('button', { name: /start zacast ai voice chat/i }));
+      const voiceMenuBtn = screen.getByRole('button', { name: /choose zacast ai voice/i });
+      fireEvent.click(voiceMenuBtn);
+
+      expect(screen.getByText('Select AI Voice (5)')).toBeInTheDocument();
+      for (const preset of AI_VOICE_PRESETS) {
+        expect(screen.getByText(preset.label)).toBeInTheDocument();
+      }
+      fireEvent.click(screen.getByRole('button', { name: /back to text chat/i }));
+    });
+  });
 });
+

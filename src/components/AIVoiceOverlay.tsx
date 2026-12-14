@@ -195,6 +195,7 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
   const voiceRef = useRef(selectedVoice);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
+  const turnMeterCleanupRef = useRef<(() => void) | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -260,6 +261,10 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
   }, []);
 
   const stopTurnRecorder = useCallback(() => {
+    turnMeterCleanupRef.current?.();
+    turnMeterCleanupRef.current = null;
+    setAudioLevel(0);
+
     const rec = mediaRecorderRef.current;
     if (rec && rec.state !== 'inactive') {
       try {
@@ -285,19 +290,26 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
     aiTranscriptAccRef.current = '';
   }, []);
 
-  // Real-time Gemini Live connection lifecycle
+  // Unmount cleanup (keeps turn-mode voice switches from cancelling playback)
   useEffect(() => {
     mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      commitTurnIfPresent();
+      stopLiveResources();
+      stopTurnRecorder();
+      stopZacastSpeech();
+    };
+  }, [commitTurnIfPresent, stopLiveResources, stopTurnRecorder]);
+
+  // Real-time Gemini Live connection lifecycle
+  useEffect(() => {
     const wsUrl = buildLiveWebSocketUrl(selectedVoice);
 
     if (!wsUrl) {
       setEngineMode('turn');
-      setStatus('ready');
-      return () => {
-        mountedRef.current = false;
-        stopTurnRecorder();
-        stopZacastSpeech();
-      };
+      setStatus((prev) => (prev === 'connecting' ? 'ready' : prev));
+      return;
     }
 
     setEngineMode('live');
@@ -464,35 +476,102 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
 
     return () => {
       cancelled = true;
-      mountedRef.current = false;
       window.clearTimeout(connectTimer);
       commitTurnIfPresent();
       stopLiveResources();
-      stopTurnRecorder();
-      stopZacastSpeech();
     };
-  }, [commitTurnIfPresent, selectedVoice, stopLiveResources, stopTurnRecorder]);
+  }, [commitTurnIfPresent, selectedVoice, stopLiveResources]);
 
   // Voice-Turn Recorder controls (used automatically on Capacitor APK / GitHub Pages or if Live WS falls back)
   const startTurnRecording = async () => {
     if (status === 'thinking') return;
     stopZacastSpeech();
+    turnMeterCleanupRef.current?.();
+    turnMeterCleanupRef.current = null;
     setErrorMessage(null);
     setMuted(false);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       micStreamRef.current = stream;
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : MediaRecorder.isTypeSupported('audio/mp4')
-          ? 'audio/mp4'
-          : 'audio/webm';
-      const recorder = new MediaRecorder(stream, { mimeType });
+
+      // Live microphone waveform meter for turn mode (APK & static WebView)
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const meterCtx = new AudioCtx();
+          if (meterCtx.state === 'suspended') {
+            void meterCtx.resume().catch(() => {});
+          }
+          const src = meterCtx.createMediaStreamSource(stream);
+          const analyser = meterCtx.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          const dataArray = new Uint8Array(analyser.fftSize);
+          const timerId = window.setInterval(() => {
+            if (!mountedRef.current) return;
+            analyser.getByteTimeDomainData(dataArray);
+            let sumSq = 0;
+            for (let i = 0; i < dataArray.length; i += 4) {
+              const v = (dataArray[i] - 128) / 128;
+              sumSq += v * v;
+            }
+            const rms = Math.sqrt(sumSq / Math.max(1, Math.floor(dataArray.length / 4)));
+            setAudioLevel(Math.min(1, rms * 5.5));
+          }, 80);
+          turnMeterCleanupRef.current = () => {
+            window.clearInterval(timerId);
+            try {
+              src.disconnect();
+            } catch {
+              // Ignore
+            }
+            if (meterCtx.state !== 'closed') {
+              void meterCtx.close().catch(() => {});
+            }
+          };
+        }
+      } catch {
+        // Non-fatal: waveform still animates smoothly without AnalyserNode
+      }
+
+      const preferredMime =
+        typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function'
+          ? MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+            ? 'audio/webm;codecs=opus'
+            : MediaRecorder.isTypeSupported('audio/mp4')
+              ? 'audio/mp4'
+              : MediaRecorder.isTypeSupported('audio/webm')
+                ? 'audio/webm'
+                : ''
+          : '';
+
+      let recorder: MediaRecorder;
+      try {
+        recorder = preferredMime
+          ? new MediaRecorder(stream, { mimeType: preferredMime })
+          : new MediaRecorder(stream);
+      } catch {
+        recorder = new MediaRecorder(stream);
+      }
+
+      const actualMime = (recorder.mimeType || preferredMime || 'audio/webm').split(';')[0];
       recordedChunksRef.current = [];
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) recordedChunksRef.current.push(e.data);
       };
       recorder.onstop = async () => {
+        turnMeterCleanupRef.current?.();
+        turnMeterCleanupRef.current = null;
+        setAudioLevel(0);
+
         const chunks = recordedChunksRef.current;
         recordedChunksRef.current = [];
         stream.getTracks().forEach((t) => t.stop());
@@ -501,8 +580,8 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
           setStatus('ready');
           return;
         }
-        const blob = new Blob(chunks, { type: mimeType });
-        if (blob.size < 400) {
+        const blob = new Blob(chunks, { type: actualMime });
+        if (blob.size < 350) {
           setStatus('ready');
           return;
         }
@@ -511,7 +590,7 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
           const base64 = await blobToBase64(blob);
           const result = await sendAIVoiceTurn({
             audioBase64: base64,
-            mimeType: mimeType.split(';')[0],
+            mimeType: actualMime,
             voiceName: voiceRef.current,
             history: historyRef.current,
             departmentName,
@@ -523,10 +602,15 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
           onTurnCompleteRef.current(result.transcript, result.reply);
 
           setStatus('speaking');
-          if (result.audioBase64) {
-            await playAudioBase64(result.audioBase64, result.mimeType || 'audio/wav');
-          } else {
-            await playZacastSpeech(result.reply, voiceRef.current);
+          try {
+            if (result.audioBase64) {
+              await playAudioBase64(result.audioBase64, result.mimeType || 'audio/wav');
+            } else {
+              await playZacastSpeech(result.reply, voiceRef.current);
+            }
+          } catch {
+            // Android WebView / Safari autoplay fallback
+            await speakWithBrowserTTS(result.reply, voiceRef.current);
           }
           if (mountedRef.current) setStatus('ready');
         } catch (err) {
@@ -540,6 +624,8 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
       recorder.start(200);
       setStatus('recording');
     } catch {
+      turnMeterCleanupRef.current?.();
+      turnMeterCleanupRef.current = null;
       setErrorMessage('Microphone permission is required for voice chat.');
       setStatus('error');
     }
@@ -549,11 +635,20 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
     const rec = mediaRecorderRef.current;
     if (rec && rec.state !== 'inactive') {
       rec.stop();
+    } else {
+      setStatus('ready');
     }
   };
 
   const handleToggleMic = () => {
     if (engineMode === 'live') {
+      if (status === 'error') {
+        stopLiveResources();
+        setEngineMode('turn');
+        setErrorMessage(null);
+        void startTurnRecording();
+        return;
+      }
       const next = !muted;
       setMuted(next);
       if (next && wsRef.current?.readyState === WebSocket.OPEN) {
@@ -596,10 +691,13 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
     onChangeVoice(preset);
     setMenuOpen(false);
     if (engineMode === 'turn') {
+      setStatus('speaking');
       try {
         await playZacastSpeech(`Voice changed to ${preset}. I am ready to help.`, preset);
       } catch {
         await speakWithBrowserTTS(`Voice changed to ${preset}`, preset);
+      } finally {
+        if (mountedRef.current) setStatus('ready');
       }
     }
   };
@@ -651,6 +749,21 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
     >
       {/* Crisp white rounded phone bezel matching mockup */}
       <div className="relative w-full max-w-md h-full rounded-[28px] border-[3px] border-white bg-[radial-gradient(circle_at_50%_26%,#A8F1BE_0%,#EAFCF0_42%,#FFFFFF_74%,#C2F3D1_100%)] shadow-2xl flex flex-col justify-between overflow-hidden">
+        {/* Centered ZACAST Logo Watermark */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none select-none absolute inset-0 flex flex-col items-center justify-center z-0 gap-1"
+        >
+          <img
+            src={getDefaultZacastLogoUrl()}
+            alt=""
+            className="w-64 h-64 object-contain opacity-[0.065]"
+          />
+          <span className="font-display text-[10px] font-extrabold tracking-[0.24em] uppercase text-[#006B2E]/20">
+            ZACAST STUDENT CONNECT
+          </span>
+        </div>
+
         {/* Top Green App Header */}
         <div className="relative z-20 bg-gradient-to-r from-[#007B32] via-[#008637] to-[#006F2D] text-white px-4 py-3.5 flex items-center justify-between gap-2 shrink-0 shadow-sm">
           <div className="flex items-center gap-2.5 min-w-0">
