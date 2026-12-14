@@ -41,6 +41,7 @@ import {
   X,
   AlertCircle,
   Download,
+  Megaphone,
   RefreshCw,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
@@ -83,6 +84,17 @@ import {
   getStandaloneEmojiCount,
   type TextFormatType,
 } from '../lib/textFormatter';
+import {
+  buildLectureAnnouncementMessage,
+  LECTURE_ANNOUNCEMENT_HEADING,
+  parseLectureAnnouncementMessage,
+  type LectureSlot,
+} from '../lib/announcementCodec';
+import {
+  loadCachedChatMessages,
+  mergeCachedAndRemoteMessages,
+  saveCachedChatMessages,
+} from '../lib/offlineChatCache';
 import type {
   AppRole,
   ConversationSummary,
@@ -168,6 +180,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [mentionCandidates, setMentionCandidates] = useState<Profile[]>([]);
   const [mentionTrigger, setMentionTrigger] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [lectureModalOpen, setLectureModalOpen] = useState(false);
+  const [lectureSlots, setLectureSlots] = useState<LectureSlot[]>([
+    { courseCode: '', courseTitle: '', lecturer: '', time: '', venue: '' },
+  ]);
+  const [announcedBy, setAnnouncedBy] = useState(currentUser.full_name || '');
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -195,6 +212,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     if (globalRole === 'super_admin' || globalRole === 'admin') return true;
     return isGroup && conversation.group?.my_group_role === 'leader';
   }, [globalRole, isGroup, conversation.group]);
+
+  const canAnnounceLecture = useMemo(
+    () => globalRole === 'super_admin' || globalRole === 'admin' || Boolean(currentUser.is_lecturer),
+    [globalRole, currentUser.is_lecturer]
+  );
 
   const refreshConvTimerRef = useRef<number | null>(null);
   const debouncedRefreshConversations = useCallback(() => {
@@ -291,8 +313,17 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   const loadMessages = useCallback(
     async (beforeIso?: string) => {
-      if (!beforeIso) setLoading(true);
-      else setLoadingOlder(true);
+      const cachedMsgs = !beforeIso ? loadCachedChatMessages(conversation.id) : [];
+      if (!beforeIso) {
+        if (cachedMsgs.length > 0) {
+          setMessages(cachedMsgs);
+          setLoading(false);
+        } else {
+          setLoading(true);
+        }
+      } else {
+        setLoadingOlder(true);
+      }
       setErrorMsg(null);
 
       try {
@@ -355,10 +386,19 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           }));
 
         if (!beforeIso) {
-          setMessages([...fetched, ...queued]);
+          const mergedRemote = mergeCachedAndRemoteMessages(
+            cachedMsgs.filter((m) => !hiddenSet.has(m.id)),
+            fetched
+          );
+          saveCachedChatMessages(conversation.id, mergedRemote);
+          setMessages([...mergedRemote, ...queued]);
           setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'auto' }), 60);
         } else {
-          setMessages((prev) => [...fetched, ...prev]);
+          setMessages((prev) => {
+            const combined = [...fetched, ...prev];
+            saveCachedChatMessages(conversation.id, combined);
+            return combined;
+          });
         }
 
         await resolveAttachmentUrls(fetched);
@@ -394,7 +434,31 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           debouncedRefreshConversations();
         }
       } catch (err) {
-        setErrorMsg(extractSupabaseErrorMessage(err, 'Failed to load messages.'));
+        if (!beforeIso && cachedMsgs.length > 0) {
+          const queued = loadQueuedMessages()
+            .filter((q) => q.conversationId === conversation.id)
+            .map<MessageRecord>((q) => ({
+              id: q.clientMsgId,
+              conversation_id: q.conversationId,
+              sender_id: q.senderId,
+              message_type: 'text',
+              body: q.body,
+              reply_to_message_id: q.replyToMessageId,
+              forwarded_from_message_id: null,
+              is_edited: false,
+              edited_at: null,
+              is_deleted_for_everyone: false,
+              deleted_at: null,
+              client_msg_id: q.clientMsgId,
+              created_at: q.createdAt,
+              sender: currentUser,
+              local_status: q.status,
+            }));
+          setMessages([...cachedMsgs, ...queued]);
+          setErrorMsg(null);
+        } else {
+          setErrorMsg(extractSupabaseErrorMessage(err, 'Failed to load messages.'));
+        }
       } finally {
         setLoading(false);
         setLoadingOlder(false);
@@ -439,6 +503,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   useEffect(() => {
     void loadMessages();
   }, [loadMessages]);
+
+  useEffect(() => {
+    if (!loading && messages.length > 0) {
+      saveCachedChatMessages(
+        conversation.id,
+        messages.filter((m) => !m.local_status)
+      );
+    }
+  }, [conversation.id, loading, messages]);
 
   useEffect(() => {
     if (isOnline) {
@@ -908,6 +981,119 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         createdAt: nowIso,
       });
       updateQueuedMessageStatus(clientMsgId, 'failed', err instanceof Error ? err.message : 'Poll send failed');
+      setMessages((prev) =>
+        prev.map((m) => (m.id === clientMsgId ? { ...m, local_status: 'failed' } : m))
+      );
+    }
+  };
+
+  const handleSendLectureAnnouncement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canPost || !canAnnounceLecture) return;
+
+    const validLectures = lectureSlots.filter(
+      (l) => l.courseCode.trim() && l.courseTitle.trim() && l.lecturer.trim() && l.time.trim() && l.venue.trim()
+    );
+    if (validLectures.length === 0) {
+      setErrorMsg('Please fill all 5 lecture fields before sending.');
+      return;
+    }
+
+    const formattedBody = buildLectureAnnouncementMessage({
+      lectures: validLectures,
+      announcedBy: announcedBy.trim() || currentUser.full_name,
+    });
+
+    const clientMsgId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    setLectureModalOpen(false);
+    setLectureSlots([{ courseCode: '', courseTitle: '', lecturer: '', time: '', venue: '' }]);
+    setShowAttachMenu(false);
+
+    const optimisticMsg: MessageRecord = {
+      id: clientMsgId,
+      conversation_id: conversation.id,
+      sender_id: currentUser.id,
+      message_type: 'text',
+      body: formattedBody,
+      reply_to_message_id: null,
+      forwarded_from_message_id: null,
+      is_edited: false,
+      edited_at: null,
+      is_deleted_for_everyone: false,
+      deleted_at: null,
+      client_msg_id: clientMsgId,
+      created_at: nowIso,
+      sender: currentUser,
+      reactions: [],
+      receipts: [],
+      local_status: isOnline ? 'sending' : 'pending',
+    };
+
+    setMessages((prev) => [...prev, optimisticMsg]);
+    setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 15);
+
+    if (!isOnline) {
+      enqueueOutgoingMessage({
+        clientMsgId,
+        conversationId: conversation.id,
+        senderId: currentUser.id,
+        body: formattedBody,
+        replyToMessageId: null,
+        createdAt: nowIso,
+      });
+      return;
+    }
+
+    try {
+      const { data: insertedRow, error } = await supabase
+        .from('messages')
+        .insert({
+          conversation_id: conversation.id,
+          sender_id: currentUser.id,
+          message_type: 'text',
+          body: formattedBody,
+          client_msg_id: clientMsgId,
+        })
+        .select('*, sender:profiles!messages_sender_id_fkey(id, full_name, avatar_url, admission_number)')
+        .single();
+      if (error) throw error;
+
+      if (insertedRow) {
+        const realMsg: MessageRecord = {
+          ...(insertedRow as MessageRecord),
+          attachments: [],
+          reactions: [],
+          receipts: [],
+        };
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === clientMsgId || m.client_msg_id === clientMsgId ? realMsg : m
+          )
+        );
+      }
+
+      if (!isGroup && conversation.other_user) {
+        void triggerRemotePush({
+          recipientIds: [conversation.other_user.id],
+          title: `📢 ${LECTURE_ANNOUNCEMENT_HEADING}`,
+          body: `${validLectures[0].courseCode} — ${validLectures[0].time} @ ${validLectures[0].venue}`,
+          url: `/?chat=${conversation.id}`,
+          notificationType: 'announcement',
+          tag: `lecture-${conversation.id}`,
+        });
+      }
+      debouncedRefreshConversations();
+    } catch (err) {
+      enqueueOutgoingMessage({
+        clientMsgId,
+        conversationId: conversation.id,
+        senderId: currentUser.id,
+        body: formattedBody,
+        replyToMessageId: null,
+        createdAt: nowIso,
+      });
+      updateQueuedMessageStatus(clientMsgId, 'failed', err instanceof Error ? err.message : 'Announcement send failed');
       setMessages((prev) =>
         prev.map((m) => (m.id === clientMsgId ? { ...m, local_status: 'failed' } : m))
       );
@@ -2273,6 +2459,65 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                             );
                           }
 
+                          const lectureAnnouncement =
+                            msg.message_type === 'text'
+                              ? parseLectureAnnouncementMessage(msg.body)
+                              : null;
+                          if (lectureAnnouncement) {
+                            return (
+                              <div className="min-w-[235px] max-w-sm rounded-xl bg-gradient-to-br from-[#F0FAF3] via-white to-[#FEFCE8] dark:from-[#0E291C] dark:via-[#111B21] dark:to-[#1F2413] border-2 border-[#00843D] dark:border-[#10B981] p-3.5 shadow-sm space-y-3">
+                                <div className="flex items-center justify-center gap-1.5 pb-2 border-b-2 border-[#EAB308] text-center">
+                                  <span aria-hidden="true" className="text-base">📢📣</span>
+                                  <h4 className="font-display text-xs sm:text-[13px] font-black uppercase tracking-wide text-[#007A33] dark:text-[#4ADE80] leading-snug">
+                                    {lectureAnnouncement.heading}
+                                  </h4>
+                                  <span aria-hidden="true" className="text-base">🔊</span>
+                                </div>
+
+                                <div className="space-y-3">
+                                  {lectureAnnouncement.lectures.map((lec, lIdx) => (
+                                    <div
+                                      key={lIdx}
+                                      className="rounded-lg bg-white/90 dark:bg-black/25 border border-[#00843D]/20 dark:border-emerald-500/25 p-2.5 space-y-1.5 font-display"
+                                    >
+                                      {lectureAnnouncement.lectures.length > 1 && (
+                                        <p className="text-[11px] font-black uppercase tracking-wider text-[#B45309] dark:text-[#FACC15]">
+                                          LECTURE {lIdx + 1}
+                                        </p>
+                                      )}
+                                      <p className="text-xs font-extrabold text-slate-900 dark:text-white leading-snug">
+                                        <span className="text-[#007A33] dark:text-emerald-300">COURSE CODE: </span>
+                                        {lec.courseCode}
+                                      </p>
+                                      <p className="text-xs font-extrabold text-slate-900 dark:text-white leading-snug">
+                                        <span className="text-[#007A33] dark:text-emerald-300">COURSE TITLE: </span>
+                                        {lec.courseTitle}
+                                      </p>
+                                      <p className="text-xs font-extrabold text-slate-900 dark:text-white leading-snug">
+                                        <span className="text-[#007A33] dark:text-emerald-300">LECTURER: </span>
+                                        {lec.lecturer}
+                                      </p>
+                                      <p className="text-xs font-extrabold text-slate-900 dark:text-white leading-snug">
+                                        <span className="text-[#007A33] dark:text-emerald-300">TIME: </span>
+                                        {lec.time}
+                                      </p>
+                                      <p className="text-xs font-extrabold text-slate-900 dark:text-white leading-snug">
+                                        <span className="text-[#007A33] dark:text-emerald-300">VENUE: </span>
+                                        {lec.venue}
+                                      </p>
+                                    </div>
+                                  ))}
+                                </div>
+
+                                <div className="pt-1.5 border-t border-[#00843D]/25 dark:border-emerald-500/25 flex items-center justify-between gap-2 font-display">
+                                  <span className="text-[11px] font-black uppercase tracking-wide text-[#007A33] dark:text-[#FACC15]">
+                                    ANNOUNCED BY: {lectureAnnouncement.announcedBy}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          }
+
                           if (msg.body && msg.message_type !== 'voice') {
                             const emojiCount = getStandaloneEmojiCount(msg.body);
                             if (emojiCount > 0) {
@@ -2723,7 +2968,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 className="fixed inset-0 z-30"
                 onClick={() => setShowAttachMenu(false)}
               />
-              <div className="fixed bottom-16 right-3 sm:right-auto sm:left-auto w-56 max-w-[calc(100vw-1.5rem)] rounded-2xl bg-white dark:bg-[#233138] border border-slate-200 dark:border-[#2A3942] shadow-xl py-1.5 z-40 text-xs">
+              <div className="fixed bottom-16 right-3 sm:right-auto sm:left-auto w-60 max-w-[calc(100vw-1.5rem)] rounded-2xl bg-white dark:bg-[#233138] border border-slate-200 dark:border-[#2A3942] shadow-xl py-1.5 z-40 text-xs">
                 <button
                   type="button"
                   onClick={() => imageInputRef.current?.click()}
@@ -2736,7 +2981,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   onClick={() => fileInputRef.current?.click()}
                   className="w-full px-4 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
                 >
-                  <FileText className="w-4 h-4 text-[#0B2348] dark:text-blue-300" /> Document / File
+                  <FileText className="w-4 h-4 text-[#007A33] dark:text-emerald-300" /> Document / File
                 </button>
                 <button
                   type="button"
@@ -2748,6 +2993,19 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 >
                   <BarChart3 className="w-4 h-4 text-amber-600" /> Create Poll
                 </button>
+                {canAnnounceLecture && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAttachMenu(false);
+                      setAnnouncedBy(currentUser.full_name || '');
+                      setLectureModalOpen(true);
+                    }}
+                    className="w-full px-4 py-2.5 text-left hover:bg-emerald-50 dark:hover:bg-[#182229] flex items-center gap-2.5 font-bold text-[#007A33] dark:text-[#4ADE80] cursor-pointer border-t border-slate-100 dark:border-[#2A3942]"
+                  >
+                    <Megaphone className="w-4 h-4 text-[#00843D] dark:text-[#FACC15]" /> Lecture Announcement
+                  </button>
+                )}
               </div>
             </>
           )}
@@ -3024,6 +3282,201 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         )}
       </AnimatePresence>
 
+      {/* Lecture Announcement Modal (Admin / Super Admin / Lecturer) */}
+      <AnimatePresence>
+        {lectureModalOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          >
+            <motion.form
+              initial={{ opacity: 0, scale: 0.96, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 10 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              onSubmit={handleSendLectureAnnouncement}
+              className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 border-2 border-[#00843D] p-5 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto scroll-smooth-touch font-display"
+            >
+              <div className="flex items-start justify-between gap-2 pb-3 border-b-2 border-[#EAB308]">
+                <div className="flex items-center gap-2">
+                  <span aria-hidden="true" className="text-xl">📢📣</span>
+                  <div>
+                    <h3 className="text-sm sm:text-base font-black text-[#007A33] dark:text-[#4ADE80] uppercase leading-tight">
+                      {LECTURE_ANNOUNCEMENT_HEADING}
+                    </h3>
+                    <p className="text-[11px] font-semibold text-slate-500 mt-0.5">
+                      Announce 1 or 2 lectures at once — published in bold to the chat
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLectureModalOpen(false)}
+                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-4">
+                {lectureSlots.map((slot, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-xl border border-[#00843D]/25 bg-[#F4F8F5] dark:bg-slate-800/70 p-3.5 space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-black uppercase tracking-wider text-[#007A33] dark:text-[#FACC15]">
+                        Lecture {idx + 1} Details
+                      </span>
+                      {lectureSlots.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setLectureSlots((prev) => prev.filter((_, i) => i !== idx))}
+                          className="text-[11px] font-bold text-red-600 hover:underline cursor-pointer"
+                        >
+                          Remove Lecture {idx + 1}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-black uppercase mb-1 text-slate-700 dark:text-slate-200">
+                          COURSE CODE *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={slot.courseCode}
+                          onChange={(e) =>
+                            setLectureSlots((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, courseCode: e.target.value } : item))
+                            )
+                          }
+                          placeholder="e.g. COM 221"
+                          className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold uppercase focus:outline-none focus:ring-2 focus:ring-[#00843D]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-black uppercase mb-1 text-slate-700 dark:text-slate-200">
+                          COURSE TITLE *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={slot.courseTitle}
+                          onChange={(e) =>
+                            setLectureSlots((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, courseTitle: e.target.value } : item))
+                            )
+                          }
+                          placeholder="e.g. Basic Fortran Programming"
+                          className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold focus:outline-none focus:ring-2 focus:ring-[#00843D]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-black uppercase mb-1 text-slate-700 dark:text-slate-200">
+                          LECTURER *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={slot.lecturer}
+                          onChange={(e) =>
+                            setLectureSlots((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, lecturer: e.target.value } : item))
+                            )
+                          }
+                          placeholder="e.g. Mal. Ahmad Bello"
+                          className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold focus:outline-none focus:ring-2 focus:ring-[#00843D]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-black uppercase mb-1 text-slate-700 dark:text-slate-200">
+                          TIME *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={slot.time}
+                          onChange={(e) =>
+                            setLectureSlots((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, time: e.target.value } : item))
+                            )
+                          }
+                          placeholder="e.g. 8:00 AM - 10:00 AM"
+                          className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold focus:outline-none focus:ring-2 focus:ring-[#00843D]"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-black uppercase mb-1 text-slate-700 dark:text-slate-200">
+                          VENUE *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={slot.venue}
+                          onChange={(e) =>
+                            setLectureSlots((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, venue: e.target.value } : item))
+                            )
+                          }
+                          placeholder="e.g. CS Hardware Lab 1"
+                          className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold focus:outline-none focus:ring-2 focus:ring-[#00843D]"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+
+                {lectureSlots.length < 2 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setLectureSlots((prev) => [
+                        ...prev,
+                        { courseCode: '', courseTitle: '', lecturer: '', time: '', venue: '' },
+                      ])
+                    }
+                    className="w-full min-h-[40px] rounded-xl border-2 border-dashed border-[#00843D]/40 text-xs font-black text-[#007A33] dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" /> Add 2nd Lecture (Announce 2 Lectures Together)
+                  </button>
+                )}
+
+                <div>
+                  <label className="block text-[11px] font-black uppercase mb-1 text-slate-700 dark:text-slate-200">
+                    ANNOUNCED BY (YOUR NAME) *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={announcedBy}
+                    onChange={(e) => setAnnouncedBy(e.target.value)}
+                    placeholder="Enter name of Admin / Class Rep announcing"
+                    className="w-full min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-[#00843D]"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                className="w-full min-h-[46px] rounded-xl bg-gradient-to-r from-[#007A33] to-[#00843D] hover:from-[#00662A] hover:to-[#007032] text-white text-sm font-black inline-flex items-center justify-center gap-2 cursor-pointer shadow-sm"
+              >
+                <Megaphone className="w-4 h-4 text-[#FACC15]" /> Send Bold Lecture Announcement
+              </button>
+            </motion.form>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Report Modal */}
       {reportModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
@@ -3031,7 +3484,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             onSubmit={handleSubmitReport}
             className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-xl space-y-3"
           >
-            <h3 className="text-sm font-bold text-[#0B2348] dark:text-white">Report to Admins</h3>
+            <h3 className="text-sm font-bold text-[#007A33] dark:text-white">Report to Admins</h3>
             <textarea
               value={reportReason}
               onChange={(e) => setReportReason(e.target.value)}

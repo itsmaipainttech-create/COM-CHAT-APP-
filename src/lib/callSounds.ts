@@ -35,6 +35,35 @@ export function unlockCallAudio(): void {
   }
 }
 
+export function playMessageNotificationSound(enabled = true): void {
+  if (!enabled) return;
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    const now = ctx.currentTime;
+    const playChime = (freq: number, offset: number, dur: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + offset);
+      gain.gain.setValueAtTime(0.0001, now + offset);
+      gain.gain.linearRampToValueAtTime(0.11, now + offset + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + offset);
+      osc.stop(now + offset + dur + 0.02);
+    };
+    playChime(987.77, 0, 0.14); // B5
+    playChime(1318.51, 0.09, 0.22); // E6 crisp WhatsApp-style ding
+  } catch {
+    // Ignore autoplay restriction
+  }
+}
+
 export function startCallRingAndVibration(
   mode: RingMode,
   options: { soundEnabled?: boolean; vibrationEnabled?: boolean } = {}

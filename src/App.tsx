@@ -23,20 +23,32 @@ import {
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { Capacitor } from '@capacitor/core';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
-import { getHighestRole, getRoleDisplayLabel, supabase } from './lib/supabase';
+import { usePWAInstall } from './hooks/usePWAInstall';
+import {
+  claimPendingStudentMessages,
+  clearDepartmentSelection,
+  DEFAULT_CS_DEPARTMENT,
+  fetchDepartments,
+  getHighestRole,
+  getRoleDisplayLabel,
+  supabase,
+} from './lib/supabase';
 import { getAppLockConfig, isAppLockEnabled } from './lib/appLock';
 import { initFontPreferences } from './lib/fontPreferences';
-import { unlockCallAudio } from './lib/callSounds';
+import { playMessageNotificationSound, unlockCallAudio } from './lib/callSounds';
 import type {
   AppRole,
   CallType,
   ConversationSummary,
+  DepartmentRecord,
   MainTab,
   NotificationRecord,
   Profile,
   UserPreferences,
 } from './types/database';
 import { SplashScreen } from './components/SplashScreen';
+import { PWAInstallScreen } from './components/PWAInstallScreen';
+import { PermissionPromptModal } from './components/PermissionPromptModal';
 import { AppLockScreen } from './components/AppLockScreen';
 import { OfflineScreen } from './components/OfflineScreen';
 import { AuthScreen } from './components/AuthScreen';
@@ -74,6 +86,14 @@ function readCachedJson<T>(key: string, fallback: T): T {
 
 export default function App() {
   const [showSplash, setShowSplash] = useState(true);
+  const { isInstalled } = usePWAInstall();
+  const [showInstallGate, setShowInstallGate] = useState<boolean>(() => {
+    if (Capacitor.isNativePlatform()) return false;
+    return sessionStorage.getItem('zacast_install_gate_seen') !== '1';
+  });
+  const [showPermissionModal, setShowPermissionModal] = useState(false);
+  const [departments, setDepartments] = useState<DepartmentRecord[]>([DEFAULT_CS_DEPARTMENT]);
+
   const { isOnline, isChecking, recheckConnection } = useOnlineStatus();
   const [viewCachedOffline, setViewCachedOffline] = useState(false);
 
@@ -112,13 +132,55 @@ export default function App() {
   const hiddenSinceRef = useRef<number | null>(null);
   const convDebounceRef = useRef<number | null>(null);
   const selectedConvIdRef = useRef<string | null>(null);
+  const profileRef = useRef<Profile | null>(null);
 
   useEffect(() => {
     selectedConvIdRef.current = selectedConvId;
   }, [selectedConvId]);
 
+  useEffect(() => {
+    profileRef.current = profile;
+  }, [profile]);
+
   const globalRole = useMemo(() => getHighestRole(roles), [roles]);
   const isAdmin = globalRole === 'super_admin' || globalRole === 'admin';
+
+  // Active Department Branding (dynamically switches Logo & Name based on user's Department)
+  const activeDepartment = useMemo(() => {
+    if (!profile) return DEFAULT_CS_DEPARTMENT;
+    const matched = departments.find(
+      (d) =>
+        (profile.department_id && d.id === profile.department_id) ||
+        d.name.toLowerCase() === (profile.department || '').toLowerCase()
+    );
+    return matched || DEFAULT_CS_DEPARTMENT;
+  }, [departments, profile]);
+
+  const activeBrandLogo = activeDepartment.logo_url || `${import.meta.env.BASE_URL}zacast-logo.png`;
+  const activeBrandTitle =
+    activeDepartment.name === 'Computer Science'
+      ? 'ZACAST STUDENT CONNECT'
+      : `${activeDepartment.name.toUpperCase()} CONNECT`;
+
+  // Strictly scoped profiles & notifications for current user's Department & ND Level
+  const scopedProfiles = useMemo(() => {
+    if (!profile) return allProfiles;
+    if (globalRole === 'super_admin') return allProfiles;
+    const myDeptId = profile.department_id;
+    const myDeptName = (profile.department || 'Computer Science').toLowerCase();
+    const myLevel = profile.programme_level || 'ND 2';
+    const isAllLevelLec = Boolean(profile.is_lecturer && myLevel.toLowerCase().includes('all'));
+
+    return allProfiles.filter((p) => {
+      if (p.id === profile.id) return true;
+      const sameDept = myDeptId && p.department_id
+        ? p.department_id === myDeptId
+        : (p.department || 'Computer Science').toLowerCase() === myDeptName;
+      if (!sameDept) return false;
+      if (isAllLevelLec || p.is_lecturer) return true;
+      return (p.programme_level || 'ND 2') === myLevel;
+    });
+  }, [allProfiles, globalRole, profile]);
 
   const syncAppLockFlag = useCallback((uid: string | null) => {
     setAppLockEnabled(isAppLockEnabled(uid));
@@ -160,7 +222,7 @@ export default function App() {
       }
       try {
         const { StatusBar, Style } = await import('@capacitor/status-bar');
-        await StatusBar.setBackgroundColor({ color: theme === 'dark' ? '#202C33' : '#0B2348' });
+        await StatusBar.setBackgroundColor({ color: theme === 'dark' ? '#202C33' : '#00843D' });
         await StatusBar.setStyle({ style: Style.Dark });
       } catch {
         // Ignore
@@ -289,12 +351,15 @@ export default function App() {
 
   const loadUserContext = useCallback(async (uid: string) => {
     try {
-      const [{ data: prof }, { data: roleRows }, { data: prefRow }, { data: dirProfiles }] = await Promise.all([
+      const [{ data: prof }, { data: roleRows }, { data: prefRow }, { data: dirProfiles }, deptList] = await Promise.all([
         supabase.from('profiles').select('*').eq('id', uid).maybeSingle(),
         supabase.from('user_roles').select('role').eq('user_id', uid),
         supabase.from('user_preferences').select('*').eq('user_id', uid).maybeSingle(),
         supabase.from('profiles').select('*').eq('account_status', 'active').order('full_name'),
+        fetchDepartments(),
       ]);
+
+      setDepartments(deptList);
 
       if (prof) {
         setProfile(prof as Profile);
@@ -302,6 +367,9 @@ export default function App() {
           localStorage.setItem(CACHED_PROFILE_KEY, JSON.stringify(prof));
         } catch {
           // Ignore cache write errors
+        }
+        if (localStorage.getItem(`zacast_perms_prompted_v1:${uid}`) !== '1') {
+          setShowPermissionModal(true);
         }
       }
       if (roleRows) {
@@ -439,7 +507,7 @@ export default function App() {
     setNotifications((data || []) as NotificationRecord[]);
   }, []);
 
-  // Load initial data when signed in
+  // Load initial data when signed in (+ auto-claim any pre-account pending student messages)
   useEffect(() => {
     if (!authReady) return;
     if (!authUserId) {
@@ -448,6 +516,11 @@ export default function App() {
     }
     if (!isOnline) return;
     void loadUserContext(authUserId);
+    void claimPendingStudentMessages().then((claimedCount) => {
+      if (claimedCount > 0) {
+        void loadConversations(authUserId);
+      }
+    });
     void loadConversations(authUserId);
     void loadNotifications(authUserId);
     void loadActiveStatusUsers();
@@ -490,24 +563,44 @@ export default function App() {
         { event: '*', schema: 'public', table: 'notifications', filter: `recipient_id=eq.${authUserId}` },
         (payload) => {
           void loadNotifications(authUserId);
-          // Show instant browser notification if user enabled alerts
-          if (
-            payload.eventType === 'INSERT' &&
-            typeof Notification !== 'undefined' &&
-            Notification.permission === 'granted' &&
-            localStorage.getItem(`zacast_alerts_enabled:${authUserId}`) === '1'
-          ) {
-            const rec = payload.new as Partial<NotificationRecord>;
+          // Instant WhatsApp-style alert + chime scoped strictly to user's Department & ND
+          if (payload.eventType === 'INSERT') {
+            const rec = payload.new as Partial<NotificationRecord> & {
+              department_id?: string | null;
+              programme_level?: string | null;
+            };
+            const curProf = profileRef.current;
+            const matchesDept =
+              !rec?.department_id || !curProf?.department_id || rec.department_id === curProf.department_id;
+            const matchesLevel =
+              !rec?.programme_level ||
+              rec.programme_level === 'All' ||
+              !curProf?.programme_level ||
+              curProf.programme_level.includes('All') ||
+              rec.programme_level === curProf.programme_level ||
+              globalRole === 'super_admin';
+
+            if (!matchesDept || !matchesLevel) return;
+
+            const isCurrentOpenConv =
+              rec.entity_type === 'conversation' && rec.entity_id === selectedConvIdRef.current && !document.hidden;
+
+            if (!isCurrentOpenConv) {
+              playMessageNotificationSound(true);
+            }
+
             if (
-              rec &&
-              rec.title &&
-              (document.hidden ||
-                (rec.entity_type === 'conversation' && rec.entity_id !== selectedConvIdRef.current))
+              typeof Notification !== 'undefined' &&
+              Notification.permission === 'granted' &&
+              localStorage.getItem(`zacast_alerts_enabled:${authUserId}`) !== '0' &&
+              rec?.title &&
+              !isCurrentOpenConv
             ) {
               try {
                 new Notification(rec.title, {
-                  body: rec.body || 'New update on ZACAST CS CONNECT',
-                  icon: `${import.meta.env.BASE_URL}icons/icon-192.png`,
+                  body: rec.body || 'New update on ZACAST STUDENT CONNECT',
+                  icon: `${import.meta.env.BASE_URL}pwa-192x192.png`,
+                  badge: `${import.meta.env.BASE_URL}pwa-192x192.png`,
                 });
               } catch {
                 // Ignore Notification errors on mobile WebViews
@@ -628,6 +721,7 @@ export default function App() {
         .eq('id', authUserId);
     }
     await supabase.auth.signOut();
+    clearDepartmentSelection();
     localStorage.removeItem(CACHED_CONVERSATIONS_KEY);
     localStorage.removeItem(CACHED_PROFILE_KEY);
     localStorage.removeItem(CACHED_ROLES_KEY);
@@ -646,13 +740,29 @@ export default function App() {
     [conversations, selectedConvId]
   );
 
+  const scopedNotifications = useMemo(() => {
+    if (!profile || globalRole === 'super_admin') return notifications;
+    return notifications.filter((n) => {
+      const rec = n as NotificationRecord & { department_id?: string | null; programme_level?: string | null };
+      const matchesDept =
+        !rec.department_id || !profile.department_id || rec.department_id === profile.department_id;
+      const myLevel = profile.programme_level || 'ND 2';
+      const matchesLevel =
+        !rec.programme_level ||
+        rec.programme_level === 'All' ||
+        myLevel.includes('All') ||
+        rec.programme_level === myLevel;
+      return matchesDept && matchesLevel;
+    });
+  }, [notifications, profile, globalRole]);
+
   const totalUnreadChats = useMemo(
     () => conversations.reduce((sum, c) => sum + (c.unread_count || 0), 0),
     [conversations]
   );
   const totalUnreadNotifications = useMemo(
-    () => notifications.filter((n) => !n.is_read).length,
-    [notifications]
+    () => scopedNotifications.filter((n) => !n.is_read).length,
+    [scopedNotifications]
   );
 
   const hasOfflineCachedSession = Boolean(authUserId || profile);
@@ -676,6 +786,18 @@ export default function App() {
         <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8] dark:bg-[#0B141A]">
           <div className="w-8 h-8 rounded-full border-2 border-[#087A45] dark:border-[#00A884] border-t-transparent animate-spin" />
         </div>
+      );
+    }
+
+    if (showInstallGate && !isInstalled && !Capacitor.isNativePlatform() && !authUserId && !profile) {
+      return (
+        <PWAInstallScreen
+          logoUrl={activeBrandLogo}
+          onContinue={() => {
+            sessionStorage.setItem('zacast_install_gate_seen', '1');
+            setShowInstallGate(false);
+          }}
+        />
       );
     }
 
@@ -759,7 +881,7 @@ export default function App() {
       {!showSplash && gateView ? (
         gateView
       ) : !showSplash ? (
-        <div className="h-[100dvh] w-full max-w-full flex flex-col overflow-hidden bg-[#F4F6F8] dark:bg-[#0B141A] text-[#0B2348] dark:text-[#E9EDEF]">
+        <div className="h-[100dvh] w-full max-w-full flex flex-col overflow-hidden bg-[#F4F8F5] dark:bg-[#0B141A] text-[#0A2E1A] dark:text-[#E9EDEF]">
           {!isOnline && (
             <div className="bg-amber-600 dark:bg-[#202C33] dark:border-b dark:border-amber-500/40 text-white dark:text-amber-300 px-4 py-1.5 text-xs font-medium flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
@@ -776,23 +898,30 @@ export default function App() {
             </div>
           )}
 
-          {/* Top App Bar */}
+          {/* Top App Bar (Clean non-clipping header matching official ZACAST green branding) */}
           <header
             className={`${
               hideMobileChrome ? 'hidden lg:flex' : 'flex'
-            } items-center justify-between gap-2 sm:gap-3 px-2.5 sm:px-4 h-14 w-full max-w-full bg-[#0B2348] dark:bg-[#202C33] text-white dark:text-[#E9EDEF] shrink-0 border-b border-white/10 dark:border-[#222D34]`}
+            } items-center justify-between gap-2 px-3 sm:px-4 h-14 w-full max-w-full bg-gradient-to-r from-[#007A33] to-[#00843D] dark:from-[#202C33] dark:to-[#202C33] text-white dark:text-[#E9EDEF] shrink-0 border-b border-white/15 dark:border-[#222D34]`}
           >
-            <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
-              <div className="w-8 h-8 rounded-lg bg-white p-0.5 flex items-center justify-center shrink-0">
-                <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-full h-full object-contain" />
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <div className="w-8 h-8 rounded-lg bg-white p-0.5 flex items-center justify-center shrink-0 shadow-2xs">
+                <img src={activeBrandLogo} alt="Department Logo" className="w-full h-full object-contain" />
               </div>
-              <span className="text-sm sm:text-base font-extrabold tracking-tight whitespace-nowrap truncate">
-                ZACAST CS CONNECT
-              </span>
+              <div className="min-w-0 flex-1">
+                <span className="font-display text-[13.5px] sm:text-base font-black tracking-tight leading-tight block whitespace-nowrap">
+                  {activeBrandTitle}
+                </span>
+                {profile && (
+                  <span className="text-[10px] font-medium text-emerald-100/90 leading-none block truncate">
+                    {activeDepartment.name} · {profile.programme_level || 'ND 2'}
+                  </span>
+                )}
+              </div>
             </div>
 
-            <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-              <div className="hidden sm:block">
+            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+              <div className="hidden md:block">
                 <PWAInstallButton compact />
               </div>
 
@@ -802,10 +931,10 @@ export default function App() {
                   setActiveTab('directory');
                   setSelectedConvId(null);
                 }}
-                aria-label="ND 2 Students Directory"
-                title="All 215 ND 2 Students"
-                className={`min-h-[36px] px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                  activeTab === 'directory' ? 'bg-[#087A45] dark:bg-[#00A884] text-white' : 'bg-white/10 hover:bg-white/20 text-white'
+                aria-label="Students Directory"
+                title="Students Directory"
+                className={`min-h-[34px] px-2 sm:px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  activeTab === 'directory' ? 'bg-[#EAB308] text-[#052E16]' : 'bg-white/12 hover:bg-white/20 text-white'
                 }`}
               >
                 <GraduationCap className="w-4 h-4" />
@@ -818,7 +947,7 @@ export default function App() {
                   onClick={() => setIsAppLocked(true)}
                   aria-label="Lock app"
                   title="Lock App"
-                  className="p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer transition-transform active:scale-95"
+                  className="hidden sm:flex p-2 rounded-full hover:bg-white/10 w-9 h-9 items-center justify-center cursor-pointer transition-transform active:scale-95"
                 >
                   <Lock className="w-4 h-4" />
                 </button>
@@ -832,12 +961,12 @@ export default function App() {
                     setSelectedConvId(null);
                   }}
                   aria-label="Lecturer Hub"
-                  className={`hidden sm:inline-flex min-h-[36px] px-2.5 rounded-xl text-xs font-semibold items-center gap-1.5 cursor-pointer transition-colors ${
-                    activeTab === 'lecturer' ? 'bg-[#087A45] dark:bg-[#00A884] text-white' : 'bg-white/10 hover:bg-white/20 text-white'
+                  className={`hidden md:inline-flex min-h-[34px] px-2.5 rounded-xl text-xs font-semibold items-center gap-1.5 cursor-pointer transition-colors ${
+                    activeTab === 'lecturer' ? 'bg-[#EAB308] text-[#052E16]' : 'bg-white/12 hover:bg-white/20 text-white'
                   }`}
                 >
                   <BookOpen className="w-3.5 h-3.5" />
-                  <span className="hidden md:inline">Lecturer</span>
+                  <span>Lecturer</span>
                 </button>
               )}
 
@@ -849,11 +978,12 @@ export default function App() {
                     setSelectedConvId(null);
                   }}
                   aria-label="Admin Dashboard"
-                  className={`min-h-[36px] px-2.5 sm:px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                    activeTab === 'admin' ? 'bg-[#087A45] dark:bg-[#00A884] text-white' : 'bg-white/10 hover:bg-white/20 text-white'
+                  title="Admin Dashboard"
+                  className={`min-h-[34px] px-2 sm:px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    activeTab === 'admin' ? 'bg-[#EAB308] text-[#052E16]' : 'bg-white/12 hover:bg-white/20 text-white'
                   }`}
                 >
-                  <Shield className="w-3.5 h-3.5" />
+                  <Shield className="w-4 h-4" />
                   <span className="hidden sm:inline">Admin</span>
                 </button>
               )}
@@ -865,11 +995,11 @@ export default function App() {
                   setSelectedConvId(null);
                 }}
                 aria-label="Notifications"
-                className="relative p-2 rounded-full hover:bg-white/10 min-w-[40px] min-h-[40px] flex items-center justify-center cursor-pointer"
+                className="relative p-1.5 rounded-full hover:bg-white/10 min-w-[36px] min-h-[36px] flex items-center justify-center cursor-pointer"
               >
                 <Bell className="w-5 h-5" />
                 {totalUnreadNotifications > 0 && (
-                  <span className="absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#087A45] text-[10px] font-bold flex items-center justify-center tabular-nums">
+                  <span className="absolute top-0.5 right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[#EAB308] text-[#052E16] text-[10px] font-extrabold flex items-center justify-center tabular-nums">
                     {totalUnreadNotifications}
                   </span>
                 )}
@@ -882,7 +1012,7 @@ export default function App() {
                   setSelectedConvId(null);
                 }}
                 aria-label="Profile and Settings"
-                className="p-0.5 rounded-full hover:ring-2 hover:ring-[#087A45] cursor-pointer"
+                className="p-0.5 rounded-full hover:ring-2 hover:ring-[#EAB308] cursor-pointer"
               >
                 <Avatar
                   src={profile?.avatar_url}
@@ -982,7 +1112,7 @@ export default function App() {
                             conversations={conversations}
                             selectedConversationId={selectedConvId}
                             currentUser={profile}
-                            allProfiles={allProfiles}
+                            allProfiles={scopedProfiles}
                             activeStatusUserIds={activeStatusUserIds}
                             loading={loadingChats}
                             isAIOpen={aiChatOpen && !selectedConversation}
@@ -1029,17 +1159,22 @@ export default function App() {
                               prefillPrompt={aiPrefillPrompt}
                               onConsumePrefill={() => setAiPrefillPrompt(null)}
                               onBack={() => setAiChatOpen(false)}
+                              brandTitle={activeBrandTitle}
+                              brandLogo={activeBrandLogo}
+                              departmentName={activeDepartment.name}
                             />
                           ) : (
-                            <div className="w-full h-full flex flex-col items-center justify-center bg-[#F4F6F8] dark:bg-[#0B141A] p-8 text-center">
+                            <div className="w-full h-full flex flex-col items-center justify-center bg-[#F4F8F5] dark:bg-[#0B141A] p-8 text-center">
                               <img
-                                src={`${import.meta.env.BASE_URL}zacast-logo.png`}
-                                alt="ZACAST Logo"
+                                src={activeBrandLogo}
+                                alt={activeBrandTitle}
                                 className="w-28 h-28 object-contain opacity-30 mb-4"
                               />
-                              <h3 className="text-lg font-bold text-[#0B2348] dark:text-[#E9EDEF]">ZACAST CS CONNECT</h3>
+                              <h3 className="font-display text-lg font-extrabold text-[#007A33] dark:text-[#E9EDEF]">
+                                {activeBrandTitle}
+                              </h3>
                               <p className="mt-1 text-xs text-slate-500 dark:text-[#8696A0] max-w-xs">
-                                Select a conversation on the left, ask ZACAST AI, or tap New to message any ND 2 Computer Science member.
+                                Select a conversation on the left, ask ZACAST AI, or tap New to message any {activeDepartment.name} ({profile.programme_level || 'ND 2'}) member.
                               </p>
                             </div>
                           )}
@@ -1049,7 +1184,7 @@ export default function App() {
                       <GroupsPanel
                         currentUser={profile}
                         globalRole={globalRole}
-                        allProfiles={allProfiles}
+                        allProfiles={scopedProfiles}
                         conversations={conversations}
                         activeStatusUserIds={activeStatusUserIds}
                         initialSelectedGroupId={selectedGroupId}
@@ -1064,13 +1199,13 @@ export default function App() {
                     ) : activeTab === 'status' ? (
                       <StatusPanel
                         currentUser={profile}
-                        allProfiles={allProfiles}
+                        allProfiles={scopedProfiles}
                         onStatusesChanged={() => void loadActiveStatusUsers()}
                       />
                     ) : activeTab === 'calls' ? (
                       <CallsPanel
                         currentUser={profile}
-                        allProfiles={allProfiles}
+                        allProfiles={scopedProfiles}
                         activeStatusUserIds={activeStatusUserIds}
                         onViewProfile={(peer) => setProfileModalTarget(peer)}
                         onStartCall={(peer, type, cid) => void handleStartCall(peer, type, cid)}
@@ -1080,7 +1215,7 @@ export default function App() {
                     ) : activeTab === 'directory' ? (
                       <DirectoryPanel
                         currentUser={profile}
-                        allProfiles={allProfiles}
+                        allProfiles={scopedProfiles}
                         activeStatusUserIds={activeStatusUserIds}
                         onMessageStudent={(target) => void handleOpenDirectChatWithUser(target)}
                         onStartCall={(target, type, cid) => void handleStartCall(target, type, cid)}
@@ -1089,7 +1224,7 @@ export default function App() {
                     ) : activeTab === 'notifications' ? (
                       <NotificationsPanel
                         currentUser={profile}
-                        notifications={notifications}
+                        notifications={scopedNotifications}
                         onRefresh={() => void loadNotifications(profile.id)}
                         onNavigateEntity={(n) => {
                           if (n.entity_type === 'conversation' && n.entity_id) {
@@ -1215,6 +1350,20 @@ export default function App() {
               onViewProfile={(peer) => setProfileModalTarget(peer)}
               onCallLogged={() => void loadConversations(profile.id)}
               onClose={() => setActiveCall(null)}
+            />
+          )}
+
+          {/* First-Login Permissions Request Modal */}
+          {profile && (
+            <PermissionPromptModal
+              open={showPermissionModal}
+              onClose={() => {
+                localStorage.setItem(`zacast_perms_prompted_v1:${profile.id}`, '1');
+                setShowPermissionModal(false);
+              }}
+              onEnablePush={() => {
+                localStorage.setItem(`zacast_alerts_enabled:${profile.id}`, '1');
+              }}
             />
           )}
         </div>

@@ -4,6 +4,148 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
 
+const ALLOWED_VOICES = new Set(['Kore', 'Zephyr', 'Puck', 'Fenrir', 'Charon']);
+
+function normalizeVoice(raw: unknown): string {
+  const candidate = String(raw ?? 'Kore').trim();
+  return ALLOWED_VOICES.has(candidate) ? candidate : 'Kore';
+}
+
+function cleanSpeechText(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, ' code snippet ')
+    .replace(/[*_`~#>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 3200);
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function ensureWavBase64(rawBase64: string, rawMimeType?: string): { audioBase64: string; mimeType: string } {
+  const bytes = base64ToUint8Array(rawBase64);
+  const hasRiffHeader =
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 && // R
+    bytes[1] === 0x49 && // I
+    bytes[2] === 0x46 && // F
+    bytes[3] === 0x46;   // F
+
+  if (hasRiffHeader || (rawMimeType && rawMimeType.includes('wav') && bytes.length > 44)) {
+    return { audioBase64: rawBase64, mimeType: 'audio/wav' };
+  }
+
+  // Wrap raw 24kHz mono 16-bit PCM (audio/L16) with a standard 44-byte RIFF/WAVE header
+  const sampleRateMatch = rawMimeType?.match(/rate=(\d+)/i);
+  const sampleRate = sampleRateMatch ? Number(sampleRateMatch[1]) || 24000 : 24000;
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+
+  const wavBytes = new Uint8Array(44 + bytes.length);
+  const view = new DataView(wavBytes.buffer);
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      wavBytes[offset + i] = str.charCodeAt(i);
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + bytes.length, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeStr(36, 'data');
+  view.setUint32(40, bytes.length, true);
+  wavBytes.set(bytes, 44);
+
+  return {
+    audioBase64: uint8ArrayToBase64(wavBytes),
+    mimeType: 'audio/wav',
+  };
+}
+
+async function synthesizeSpeech(
+  apiKey: string,
+  text: string,
+  voiceName: string
+): Promise<{ audioBase64: string; mimeType: string } | null> {
+  const clean = cleanSpeechText(text);
+  if (!clean) return null;
+
+  const validVoice = normalizeVoice(voiceName);
+  const ttsModels = ['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'];
+
+  for (const modelName of ttsModels) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 11000);
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'aistudio-build',
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: clean }] }],
+            generationConfig: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: validVoice },
+                },
+              },
+            },
+          }),
+        }
+      );
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        if (res.status === 404 || res.status === 400) continue;
+        break;
+      }
+
+      const data = await res.json().catch(() => null);
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      for (const part of parts) {
+        if (part?.inlineData?.data) {
+          return ensureWavBase64(part.inlineData.data, part.inlineData.mimeType);
+        }
+      }
+    } catch {
+      // Try next fallback model
+    }
+  }
+  return null;
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
@@ -22,12 +164,36 @@ Deno.serve(async (req) => {
     }
 
     const body = await req.json();
-    const message = String(body?.message ?? '').trim();
+    const message = String(body?.message ?? body?.text ?? '').trim();
     const mode = String(body?.mode ?? 'chat');
     const targetLanguage = String(body?.targetLanguage ?? 'Auto').trim();
+    const voiceName = normalizeVoice(body?.voiceName);
+    const departmentName = String(body?.departmentName ?? 'Computer Science').trim();
+    const programmeLevel = String(body?.programmeLevel ?? '').trim();
     const audioBase64 = String(body?.audioBase64 ?? '').trim();
     const mimeType = String(body?.mimeType ?? 'audio/webm').trim();
     const rawHistory = Array.isArray(body?.history) ? body.history : [];
+
+    // Dedicated fast Text-to-Speech mode for all 5 voices
+    if (mode === 'tts') {
+      if (!message) {
+        return new Response(
+          JSON.stringify({ ok: false, error: 'Text is required for speech playback.' }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+      const audio = await synthesizeSpeech(apiKey, message, voiceName);
+      if (!audio) {
+        return new Response(
+          JSON.stringify({ ok: false, error: 'Voice synthesis is temporarily busy.' }),
+          { status: 503, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: true, audioBase64: audio.audioBase64, mimeType: audio.mimeType, voiceName }),
+        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
 
     const isVoiceTurn = mode === 'voice_turn' && Boolean(audioBase64);
     if (!isVoiceTurn && (!message || message.length > 6000)) {
@@ -37,14 +203,15 @@ Deno.serve(async (req) => {
       );
     }
 
+    const levelContext = programmeLevel ? ` (${programmeLevel})` : '';
     const systemInstruction = [
-      'You are ZACAST AI, an intelligent, friendly academic and communication assistant built into ZACAST CS CONNECT for Computer Science Department (ND 2) students and lecturers at Zamfara College of Arts, Science and Technology (ZACAST).',
+      `You are ZACAST AI, a fast, friendly academic and communication assistant built into ZACAST STUDENT CONNECT for ${departmentName}${levelContext} students and lecturers at Zamfara College of Arts, Science and Technology (ZACAST), Gusau.`,
       'Capabilities:',
       '- Answer questions clearly and concisely in English, Hausa, Arabic, French, or whatever language the user writes or speaks in.',
       '- Translate text accurately between Hausa, English, Arabic, French, Yoruba, Igbo, and Nigerian Pidgin while preserving tone and meaning.',
-      '- Help ND 2 Computer Science students understand programming, algorithms, databases, networking, and assignments, and summarize lecture notes cleanly.',
+      `- Help ${departmentName} students understand coursework, programming, assignments, exams, and summarize lecture notes cleanly.`,
       isVoiceTurn
-        ? '- Voice conversation mode: First transcribe the user audio accurately, then write a warm, concise spoken-style reply (2 to 5 sentences, no heavy markdown). Respond ONLY as valid JSON: {"transcript":"...","reply":"..."}.'
+        ? '- Voice conversation mode: Transcribe the audio accurately and give a warm, direct spoken reply (1 to 4 concise sentences, no markdown). Respond ONLY as valid JSON: {"transcript":"...","reply":"..."}.'
         : '- You may use *bold* for key headings and _italic_ for emphasis when helpful.',
       mode === 'translate' && targetLanguage && targetLanguage !== 'Auto'
         ? `Current task: Translate the user's text cleanly and naturally into ${targetLanguage}. Provide the translated text first, and only add a brief note if helpful.`
@@ -56,7 +223,7 @@ Deno.serve(async (req) => {
       .join('\n');
 
     const historyContents = rawHistory
-      .slice(-10)
+      .slice(-8)
       .filter(
         (item: { role?: unknown; text?: unknown }) =>
           item &&
@@ -66,7 +233,7 @@ Deno.serve(async (req) => {
       )
       .map((item: { role: 'user' | 'assistant'; text: string }) => ({
         role: item.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: item.text.slice(0, 4000) }],
+        parts: [{ text: item.text.slice(0, 3000) }],
       }));
 
     const userPrompt =
@@ -78,19 +245,25 @@ Deno.serve(async (req) => {
       ? [
           { inlineData: { mimeType, data: audioBase64 } },
           {
-            text: 'Listen to this audio, transcribe it faithfully in its spoken language, and provide your conversational reply as JSON {"transcript":"...","reply":"..."}.',
+            text: 'Listen to this audio, transcribe it faithfully in its spoken language, and provide your concise spoken reply as JSON {"transcript":"...","reply":"..."}.',
           },
         ]
       : [{ text: userPrompt }];
 
-    const candidateModels = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-4-hydrogen'];
+    // Prioritize low-latency models first for instant responses
+    const candidateModels = isVoiceTurn
+      ? ['gemini-2.5-flash', 'gemini-2.5-flash-lite']
+      : ['gemini-2.5-flash', 'gemini-4-hydrogen', 'gemini-2.5-flash-lite'];
+
     let rawOutput = '';
     let lastStatus = 500;
     let lastErrorMessage = 'ZACAST AI request failed.';
 
     for (const modelName of candidateModels) {
       const generationConfig: Record<string, unknown> = {};
-      if (modelName === 'gemini-4-hydrogen' || modelName === 'gemini-2.5-flash') {
+      if (modelName === 'gemini-2.5-flash') {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      } else if (modelName === 'gemini-4-hydrogen') {
         generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
       }
       if (isVoiceTurn) {
@@ -156,10 +329,19 @@ Deno.serve(async (req) => {
       } catch {
         // Fallback to raw text reply
       }
-      return new Response(JSON.stringify({ ok: true, transcript, reply }), {
-        status: 200,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      });
+
+      const audio = await synthesizeSpeech(apiKey, reply, voiceName);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          transcript,
+          reply,
+          audioBase64: audio?.audioBase64 ?? null,
+          mimeType: audio?.mimeType ?? null,
+          voiceName,
+        }),
+        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
     }
 
     return new Response(JSON.stringify({ ok: true, reply: rawOutput }), {

@@ -6,15 +6,18 @@ import {
   MessageSquare,
   Phone,
   Search,
+  Send,
   UserCheck,
+  UserPlus,
   Users,
   Video,
+  X,
 } from 'lucide-react';
 import {
   ND2_STUDENTS_ROSTER,
   formatDisplayAdmission,
 } from '../data/nd2StudentsRoster';
-import { supabase } from '../lib/supabase';
+import { sendPendingStudentMessage, supabase } from '../lib/supabase';
 import type { Profile, StudentRosterRow } from '../types/database';
 import { Avatar } from './Avatar';
 
@@ -50,6 +53,17 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
 }) => {
   const [filter, setFilter] = useState<DirectoryFilter>('all');
   const [search, setSearch] = useState('');
+  const [pendingTarget, setPendingTarget] = useState<{ name: string; admissionNumber: string } | null>(null);
+  const [pendingBody, setPendingBody] = useState('');
+  const [pendingSending, setPendingSending] = useState(false);
+  const [pendingNotice, setPendingNotice] = useState<string | null>(null);
+
+  const includeCsNd2Roster = useMemo(() => {
+    const isCsDept = !currentUser.department || currentUser.department === 'Computer Science';
+    const level = currentUser.programme_level || 'ND 2';
+    return isCsDept && (level === 'ND 2' || level.includes('All') || Boolean(currentUser.is_lecturer));
+  }, [currentUser.department, currentUser.programme_level, currentUser.is_lecturer]);
+
   const [rosterOverrides, setRosterOverrides] = useState<Map<number, StudentRosterRow>>(() => {
     try {
       const raw = localStorage.getItem(ROSTER_CACHE_KEY);
@@ -104,27 +118,29 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
     }
 
     const usedProfileIds = new Set<string>();
-    const unified: UnifiedStudentRow[] = ND2_STUDENTS_ROSTER.map((student) => {
-      const dbRow = rosterOverrides.get(student.serialNumber);
-      const adm = dbRow?.admission_number || student.admissionNumber;
-      const norm = adm.trim().replace(/\s+/g, '').toLowerCase();
-      const matchedProfile =
-        profileBySerial.get(student.serialNumber) || profileByNormAdm.get(norm) || null;
-      if (matchedProfile) usedProfileIds.add(matchedProfile.id);
+    const unified: UnifiedStudentRow[] = includeCsNd2Roster
+      ? ND2_STUDENTS_ROSTER.map((student) => {
+          const dbRow = rosterOverrides.get(student.serialNumber);
+          const adm = dbRow?.admission_number || student.admissionNumber;
+          const norm = adm.trim().replace(/\s+/g, '').toLowerCase();
+          const matchedProfile =
+            profileBySerial.get(student.serialNumber) || profileByNormAdm.get(norm) || null;
+          if (matchedProfile) usedProfileIds.add(matchedProfile.id);
 
-      return {
-        key: `roster-${student.serialNumber}`,
-        serialNumber: student.serialNumber,
-        fullName: matchedProfile?.full_name || dbRow?.full_name || student.fullName,
-        admissionNumber: matchedProfile
-          ? formatDisplayAdmission(matchedProfile.admission_number)
-          : adm,
-        avatarUrl: matchedProfile?.avatar_url || dbRow?.avatar_url || null,
-        registeredProfile: matchedProfile,
-      };
-    });
+          return {
+            key: `roster-${student.serialNumber}`,
+            serialNumber: student.serialNumber,
+            fullName: matchedProfile?.full_name || dbRow?.full_name || student.fullName,
+            admissionNumber: matchedProfile
+              ? formatDisplayAdmission(matchedProfile.admission_number)
+              : adm,
+            avatarUrl: matchedProfile?.avatar_url || dbRow?.avatar_url || null,
+            registeredProfile: matchedProfile,
+          };
+        })
+      : [];
 
-    // Include registered users who signed up without a roster admission number (name-only accounts, staff, etc.)
+    // Include registered users in the user's scoped department & level
     for (const p of allProfiles) {
       if (!usedProfileIds.has(p.id)) {
         unified.push({
@@ -142,7 +158,7 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
       rows: unified,
       registeredCount: allProfiles.length,
     };
-  }, [allProfiles, rosterOverrides]);
+  }, [allProfiles, includeCsNd2Roster, rosterOverrides]);
 
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -160,27 +176,80 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
     });
   }, [filter, rows, search]);
 
+  const handleQueueOfflineMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingTarget || !pendingTarget.name.trim() || !pendingBody.trim()) return;
+    setPendingSending(true);
+    setPendingNotice(null);
+    try {
+      const res = await sendPendingStudentMessage({
+        departmentId: currentUser.department_id,
+        programmeLevel: currentUser.programme_level || 'ND 2',
+        targetName: pendingTarget.name.trim(),
+        targetAdmissionNumber: pendingTarget.admissionNumber.trim() || undefined,
+        body: pendingBody.trim(),
+      });
+      if (!res.ok) {
+        setPendingNotice(res.error || 'Could not queue message.');
+      } else {
+        setPendingNotice(
+          res.delivered_directly
+            ? `Message delivered directly to ${pendingTarget.name}!`
+            : `Message saved for ${pendingTarget.name}. They will see it the moment they create their account!`
+        );
+        setPendingTarget(null);
+        setPendingBody('');
+      }
+    } finally {
+      setPendingSending(false);
+    }
+  };
+
   return (
-    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B141A] p-4 sm:p-6">
+    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F8F5] dark:bg-[#0B141A] p-4 sm:p-6">
       <div className="max-w-4xl mx-auto space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-lg font-bold text-[#0B2348] dark:text-[#E9EDEF] flex items-center gap-2">
+            <h2 className="font-display text-lg font-extrabold text-[#007A33] dark:text-[#E9EDEF] flex items-center gap-2">
               <GraduationCap className="w-5 h-5 text-[#087A45] dark:text-[#00A884]" />
-              ND 2 Computer Science Directory
+              {currentUser.department || 'Computer Science'} · {currentUser.programme_level || 'ND 2'} Directory
             </h2>
             <p className="text-xs text-slate-500 dark:text-[#8696A0] mt-0.5">
-              All 215 official ND 2 students, lecturers, serial numbers, and active accounts
+              {includeCsNd2Roster
+                ? 'All 215 official ND 2 Computer Science students, lecturers & active accounts'
+                : `Students & lecturers in ${currentUser.department || 'Department'} (${currentUser.programme_level || 'ND 1'})`}
             </p>
           </div>
+          <button
+            type="button"
+            onClick={() => {
+              setPendingTarget({ name: search.trim(), admissionNumber: '' });
+              setPendingBody('');
+            }}
+            className="min-h-[40px] px-3.5 rounded-xl bg-[#00843D] hover:bg-[#006B31] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+          >
+            <UserPlus className="w-4 h-4 text-[#FACC15]" />
+            <span>Message Unregistered Student</span>
+          </button>
         </div>
+
+        {pendingNotice && (
+          <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 px-4 py-2.5 text-xs text-[#007A33] dark:text-emerald-300 flex items-center justify-between gap-2">
+            <span>{pendingNotice}</span>
+            <button type="button" onClick={() => setPendingNotice(null)} className="cursor-pointer">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Summary Cards */}
         <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
           <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-3.5">
-            <p className="text-[11px] text-slate-500 dark:text-[#8696A0]">Official ND 2 List</p>
-            <p className="text-xl font-extrabold text-[#0B2348] dark:text-[#E9EDEF] mt-0.5 tabular-nums">
-              {ND2_STUDENTS_ROSTER.length}
+            <p className="text-[11px] text-slate-500 dark:text-[#8696A0]">
+              {includeCsNd2Roster ? 'Official ND 2 List' : 'Total Listed'}
+            </p>
+            <p className="text-xl font-extrabold text-[#007A33] dark:text-[#E9EDEF] mt-0.5 tabular-nums">
+              {rows.length}
             </p>
           </div>
           <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-3.5">
@@ -191,7 +260,7 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
           </div>
           <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-3.5">
             <p className="text-[11px] text-slate-500 dark:text-[#8696A0]">Showing</p>
-            <p className="text-xl font-extrabold text-[#0B2348] dark:text-[#E9EDEF] mt-0.5 tabular-nums">
+            <p className="text-xl font-extrabold text-[#007A33] dark:text-[#E9EDEF] mt-0.5 tabular-nums">
               {filteredRows.length}
             </p>
           </div>
@@ -246,8 +315,27 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
         {/* Directory Rows */}
         <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] overflow-hidden">
           {filteredRows.length === 0 ? (
-            <div className="p-10 text-center text-xs text-slate-500 dark:text-[#8696A0]">
-              No student matches &quot;{search}&quot;.
+            <div className="p-10 text-center space-y-3">
+              <p className="text-xs text-slate-500 dark:text-[#8696A0]">
+                No registered student matches &quot;{search}&quot;.
+              </p>
+              {search.trim().length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const q = search.trim();
+                    const looksLikeAdm = /\d{4,}/.test(q);
+                    setPendingTarget({
+                      name: looksLikeAdm ? '' : q,
+                      admissionNumber: looksLikeAdm ? q : '',
+                    });
+                    setPendingBody('');
+                  }}
+                  className="min-h-[38px] px-4 rounded-xl bg-[#00843D] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" /> Send Message to &quot;{search.trim()}&quot; (Wait Until Signup)
+                </button>
+              )}
             </div>
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-[#222D34]">
@@ -334,7 +422,7 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
                       </div>
                     </button>
 
-                    {prof && !isMe && (
+                    {prof && !isMe ? (
                       <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
@@ -348,7 +436,7 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
                         <button
                           type="button"
                           onClick={() => onStartCall(prof, 'voice', null)}
-                          className="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-[#0B2348] dark:text-white hover:bg-slate-200 cursor-pointer"
+                          className="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-[#007A33] dark:text-white hover:bg-slate-200 cursor-pointer"
                           aria-label={`Voice call ${row.fullName}`}
                           title="Voice call"
                         >
@@ -357,14 +445,28 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
                         <button
                           type="button"
                           onClick={() => onStartCall(prof, 'video', null)}
-                          className="hidden sm:flex p-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-[#0B2348] dark:text-white hover:bg-slate-200 cursor-pointer"
+                          className="hidden sm:flex p-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-[#007A33] dark:text-white hover:bg-slate-200 cursor-pointer"
                           aria-label={`Video call ${row.fullName}`}
                           title="Video call"
                         >
                           <Video className="w-4 h-4" />
                         </button>
                       </div>
-                    )}
+                    ) : !prof ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPendingTarget({
+                            name: row.fullName,
+                            admissionNumber: row.admissionNumber,
+                          });
+                          setPendingBody('');
+                        }}
+                        className="min-h-[34px] px-2.5 rounded-xl bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#007A33] dark:text-emerald-300 text-[11px] font-bold hover:bg-[#d1ebd9] inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5" /> Message
+                      </button>
+                    ) : null}
                   </div>
                 );
               })}
@@ -372,6 +474,70 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Message Unregistered Student Modal */}
+      {pendingTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
+          <form
+            onSubmit={handleQueueOfflineMessage}
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-xl space-y-3.5"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-sm font-extrabold text-[#007A33] dark:text-white">
+                Message Student Before Registration
+              </h3>
+              <button type="button" onClick={() => setPendingTarget(null)} className="p-1 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Your message is saved securely and delivered automatically the instant this student registers or adds their admission number.
+            </p>
+            <div>
+              <label className="block text-[11px] font-bold mb-1">Student Full Name *</label>
+              <input
+                type="text"
+                required
+                value={pendingTarget.name}
+                onChange={(e) => setPendingTarget((t) => (t ? { ...t, name: e.target.value } : t))}
+                placeholder="Enter student name..."
+                className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold mb-1">Admission Number (optional for ND 1)</label>
+              <input
+                type="text"
+                value={pendingTarget.admissionNumber}
+                onChange={(e) =>
+                  setPendingTarget((t) => (t ? { ...t, admissionNumber: e.target.value } : t))
+                }
+                placeholder="e.g. 2407022001"
+                className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold mb-1">Message *</label>
+              <textarea
+                required
+                rows={3}
+                value={pendingBody}
+                onChange={(e) => setPendingBody(e.target.value)}
+                placeholder="Type your message for the student..."
+                className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={pendingSending}
+              className="w-full min-h-[42px] rounded-xl bg-[#00843D] hover:bg-[#006B31] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              <Send className="w-4 h-4" />
+              {pendingSending ? 'Sending...' : 'Send Message'}
+            </button>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

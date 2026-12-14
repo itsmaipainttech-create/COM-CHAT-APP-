@@ -2,16 +2,30 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import React from 'react';
 import {
+  DEFAULT_CS_DEPARTMENT,
   admissionToAuthEmail,
   buildLecturerShareLink,
+  clearDepartmentSelection,
+  getDepartmentSelection,
   getHighestRole,
   getRoleDisplayLabel,
   isAllowedChatFile,
   isAllowedDocumentFile,
   nameToFallbackAuthEmail,
   normalizeAdmissionNumber,
+  saveDepartmentSelection,
   validateRegistrationFields,
 } from '../lib/supabase';
+import {
+  LECTURE_ANNOUNCEMENT_HEADING,
+  buildLectureAnnouncementMessage,
+  parseLectureAnnouncementMessage,
+} from '../lib/announcementCodec';
+import {
+  loadCachedChatMessages,
+  mergeCachedAndRemoteMessages,
+  saveCachedChatMessages,
+} from '../lib/offlineChatCache';
 import {
   ZACAST_FONT_OPTIONS,
   initFontPreferences,
@@ -83,7 +97,7 @@ import {
   validatePhoneInput,
 } from '../lib/validation';
 
-describe('ZACAST CS CONNECT Core Functionality', () => {
+describe('ZACAST STUDENT CONNECT Core Functionality', () => {
   beforeEach(() => {
     localStorage.clear();
   });
@@ -543,8 +557,9 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
       const voiceBtn = screen.getByRole('button', { name: /start zacast ai voice chat/i });
       fireEvent.click(voiceBtn);
       expect(screen.getByRole('dialog', { name: /zacast ai voice chat/i })).toBeInTheDocument();
-      expect(screen.getByText('ZACAST AI Voice')).toBeInTheDocument();
-      fireEvent.click(screen.getByRole('button', { name: /close voice chat/i }));
+      expect(screen.getByText('AI Voice Assistant')).toBeInTheDocument();
+      expect(screen.getAllByText('ZACAST STUDENT CONNECT').length).toBeGreaterThanOrEqual(1);
+      fireEvent.click(screen.getByRole('button', { name: /back to text chat/i }));
     });
   });
 
@@ -603,6 +618,80 @@ describe('ZACAST CS CONNECT Core Functionality', () => {
       expect(url.searchParams.get('portal')).toBe('lecturer');
       expect(url.searchParams.get('name')).toBe('Mal. Ibrahim Sani');
       expect(url.searchParams.get('code')).toBe('ZAC-LEC-4821');
+    });
+  });
+
+  describe('Lecture Announcements, Multi-Department Scope & Offline Chat Cache', () => {
+    it('builds and parses single or dual-lecture announcements cleanly', () => {
+      const msg = buildLectureAnnouncementMessage({
+        lectures: [
+          {
+            courseCode: 'com 211',
+            courseTitle: 'Java Programming II',
+            lecturer: 'Mal. Bello',
+            time: '8:00 AM',
+            venue: 'CS Hall 1',
+          },
+          {
+            courseCode: 'com 215',
+            courseTitle: 'Database Design',
+            lecturer: 'Hajiya Amina',
+            time: '12:00 PM',
+            venue: 'Lab 2',
+          },
+        ],
+        announcedBy: 'Class Rep ND 2',
+      });
+
+      expect(msg).toContain(LECTURE_ANNOUNCEMENT_HEADING);
+      const parsed = parseLectureAnnouncementMessage(msg);
+      expect(parsed).not.toBeNull();
+      expect(parsed?.lectures).toHaveLength(2);
+      expect(parsed?.lectures[0].courseCode).toBe('COM 211');
+      expect(parsed?.lectures[1].venue).toBe('Lab 2');
+      expect(parsed?.announcedBy).toBe('Class Rep ND 2');
+    });
+
+    it('persists and merges offline chat messages without losing server updates', () => {
+      const cached = [
+        {
+          id: 'm1',
+          conversation_id: 'c1',
+          sender_id: 'u1',
+          message_type: 'text' as const,
+          body: 'First offline msg',
+          reply_to_message_id: null,
+          forwarded_from_message_id: null,
+          is_edited: false,
+          edited_at: null,
+          is_deleted_for_everyone: false,
+          deleted_at: null,
+          created_at: '2026-12-13T10:00:00Z',
+        },
+      ];
+      saveCachedChatMessages('c1', cached);
+      expect(loadCachedChatMessages('c1')).toHaveLength(1);
+
+      const merged = mergeCachedAndRemoteMessages(cached, [
+        { ...cached[0], body: 'Updated remote msg' },
+        { ...cached[0], id: 'm2', body: 'Second msg', created_at: '2026-12-13T10:05:00Z' },
+      ]);
+      expect(merged).toHaveLength(2);
+      expect(merged[0].body).toBe('Updated remote msg');
+    });
+
+    it('stores and clears Department + ND level onboarding selection cleanly', () => {
+      expect(DEFAULT_CS_DEPARTMENT.name).toBe('Computer Science');
+      saveDepartmentSelection({
+        departmentId: 'dept-1',
+        departmentName: 'Computer Science',
+        departmentCode: 'CS',
+        departmentLogoUrl: '/zacast-logo.png',
+        programmeLevel: 'ND 1',
+      });
+      expect(getDepartmentSelection()?.programmeLevel).toBe('ND 1');
+      clearDepartmentSelection();
+      expect(getDepartmentSelection()).toBeNull();
     });
   });
 });

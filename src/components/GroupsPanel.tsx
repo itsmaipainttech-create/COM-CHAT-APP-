@@ -116,10 +116,23 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
         roleMap.set(m.group_id, m.group_role as 'leader' | 'member');
       }
 
-      const enriched = ((groupRows || []) as GroupInfo[]).map((g) => ({
-        ...g,
-        my_group_role: roleMap.get(g.id) ?? null,
-      }));
+      const enriched = ((groupRows || []) as GroupInfo[])
+        .map((g) => ({
+          ...g,
+          my_group_role: roleMap.get(g.id) ?? null,
+        }))
+        .filter((g) => {
+          if (globalRole === 'super_admin' || g.my_group_role) return true;
+          const matchesDept =
+            !g.department_id || !currentUser.department_id || g.department_id === currentUser.department_id;
+          const myLevel = currentUser.programme_level || 'ND 2';
+          const matchesLevel =
+            !g.programme_level ||
+            g.programme_level === 'All' ||
+            myLevel.includes('All') ||
+            g.programme_level === myLevel;
+          return matchesDept && matchesLevel;
+        });
       setGroups(enriched);
       try {
         localStorage.setItem(`${GROUPS_CACHE_PREFIX}${currentUser.id}`, JSON.stringify(enriched));
@@ -251,12 +264,21 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
         is_announcement_group: newAnnouncementOnly,
         join_approval_required: newApprovalRequired,
         is_private: newIsPrivate,
+        ...(currentUser.department_id && currentUser.department_id !== 'default-cs'
+          ? { department_id: currentUser.department_id }
+          : {}),
+        programme_level: currentUser.programme_level || 'ND 2',
       };
 
       let grpRes = await supabase.from('groups').insert(payload).select('*').single();
-      // Graceful fallback if migration 003 hasn't added is_private column yet
-      if (grpRes.error && /is_private/i.test(grpRes.error.message)) {
-        const { is_private: _ignored, ...legacyPayload } = payload;
+      // Graceful fallback if migrations 003/005 haven't added optional columns yet
+      if (grpRes.error && /is_private|department_id|programme_level/i.test(grpRes.error.message)) {
+        const {
+          is_private: _ignoredPriv,
+          department_id: _ignoredDept,
+          programme_level: _ignoredLvl,
+          ...legacyPayload
+        } = payload;
         grpRes = await supabase.from('groups').insert(legacyPayload).select('*').single();
       }
       if (grpRes.error || !grpRes.data) throw grpRes.error || new Error('Failed to create group.');
@@ -452,8 +474,10 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
         <div className="p-4 border-b border-slate-100 dark:border-slate-800 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
-              <h2 className="text-lg font-bold text-[#0B2348] dark:text-white">Groups</h2>
-              <p className="text-xs text-slate-500">ND 2 class, lab, and announcement groups</p>
+              <h2 className="font-display text-lg font-extrabold text-[#007A33] dark:text-white">Groups</h2>
+              <p className="text-xs text-slate-500">
+                {currentUser.department || 'Department'} · {currentUser.programme_level || 'ND 2'} class &amp; announcement groups
+              </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <button

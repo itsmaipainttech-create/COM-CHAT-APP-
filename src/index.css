@@ -3,11 +3,14 @@
 
 @layer base {
   :root {
-    --zacast-navy: #0B2348;
+    --zacast-navy: #00843D;
     --zacast-green: #087A45;
-    --zacast-bg: #F4F6F8;
+    --zacast-green-deep: #006B31;
+    --zacast-gold: #EAB308;
+    --zacast-bg: #F4F8F5;
     --zacast-surface: #FFFFFF;
     --zacast-font-app: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --zacast-font-display: 'Outfit', 'Plus Jakarta Sans', sans-serif;
     --zacast-font-chat: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   }
 
@@ -34,7 +37,7 @@
   }
 
   h1, h2, h3, h4, .font-display {
-    font-family: var(--zacast-font-app);
+    font-family: var(--zacast-font-display);
     letter-spacing: -0.015em;
   }
 
@@ -53,7 +56,7 @@
 
 /* Signature Meta-AI-inspired ZACAST AI ring */
 .zacast-ai-ring {
-  background: conic-gradient(from 40deg, #06B6D4, #087A45, #2563EB, #06B6D4);
+  background: conic-gradient(from 40deg, #16A34A, #EAB308, #00843D, #22C55E, #16A34A);
 }
 
 /* Animated gradient ring for users with an active 24h Status */

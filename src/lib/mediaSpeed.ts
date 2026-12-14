@@ -187,13 +187,20 @@ export async function compressImageForFastUpload(
 
 /**
  * Extra-fast lightweight preset specifically for 24-hour Status photos so uploads finish quickly even on 3G.
+ * Guarantees completion within 2.5 seconds by falling back to raw file if canvas compression stalls.
  */
 export async function compressStatusImageFast(file: File): Promise<File> {
-  return compressImageForFastUpload(file, {
-    maxDimension: 1080,
-    quality: 0.72,
-    skipBelowBytes: 200 * 1024,
+  const timeoutFallback = new Promise<File>((resolve) => {
+    setTimeout(() => resolve(file), 2500);
   });
+  return Promise.race([
+    compressImageForFastUpload(file, {
+      maxDimension: 1080,
+      quality: 0.72,
+      skipBelowBytes: 200 * 1024,
+    }),
+    timeoutFallback,
+  ]);
 }
 
 export function triggerFastDownloadLink(url: string, fileName: string): void {

@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">ZACAST CS CONNECT</string>
-    <string name="title_activity_main">ZACAST CS CONNECT</string>
+    <string name="app_name">ZACAST STUDENT CONNECT</string>
+    <string name="title_activity_main">ZACAST STUDENT CONNECT</string>
     <string name="package_name">ng.edu.zacast.csconnect</string>
     <string name="custom_url_scheme">ng.edu.zacast.csconnect</string>
 </resources>

@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
-import type { AppRole } from '../types/database';
+import type { AppRole, DepartmentRecord } from '../types/database';
 
 export const SUPABASE_URL =
   import.meta.env.VITE_SUPABASE_URL || 'https://oprqtnzmufyhibapolxr.supabase.co';
@@ -151,40 +151,79 @@ export function getRoleDisplayLabel(
   return 'Member';
 }
 
-export async function verifyLecturerPortalLogin(fullName: string, staffCode: string): Promise<{
+export async function verifyLecturerPortalLogin(
+  fullName: string,
+  staffCode: string,
+  departmentId?: string | null,
+  programmeLevel?: string | null
+): Promise<{
   ok: boolean;
   claimed?: boolean;
   auth_email?: string;
   lecturer_name?: string;
   staff_code?: string;
   email?: string | null;
+  department_id?: string | null;
+  department_name?: string | null;
+  programme_level?: string | null;
   courses_taught?: string[];
   error?: string;
 }> {
-  const { data, error } = await supabase.rpc('verify_lecturer_login', {
+  const payload: Record<string, unknown> = {
     p_name: fullName.trim(),
     p_code: staffCode.trim(),
-  });
+  };
+  if (departmentId !== undefined) payload.p_department_id = departmentId || null;
+  if (programmeLevel !== undefined) payload.p_programme_level = programmeLevel || null;
+
+  const { data, error } = await supabase.rpc('verify_lecturer_login', payload);
   if (error) {
+    // Graceful fallback if DB migration 005 hasn't been executed yet
+    if (error.message?.includes('verify_lecturer_login') || error.code === 'PGRST202') {
+      const { data: legacyData, error: legacyErr } = await supabase.rpc('verify_lecturer_login', {
+        p_name: fullName.trim(),
+        p_code: staffCode.trim(),
+      });
+      if (!legacyErr && legacyData) return legacyData;
+    }
     return {
       ok: false,
-      error: 'Lecturer portal RPC unavailable. Run migration 004 in Supabase SQL Editor.',
+      error: 'Lecturer portal RPC unavailable. Run SQL migrations 004 & 005 in Supabase SQL Editor.',
     };
   }
   return data;
 }
 
-export async function claimLecturerPortalInvite(fullName: string, staffCode: string): Promise<{
+export async function claimLecturerPortalInvite(
+  fullName: string,
+  staffCode: string,
+  departmentId?: string | null,
+  programmeLevel?: string | null
+): Promise<{
   ok: boolean;
   lecturer_name?: string;
+  department_id?: string | null;
+  department_name?: string | null;
+  programme_level?: string | null;
   courses_taught?: string[];
   error?: string;
 }> {
-  const { data, error } = await supabase.rpc('claim_lecturer_invite', {
+  const payload: Record<string, unknown> = {
     p_name: fullName.trim(),
     p_code: staffCode.trim(),
-  });
+  };
+  if (departmentId !== undefined) payload.p_department_id = departmentId || null;
+  if (programmeLevel !== undefined) payload.p_programme_level = programmeLevel || null;
+
+  const { data, error } = await supabase.rpc('claim_lecturer_invite', payload);
   if (error) {
+    if (error.code === 'PGRST202') {
+      const { data: legacyData, error: legacyErr } = await supabase.rpc('claim_lecturer_invite', {
+        p_name: fullName.trim(),
+        p_code: staffCode.trim(),
+      });
+      if (!legacyErr && legacyData) return legacyData;
+    }
     return { ok: false, error: error.message };
   }
   return data;
@@ -235,6 +274,123 @@ export function buildLecturerShareLink(fullName: string, staffCode: string): str
     code: staffCode.trim().toUpperCase(),
   });
   return `${baseUrl}?${params.toString()}`;
+}
+
+export interface StoredDepartmentSelection {
+  departmentId: string;
+  departmentName: string;
+  departmentCode: string;
+  departmentLogoUrl: string | null;
+  programmeLevel: 'ND 1' | 'ND 2';
+}
+
+const DEPT_SELECTION_KEY = 'zacast-selected-department-level-v1';
+
+export const DEFAULT_CS_DEPARTMENT: DepartmentRecord = {
+  id: 'default-cs',
+  name: 'Computer Science',
+  code: 'CS',
+  logo_url: '/zacast-logo.png',
+  primary_color: '#00843D',
+  is_active: true,
+};
+
+export function getDepartmentSelection(): StoredDepartmentSelection | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(DEPT_SELECTION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredDepartmentSelection;
+    if (!parsed?.departmentName || !parsed?.programmeLevel) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveDepartmentSelection(sel: StoredDepartmentSelection): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(DEPT_SELECTION_KEY, JSON.stringify(sel));
+  } catch {
+    // Ignore storage issues
+  }
+}
+
+export function clearDepartmentSelection(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(DEPT_SELECTION_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export async function fetchDepartments(): Promise<DepartmentRecord[]> {
+  try {
+    const { data, error } = await supabase
+      .from('departments')
+      .select('*')
+      .eq('is_active', true)
+      .order('name', { ascending: true });
+    if (error || !data || data.length === 0) {
+      return [DEFAULT_CS_DEPARTMENT];
+    }
+    return data as DepartmentRecord[];
+  } catch {
+    return [DEFAULT_CS_DEPARTMENT];
+  }
+}
+
+export async function sendPendingStudentMessage(params: {
+  departmentId?: string | null;
+  programmeLevel: string;
+  targetName: string;
+  targetAdmissionNumber?: string;
+  body: string;
+}): Promise<{ ok: boolean; delivered_directly?: boolean; conversation_id?: string; error?: string }> {
+  const { data, error } = await supabase.rpc('send_pending_student_message', {
+    p_department_id: params.departmentId && params.departmentId !== 'default-cs' ? params.departmentId : null,
+    p_programme_level: params.programmeLevel,
+    p_target_name: params.targetName.trim(),
+    p_target_admission: (params.targetAdmissionNumber || '').trim() || null,
+    p_body: params.body.trim(),
+  });
+  if (error) {
+    return {
+      ok: false,
+      error: error.message || 'Could not queue message. Ensure SQL migration 005 is applied.',
+    };
+  }
+  return data;
+}
+
+export async function claimPendingStudentMessages(): Promise<number> {
+  try {
+    const { data, error } = await supabase.rpc('claim_pending_student_messages');
+    if (error) return 0;
+    return typeof data === 'number' ? data : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function updateMyAdmissionNumber(admissionNumber: string): Promise<{
+  ok: boolean;
+  admission_number?: string;
+  claimed_messages?: number;
+  error?: string;
+}> {
+  const { data, error } = await supabase.rpc('update_my_admission_number', {
+    p_admission_number: admissionNumber.trim(),
+  });
+  if (error) {
+    return {
+      ok: false,
+      error: error.message || 'Could not update admission number.',
+    };
+  }
+  return data;
 }
 
 export function formatFileSize(bytes: number | null | undefined): string {

@@ -14,6 +14,14 @@ export const AI_VOICE_PRESETS: Array<{ id: AIVoicePreset; label: string; tone: s
 
 const HOSTED_AI_ENDPOINT = (import.meta.env.VITE_AI_API_URL || '').trim();
 
+const PRESET_BROWSER_PROFILE: Record<AIVoicePreset, { rate: number; pitch: number; preferFemale: boolean }> = {
+  Kore: { rate: 1.0, pitch: 1.08, preferFemale: true },
+  Zephyr: { rate: 1.06, pitch: 1.18, preferFemale: true },
+  Puck: { rate: 1.12, pitch: 1.12, preferFemale: false },
+  Fenrir: { rate: 0.94, pitch: 0.82, preferFemale: false },
+  Charon: { rate: 0.96, pitch: 0.92, preferFemale: false },
+};
+
 export function downsampleTo16kHz(samples: Float32Array, sourceSampleRate: number): Float32Array {
   if (!sourceSampleRate || sourceSampleRate === 16000) {
     return samples;
@@ -209,7 +217,7 @@ export function playAudioBase64(audioBase64: string, mimeType = 'audio/wav'): Pr
   });
 }
 
-export function speakWithBrowserTTS(text: string): Promise<void> {
+export function speakWithBrowserTTS(text: string, voiceName: AIVoicePreset = 'Kore'): Promise<void> {
   return new Promise((resolve) => {
     stopZacastSpeech();
     const cleaned = cleanSpeechText(text);
@@ -219,8 +227,26 @@ export function speakWithBrowserTTS(text: string): Promise<void> {
     }
     try {
       const utterance = new SpeechSynthesisUtterance(cleaned);
-      utterance.rate = 1.02;
-      utterance.pitch = 1;
+      const profile = PRESET_BROWSER_PROFILE[voiceName] || PRESET_BROWSER_PROFILE.Kore;
+      utterance.rate = profile.rate;
+      utterance.pitch = profile.pitch;
+
+      const availableVoices = window.speechSynthesis.getVoices?.() || [];
+      if (availableVoices.length > 0) {
+        const englishVoices = availableVoices.filter((v) => v.lang.toLowerCase().startsWith('en'));
+        const pool = englishVoices.length > 0 ? englishVoices : availableVoices;
+        const presetIdx = AI_VOICE_PRESETS.findIndex((p) => p.id === voiceName);
+        const femaleHint = pool.find((v) => /female|samantha|zira|karen|aria|google us/i.test(v.name));
+        const maleHint = pool.find((v) => /male|daniel|david|alex|mark|google uk english male/i.test(v.name));
+        if (profile.preferFemale && femaleHint) {
+          utterance.voice = femaleHint;
+        } else if (!profile.preferFemale && maleHint) {
+          utterance.voice = maleHint;
+        } else if (pool.length > 0) {
+          utterance.voice = pool[(presetIdx >= 0 ? presetIdx : 0) % pool.length];
+        }
+      }
+
       utterance.onend = () => resolve();
       utterance.onerror = () => resolve();
       window.speechSynthesis.speak(utterance);
@@ -275,6 +301,24 @@ export async function playZacastSpeech(
     }
   }
 
+  // Edge Function TTS works reliably across Android APK, GitHub Pages & web
+  try {
+    const { data, error } = await supabase.functions.invoke('zacast-ai', {
+      body: {
+        mode: 'tts',
+        message: text,
+        voiceName,
+      },
+    });
+    const edgeAudio = data as { ok?: boolean; audioBase64?: string; mimeType?: string } | null;
+    if (!error && edgeAudio?.ok && edgeAudio.audioBase64) {
+      await playAudioBase64(edgeAudio.audioBase64, edgeAudio.mimeType || 'audio/wav');
+      return;
+    }
+  } catch {
+    // Fall through to hosted endpoint or browser speech synthesis
+  }
+
   if (HOSTED_AI_ENDPOINT) {
     const ttsUrl = HOSTED_AI_ENDPOINT.replace(/\/api\/ai\/chat\/?$/, '/api/ai/tts');
     if (ttsUrl.includes('/api/ai/tts')) {
@@ -286,7 +330,7 @@ export async function playZacastSpeech(
     }
   }
 
-  await speakWithBrowserTTS(text);
+  await speakWithBrowserTTS(text, voiceName);
 }
 
 export interface AIVoiceTurnResult {
@@ -301,6 +345,8 @@ export async function sendAIVoiceTurn(params: {
   mimeType: string;
   voiceName: AIVoicePreset;
   history: AIChatMessage[];
+  departmentName?: string;
+  programmeLevel?: string;
 }): Promise<AIVoiceTurnResult> {
   const compactHistory = params.history
     .filter((m) => !m.error)
@@ -319,6 +365,8 @@ export async function sendAIVoiceTurn(params: {
           mimeType: params.mimeType,
           voiceName: params.voiceName,
           history: compactHistory,
+          departmentName: params.departmentName,
+          programmeLevel: params.programmeLevel,
         }),
       });
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -359,7 +407,10 @@ export async function sendAIVoiceTurn(params: {
       mode: 'voice_turn',
       audioBase64: params.audioBase64,
       mimeType: params.mimeType,
+      voiceName: params.voiceName,
       history: compactHistory,
+      departmentName: params.departmentName,
+      programmeLevel: params.programmeLevel,
     },
   });
 
@@ -367,6 +418,8 @@ export async function sendAIVoiceTurn(params: {
     ok?: boolean;
     transcript?: string;
     reply?: string;
+    audioBase64?: string | null;
+    mimeType?: string | null;
     error?: string;
   } | null;
 
@@ -374,8 +427,8 @@ export async function sendAIVoiceTurn(params: {
     return {
       transcript: edgeData.transcript || 'Voice message',
       reply: edgeData.reply,
-      audioBase64: null,
-      mimeType: null,
+      audioBase64: edgeData.audioBase64 || null,
+      mimeType: edgeData.mimeType || null,
     };
   }
 

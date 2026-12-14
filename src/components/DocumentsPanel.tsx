@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Download,
   Edit3,
+  ExternalLink,
   Eye,
   EyeOff,
   FileSpreadsheet,
@@ -84,8 +85,11 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
   const [categoryId, setCategoryId] = useState('');
   const [isPinned, setIsPinned] = useState(false);
   const [isPublished, setIsPublished] = useState(true);
+  const [targetLevel, setTargetLevel] = useState<string>(currentUser.programme_level || 'ND 2');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [previewDoc, setPreviewDoc] = useState<{ doc: DocumentRecord; url: string } | null>(null);
+  const [openingPreviewId, setOpeningPreviewId] = useState<string | null>(null);
   const [latestApk, setLatestApk] = useState<(AppReleaseRecord & { public_url: string }) | null>(() => {
     try {
       const raw = localStorage.getItem(APK_CACHE_KEY);
@@ -193,6 +197,29 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
     }
   };
 
+  const handlePreviewDocument = async (doc: DocumentRecord) => {
+    if (!isOnline) {
+      setErrorMsg('Connect to the internet to preview department documents.');
+      return;
+    }
+    setErrorMsg(null);
+    const cachedUrl = getCachedSignedUrl('documents', doc.storage_path);
+    if (cachedUrl) {
+      setPreviewDoc({ doc, url: cachedUrl });
+      return;
+    }
+    setOpeningPreviewId(doc.id);
+    try {
+      const signedUrl = await signSingleStorageUrl('documents', doc.storage_path, 3600);
+      if (!signedUrl) throw new Error('Could not open document preview.');
+      setPreviewDoc({ doc, url: signedUrl });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to preview document.');
+    } finally {
+      setOpeningPreviewId(null);
+    }
+  };
+
   const openUploadModal = (docToEdit?: DocumentRecord) => {
     if (docToEdit) {
       setEditingDoc(docToEdit);
@@ -201,6 +228,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
       setCategoryId(docToEdit.category_id || '');
       setIsPinned(docToEdit.is_pinned);
       setIsPublished(docToEdit.is_published);
+      setTargetLevel(docToEdit.programme_level || currentUser.programme_level || 'ND 2');
       setSelectedFile(null);
     } else {
       setEditingDoc(null);
@@ -209,6 +237,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
       setCategoryId(categories[0]?.id || '');
       setIsPinned(false);
       setIsPublished(true);
+      setTargetLevel(currentUser.programme_level || 'ND 2');
       setSelectedFile(null);
     }
     setUploadOpen(true);
@@ -237,17 +266,20 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
     setUploading(true);
     try {
       if (editingDoc) {
-        const { error } = await supabase
-          .from('documents')
-          .update({
-            title: title.trim(),
-            description: description.trim(),
-            category_id: categoryId || null,
-            is_pinned: isPinned,
-            is_published: isPublished,
-          })
-          .eq('id', editingDoc.id);
-        if (error) throw error;
+        const updatePayload: Record<string, unknown> = {
+          title: title.trim(),
+          description: description.trim(),
+          category_id: categoryId || null,
+          is_pinned: isPinned,
+          is_published: isPublished,
+          programme_level: targetLevel,
+        };
+        let upRes = await supabase.from('documents').update(updatePayload).eq('id', editingDoc.id);
+        if (upRes.error && /programme_level/i.test(upRes.error.message)) {
+          const { programme_level: _p, ...legacyUpdate } = updatePayload;
+          upRes = await supabase.from('documents').update(legacyUpdate).eq('id', editingDoc.id);
+        }
+        if (upRes.error) throw upRes.error;
       } else if (selectedFile) {
         const uploadFile = await compressImageForFastUpload(selectedFile);
         const safeExt = uploadFile.name.split('.').pop() || 'pdf';
@@ -261,23 +293,30 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
           });
         if (uploadErr) throw uploadErr;
 
-        const { data: inserted, error: insErr } = await supabase
-          .from('documents')
-          .insert({
-            title: title.trim() || selectedFile.name,
-            description: description.trim(),
-            category_id: categoryId || null,
-            storage_path: storagePath,
-            original_file_name: uploadFile.name,
-            mime_type: uploadFile.type || null,
-            file_size_bytes: uploadFile.size,
-            uploaded_by: currentUser.id,
-            is_pinned: isPinned,
-            is_published: isPublished,
-          })
-          .select('id')
-          .single();
-        if (insErr) throw insErr;
+        const insertPayload: Record<string, unknown> = {
+          title: title.trim() || selectedFile.name,
+          description: description.trim(),
+          category_id: categoryId || null,
+          storage_path: storagePath,
+          original_file_name: uploadFile.name,
+          mime_type: uploadFile.type || null,
+          file_size_bytes: uploadFile.size,
+          uploaded_by: currentUser.id,
+          is_pinned: isPinned,
+          is_published: isPublished,
+          ...(currentUser.department_id && currentUser.department_id !== 'default-cs'
+            ? { department_id: currentUser.department_id }
+            : {}),
+          programme_level: targetLevel,
+        };
+
+        let insRes = await supabase.from('documents').insert(insertPayload).select('id').single();
+        if (insRes.error && /department_id|programme_level/i.test(insRes.error.message)) {
+          const { department_id: _d, programme_level: _l, ...legacyIns } = insertPayload;
+          insRes = await supabase.from('documents').insert(legacyIns).select('id').single();
+        }
+        if (insRes.error) throw insRes.error;
+        const inserted = insRes.data;
 
         // Pre-cache signed URL right away
         void signSingleStorageUrl('documents', storagePath, 3600);
@@ -355,8 +394,19 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
 
   const filteredDocs = useMemo(() => {
     const q = search.trim().toLowerCase();
+    const myLevel = currentUser.programme_level || 'ND 2';
     return documents.filter((d) => {
       if (!isAdmin && !d.is_published) return false;
+      if (globalRole !== 'super_admin') {
+        const deptOk =
+          !d.department_id || !currentUser.department_id || d.department_id === currentUser.department_id;
+        const lvlOk =
+          !d.programme_level ||
+          d.programme_level === 'All' ||
+          myLevel.includes('All') ||
+          d.programme_level === myLevel;
+        if (!deptOk || !lvlOk) return false;
+      }
       if (categoryFilter !== 'all' && d.category_id !== categoryFilter) return false;
 
       const ext = (d.original_file_name.split('.').pop() || '').toLowerCase();
@@ -373,7 +423,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
         d.original_file_name.toLowerCase().includes(q)
       );
     });
-  }, [documents, isAdmin, categoryFilter, formatFilter, search]);
+  }, [documents, isAdmin, globalRole, currentUser.department_id, currentUser.programme_level, categoryFilter, formatFilter, search]);
 
   const pinnedDocs = useMemo(() => filteredDocs.filter((d) => d.is_pinned), [filteredDocs]);
   const regularDocs = useMemo(() => filteredDocs.filter((d) => !d.is_pinned), [filteredDocs]);
@@ -381,21 +431,23 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
   const getFormatBadge = (fileName: string) => {
     const ext = (fileName.split('.').pop() || 'FILE').toUpperCase();
     if (ext === 'PDF') return { label: 'PDF', bg: 'bg-red-600 text-white', Icon: FileText };
-    if (ext === 'DOC' || ext === 'DOCX') return { label: 'DOC', bg: 'bg-[#0B2348] text-white', Icon: FileText };
+    if (ext === 'DOC' || ext === 'DOCX') return { label: 'DOC', bg: 'bg-[#007A33] text-white', Icon: FileText };
     if (ext === 'PPT' || ext === 'PPTX') return { label: 'PPT', bg: 'bg-amber-600 text-white', Icon: FileText };
     if (ext === 'XLS' || ext === 'XLSX') return { label: 'XLS', bg: 'bg-[#087A45] text-white', Icon: FileSpreadsheet };
     return { label: ext.slice(0, 4), bg: 'bg-slate-700 text-white', Icon: ImageIcon };
   };
 
   return (
-    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B141A] p-4 sm:p-6">
+    <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F8F5] dark:bg-[#0B141A] p-4 sm:p-6">
       <div className="max-w-4xl mx-auto space-y-5">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-lg font-bold text-[#0B2348] dark:text-[#E9EDEF]">Department Documents</h2>
+            <h2 className="font-display text-lg font-extrabold text-[#007A33] dark:text-[#E9EDEF]">
+              {currentUser.department || 'Department'} Documents ({currentUser.programme_level || 'ND 2'})
+            </h2>
             <p className="text-xs text-slate-500 dark:text-[#8696A0]">
-              Official Computer Science ND 2 handouts, syllabus, past questions, and notices
+              Official handouts, syllabus, past questions &amp; lecture notices
             </p>
           </div>
           {isAdmin && (
@@ -464,13 +516,13 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
         </div>
 
         {latestApk && (
-          <div className="rounded-2xl bg-[#0B2348] text-white p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+          <div className="rounded-2xl bg-[#007A33] text-white p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
             <div className="min-w-0 flex-1">
-              <p className="text-xs font-semibold text-emerald-300">Official Android App (APK)</p>
+              <p className="text-xs font-semibold text-[#FACC15]">Official Android App (APK)</p>
               <p className="text-sm font-bold truncate mt-0.5">
-                ZACAST CS CONNECT v{latestApk.version_name}
+                ZACAST STUDENT CONNECT v{latestApk.version_name}
               </p>
-              <p className="text-[11px] text-white/75 truncate">
+              <p className="text-[11px] text-white/80 truncate">
                 {latestApk.file_name} · {formatFileSize(latestApk.file_size_bytes)}
                 {latestApk.release_notes ? ` · ${latestApk.release_notes}` : ''}
               </p>
@@ -482,7 +534,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                   triggerFastDownloadLink(latestApk.public_url, latestApk.file_name);
                   void supabase.rpc('increment_apk_download', { p_release_id: latestApk.id });
                 }}
-                className="min-h-[38px] px-3.5 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[38px] px-3.5 rounded-xl bg-[#EAB308] hover:bg-[#CA8A04] text-[#052E16] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" /> Download APK
               </button>
@@ -492,8 +544,8 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                   if (navigator.share) {
                     try {
                       await navigator.share({
-                        title: `ZACAST CS CONNECT v${latestApk.version_name} APK`,
-                        text: `Download ZACAST CS CONNECT Android App (v${latestApk.version_name}):`,
+                        title: `ZACAST STUDENT CONNECT v${latestApk.version_name} APK`,
+                        text: `Download ZACAST STUDENT CONNECT Android App (v${latestApk.version_name}):`,
                         url: latestApk.public_url,
                       });
                       return;
@@ -504,7 +556,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                   await navigator.clipboard?.writeText(latestApk.public_url);
                   setErrorMsg('APK download link copied so you can share it!');
                 }}
-                className="min-h-[38px] px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold cursor-pointer"
+                className="min-h-[38px] px-3 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-semibold cursor-pointer"
               >
                 Share
               </button>
@@ -559,9 +611,20 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
+                        disabled={openingPreviewId === doc.id}
+                        onClick={() => void handlePreviewDocument(doc)}
+                        aria-label={`View ${doc.title}`}
+                        title="View document"
+                        className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-[#007A33] dark:text-emerald-300 hover:bg-slate-200 cursor-pointer"
+                      >
+                        <Eye className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
                         disabled={downloadingId === doc.id}
                         onClick={() => void handleOpenOrDownload(doc)}
                         aria-label={`Download ${doc.title}`}
+                        title="Download"
                         className="p-2.5 rounded-xl bg-[#E6F4EC] text-[#087A45] hover:bg-[#d1ebd9] cursor-pointer"
                       >
                         <Download className={`w-4 h-4 ${downloadingId === doc.id ? 'animate-bounce' : ''}`} />
@@ -628,7 +691,18 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                       </div>
                     </div>
 
-                    <div className="w-full sm:w-auto flex flex-wrap items-center justify-end gap-1 shrink-0 sm:ml-auto">
+                    <div className="w-full sm:w-auto flex flex-wrap items-center justify-end gap-1.5 shrink-0 sm:ml-auto">
+                      <button
+                        type="button"
+                        disabled={openingPreviewId === doc.id}
+                        onClick={() => void handlePreviewDocument(doc)}
+                        aria-label={`View ${doc.title}`}
+                        className="min-w-[40px] min-h-[40px] px-3 rounded-xl bg-[#007A33] hover:bg-[#006128] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Eye className="w-4 h-4" />
+                        <span>{openingPreviewId === doc.id ? 'Loading...' : 'View'}</span>
+                      </button>
+
                       <button
                         type="button"
                         disabled={downloadingId === doc.id}
@@ -756,20 +830,35 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold mb-1">Category</label>
-                <select
-                  value={categoryId}
-                  onChange={(e) => setCategoryId(e.target.value)}
-                  className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
-                >
-                  <option value="">General</option>
-                  {categories.map((cat) => (
-                    <option key={cat.id} value={cat.id}>
-                      {cat.name}
-                    </option>
-                  ))}
-                </select>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Category</label>
+                  <select
+                    value={categoryId}
+                    onChange={(e) => setCategoryId(e.target.value)}
+                    className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+                  >
+                    <option value="">General</option>
+                    {categories.map((cat) => (
+                      <option key={cat.id} value={cat.id}>
+                        {cat.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Target Level</label>
+                  <select
+                    value={targetLevel}
+                    onChange={(e) => setTargetLevel(e.target.value)}
+                    className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+                  >
+                    <option value="ND 1">ND 1 Only</option>
+                    <option value="ND 2">ND 2 Only</option>
+                    <option value="All">All Levels (ND 1 &amp; ND 2)</option>
+                  </select>
+                </div>
               </div>
 
               <div className="flex flex-col gap-2 text-xs">
@@ -779,7 +868,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                 </label>
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input type="checkbox" checked={isPublished} onChange={(e) => setIsPublished(e.target.checked)} />
-                  Publish immediately to all active students
+                  Publish immediately to active students
                 </label>
               </div>
 
@@ -791,6 +880,112 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                 {uploading ? 'Uploading...' : editingDoc ? 'Save Changes' : 'Publish Document'}
               </button>
             </motion.form>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* In-App Document Preview Viewer Modal */}
+      <AnimatePresence>
+        {previewDoc && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            className="fixed inset-0 z-50 bg-black/85 flex flex-col backdrop-blur-xs"
+          >
+            <div className="h-14 px-3 sm:px-5 bg-[#007A33] text-white flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-bold truncate">{previewDoc.doc.title}</p>
+                <p className="text-[11px] text-emerald-100 truncate">
+                  {previewDoc.doc.original_file_name} · {formatFileSize(previewDoc.doc.file_size_bytes)}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={previewDoc.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[34px] px-3 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-semibold inline-flex items-center gap-1"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" /> Open
+                </a>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenOrDownload(previewDoc.doc)}
+                  className="min-h-[34px] px-3 rounded-lg bg-[#EAB308] text-[#052E16] text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" /> Download
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewDoc(null)}
+                  aria-label="Close document preview"
+                  className="p-1.5 rounded-lg hover:bg-white/15 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 bg-slate-900 flex items-center justify-center overflow-hidden p-2 sm:p-4">
+              {(() => {
+                const ext = (previewDoc.doc.original_file_name.split('.').pop() || '').toLowerCase();
+                const isImg = ['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext);
+                const isPdf = ext === 'pdf';
+                const isOffice = ['doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx'].includes(ext);
+
+                if (isImg) {
+                  return (
+                    <img
+                      src={previewDoc.url}
+                      alt={previewDoc.doc.title}
+                      className="max-w-full max-h-full object-contain rounded-xl shadow-2xl"
+                    />
+                  );
+                }
+
+                if (isPdf) {
+                  return (
+                    <iframe
+                      src={previewDoc.url}
+                      title={previewDoc.doc.title}
+                      className="w-full h-full rounded-xl bg-white"
+                    />
+                  );
+                }
+
+                if (isOffice) {
+                  const officeViewerUrl = `https://view.officeapps.live.com/op/embed.aspx?src=${encodeURIComponent(
+                    previewDoc.url
+                  )}`;
+                  return (
+                    <iframe
+                      src={officeViewerUrl}
+                      title={previewDoc.doc.title}
+                      className="w-full h-full rounded-xl bg-white"
+                    />
+                  );
+                }
+
+                return (
+                  <div className="max-w-sm rounded-2xl bg-slate-800 p-6 text-center text-white space-y-3">
+                    <FileText className="w-10 h-10 text-emerald-400 mx-auto" />
+                    <p className="text-sm font-bold">{previewDoc.doc.original_file_name}</p>
+                    <p className="text-xs text-slate-300">
+                      This file type opens best by downloading to your device.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenOrDownload(previewDoc.doc)}
+                      className="min-h-[40px] px-4 rounded-xl bg-[#00843D] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" /> Download File
+                    </button>
+                  </div>
+                );
+              })()}
+            </div>
           </motion.div>
         )}
       </AnimatePresence>

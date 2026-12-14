@@ -92,11 +92,15 @@ export async function askZacastAI(params: {
   history: AIChatMessage[];
   mode?: AIMode;
   targetLanguage?: AITargetLanguage;
+  departmentName?: string;
+  programmeLevel?: string;
 }): Promise<string> {
   const payload = {
     message: params.message,
     mode: params.mode || 'chat',
     targetLanguage: params.targetLanguage || 'Auto',
+    departmentName: params.departmentName || 'Computer Science',
+    programmeLevel: params.programmeLevel || '',
     history: params.history
       .filter((m) => !m.error)
       .slice(-10)

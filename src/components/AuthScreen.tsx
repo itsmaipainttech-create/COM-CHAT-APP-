@@ -4,11 +4,14 @@ import {
   AlertCircle,
   ArrowLeft,
   BookOpen,
+  Building2,
   CheckCircle2,
+  ChevronRight,
   Eye,
   EyeOff,
   GraduationCap,
   KeyRound,
+  Layers,
   Lock,
   Mail,
   MessageCircle,
@@ -20,10 +23,14 @@ import {
 import {
   admissionToAuthEmail,
   claimLecturerPortalInvite,
+  DEFAULT_CS_DEPARTMENT,
+  fetchDepartments,
+  getDepartmentSelection,
   nameToFallbackAuthEmail,
   normalizeAdmissionNumber,
   resetLecturerPasswordByCode,
   resolveLoginIdentity,
+  saveDepartmentSelection,
   supabase,
   validateRegistrationFields,
   verifyLecturerPortalLogin,
@@ -35,6 +42,7 @@ import {
   validatePhoneInput,
 } from '../lib/validation';
 import { findRosterStudentByAdmission } from '../data/nd2StudentsRoster';
+import type { DepartmentRecord } from '../types/database';
 import { Avatar } from './Avatar';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -44,6 +52,7 @@ interface AuthScreenProps {
 
 type AuthMode = 'login' | 'register' | 'recovery' | 'lecturer' | 'lecturer_recovery';
 type RecoveryChannel = 'email' | 'whatsapp';
+type SetupStep = 'department' | 'level' | 'auth';
 
 interface DetectedRosterInfo {
   serialNumber: number;
@@ -53,6 +62,23 @@ interface DetectedRosterInfo {
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
+  const [departments, setDepartments] = useState<DepartmentRecord[]>([DEFAULT_CS_DEPARTMENT]);
+  const [loadingDepts, setLoadingDepts] = useState(true);
+  const [setupStep, setSetupStep] = useState<SetupStep>(() => (getDepartmentSelection() ? 'auth' : 'department'));
+  const [selectedDept, setSelectedDept] = useState<DepartmentRecord>(() => {
+    const saved = getDepartmentSelection();
+    if (saved) {
+      return {
+        id: saved.departmentId,
+        name: saved.departmentName,
+        code: saved.departmentCode,
+        logo_url: saved.departmentLogoUrl,
+        is_active: true,
+      };
+    }
+    return DEFAULT_CS_DEPARTMENT;
+  });
+
   const [mode, setMode] = useState<AuthMode>('login');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -68,7 +94,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
   const [admissionNumber, setAdmissionNumber] = useState('');
   const [phoneNumber, setPhoneNumber] = useState('');
   const [recoveryEmail, setRecoveryEmail] = useState('');
-  const [programmeLevel, setProgrammeLevel] = useState('ND 2');
+  const [programmeLevel, setProgrammeLevel] = useState<string>(() => getDepartmentSelection()?.programmeLevel || 'ND 2');
   const [registerPassword, setRegisterPassword] = useState('');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [detectedRoster, setDetectedRoster] = useState<DetectedRosterInfo | null>(null);
@@ -88,11 +114,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
   const [lecPassword, setLecPassword] = useState('');
   const [lecNewPassword, setLecNewPassword] = useState('');
 
+  // Load departments from Supabase & check lecturer share link
+  useEffect(() => {
+    let active = true;
+    void fetchDepartments().then((list) => {
+      if (!active) return;
+      setDepartments(list);
+      setLoadingDepts(false);
+      const saved = getDepartmentSelection();
+      if (saved) {
+        const matched = list.find((d) => d.id === saved.departmentId || d.name === saved.departmentName);
+        if (matched) setSelectedDept(matched);
+      } else if (list.length > 0) {
+        setSelectedDept(list[0]);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Auto-open Lecturer Portal when opened via Super Admin share link (?portal=lecturer&name=...&code=...)
   useEffect(() => {
     try {
       const params = new URLSearchParams(window.location.search);
       if (params.get('portal') === 'lecturer') {
+        setSetupStep('auth');
         setMode('lecturer');
         const qName = params.get('name');
         const qCode = params.get('code');
@@ -257,7 +304,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
         full_name: fullName.trim(),
         phone_number: phoneNumber.trim(),
         programme_level: programmeLevel,
+        department: selectedDept.name,
       };
+      if (selectedDept.id && selectedDept.id !== 'default-cs') {
+        userMeta.department_id = selectedDept.id;
+      }
       if (cleanAdm.length > 0) {
         userMeta.admission_number = cleanAdm.toUpperCase();
       }
@@ -495,7 +546,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
 
     setLoading(true);
     try {
-      const verified = await verifyLecturerPortalLogin(trimmedName, trimmedCode);
+      const deptIdForRpc = selectedDept.id !== 'default-cs' ? selectedDept.id : null;
+      const levelForRpc = programmeLevel === 'ND 1' || programmeLevel === 'ND 2' ? programmeLevel : null;
+      const verified = await verifyLecturerPortalLogin(trimmedName, trimmedCode, deptIdForRpc, levelForRpc);
       if (!verified.ok) {
         setErrorMsg(verified.error || 'Invalid Lecturer Name or Staff Code.');
         return;
@@ -503,6 +556,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
 
       const resolvedName = verified.lecturer_name || trimmedName;
       const resolvedCode = verified.staff_code || trimmedCode;
+      const resolvedDeptId = verified.department_id || deptIdForRpc;
+      const resolvedDeptName = verified.department_name || selectedDept.name;
+      const resolvedLevel = verified.programme_level || levelForRpc || 'ND 2';
 
       if (verified.claimed && verified.auth_email) {
         const { data, error } = await supabase.auth.signInWithPassword({
@@ -518,7 +574,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           return;
         }
         if (data.session) {
-          await claimLecturerPortalInvite(resolvedName, resolvedCode);
+          await claimLecturerPortalInvite(resolvedName, resolvedCode, resolvedDeptId, resolvedLevel);
           onSignedIn();
         }
         return;
@@ -534,15 +590,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
       const safeCodeSlug = resolvedCode.toLowerCase().replace(/[^a-z0-9]/g, '') || 'staff';
       const lecAuthEmail = `${safeCodeSlug}.${Date.now().toString(36)}@lecturers.zacast.edu.ng`;
 
+      const lecMeta: Record<string, string | boolean> = {
+        full_name: resolvedName,
+        is_lecturer: true,
+        contact_email: verified.email || '',
+        department: resolvedDeptName,
+        programme_level: resolvedLevel,
+      };
+      if (resolvedDeptId) {
+        lecMeta.department_id = resolvedDeptId;
+      }
+
       const { data: signUpData, error: signUpErr } = await supabase.auth.signUp({
         email: lecAuthEmail,
         password: lecPassword,
         options: {
-          data: {
-            full_name: resolvedName,
-            is_lecturer: true,
-            contact_email: verified.email || '',
-          },
+          data: lecMeta,
         },
       });
 
@@ -562,7 +625,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
         }
       }
 
-      const claimRes = await claimLecturerPortalInvite(resolvedName, resolvedCode);
+      const claimRes = await claimLecturerPortalInvite(resolvedName, resolvedCode, resolvedDeptId, resolvedLevel);
       if (!claimRes.ok) {
         setErrorMsg(claimRes.error || 'Could not activate Lecturer Admin permissions.');
         return;
@@ -617,64 +680,93 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
     }
   };
 
+  const activeLogoSrc = selectedDept.logo_url || `${import.meta.env.BASE_URL}zacast-logo.png`;
+  const activeAppTitle =
+    selectedDept.name === 'Computer Science'
+      ? 'ZACAST STUDENT CONNECT'
+      : `${selectedDept.name.toUpperCase()} CONNECT`;
+
+  const handleSelectDepartment = (dept: DepartmentRecord) => {
+    setSelectedDept(dept);
+    setSetupStep('level');
+  };
+
+  const handleSelectLevel = (lvl: 'ND 1' | 'ND 2') => {
+    setProgrammeLevel(lvl);
+    saveDepartmentSelection({
+      departmentId: selectedDept.id,
+      departmentName: selectedDept.name,
+      departmentCode: selectedDept.code,
+      departmentLogoUrl: selectedDept.logo_url,
+      programmeLevel: lvl,
+    });
+    setSetupStep('auth');
+  };
+
   return (
-    <div className="min-h-screen flex flex-col lg:flex-row bg-[#F4F6F8] dark:bg-[#0B141A]">
+    <div className="min-h-screen flex flex-col lg:flex-row bg-[#F4F8F5] dark:bg-[#0B141A]">
       {/* Left Desktop Brand Column */}
-      <div className="hidden lg:flex lg:w-5/12 xl:w-1/2 bg-[#0B2348] dark:bg-[#111B21] text-white flex-col justify-between p-12 relative overflow-hidden">
+      <div className="hidden lg:flex lg:w-5/12 xl:w-1/2 bg-gradient-to-br from-[#006B31] via-[#00843D] to-[#087A45] dark:bg-[#111B21] text-white flex-col justify-between p-12 relative overflow-hidden">
         <div className="flex items-center gap-4 z-10">
-          <div className="w-14 h-14 rounded-2xl bg-white p-1.5 flex items-center justify-center shrink-0">
-            <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-full h-full object-contain" />
+          <div className="w-14 h-14 rounded-2xl bg-white p-1.5 flex items-center justify-center shrink-0 shadow-md">
+            <img src={activeLogoSrc} alt={activeAppTitle} className="w-full h-full object-contain" />
           </div>
           <div>
-            <h1 className="text-xl font-bold tracking-tight">ZACAST CS CONNECT</h1>
-            <p className="text-xs text-slate-300">Computer Science Department · ND 2</p>
+            <h1 className="font-display text-xl font-extrabold tracking-tight">{activeAppTitle}</h1>
+            <p className="text-xs text-emerald-100">
+              {selectedDept.name} Department · {programmeLevel}
+            </p>
           </div>
         </div>
 
         <div className="z-10 max-w-md my-auto py-8">
-          <h2 className="text-3xl xl:text-4xl font-extrabold leading-tight text-balance">
+          <h2 className="font-display text-3xl xl:text-4xl font-extrabold leading-tight text-balance">
             Stay connected across your department.
           </h2>
-          <p className="mt-4 text-sm text-slate-300 leading-relaxed">
-            Private messaging, ND 2 course groups, official department documents, 24h status updates, student directory, and real-time voice/video calls.
+          <p className="mt-4 text-sm text-emerald-100 leading-relaxed">
+            Private messaging, {programmeLevel} course groups, official department documents, 24h full-screen status updates, student directory, and real-time voice/video calls.
           </p>
 
-          <div className="mt-8 grid grid-cols-2 gap-4 text-xs text-slate-200 border-t border-white/15 pt-6">
+          <div className="mt-8 grid grid-cols-2 gap-4 text-xs text-emerald-50 border-t border-white/15 pt-6">
             <div>
-              <p className="font-semibold text-white">215 ND 2 Roster</p>
-              <p className="mt-1 text-slate-300">Auto-detects name &amp; S/N from admission no.</p>
+              <p className="font-semibold text-[#FACC15]">ND 1 &amp; ND 2 Scoped</p>
+              <p className="mt-1 text-emerald-100">Separate isolated hubs per department &amp; level.</p>
             </div>
             <div>
-              <p className="font-semibold text-white">Department Docs</p>
-              <p className="mt-1 text-slate-300">Verified lecture notes &amp; official APK</p>
+              <p className="font-semibold text-[#FACC15]">Offline-Ready Chats</p>
+              <p className="mt-1 text-emerald-100">Messages stay saved offline &amp; synced in cloud.</p>
             </div>
           </div>
         </div>
 
-        <div className="z-10 flex items-center justify-between text-xs text-slate-400">
-          <span>Zamfara College of Arts, Science and Technology</span>
+        <div className="z-10 flex items-center justify-between text-xs text-emerald-100/80">
+          <span>Zamfara College of Arts, Science and Technology (ZACAST)</span>
           <PWAInstallButton compact />
         </div>
 
         <img
-          src={`${import.meta.env.BASE_URL}zacast-logo.png`}
+          src={activeLogoSrc}
           alt=""
           aria-hidden="true"
-          className="absolute -right-24 -bottom-24 w-96 h-96 object-contain opacity-[0.05] pointer-events-none select-none"
+          className="absolute -right-24 -bottom-24 w-96 h-96 object-contain opacity-[0.07] pointer-events-none select-none"
         />
       </div>
 
-      {/* Right Auth Form Column */}
+      {/* Right Auth / Onboarding Column */}
       <div className="flex-1 flex flex-col justify-between p-4 sm:p-8 lg:p-12 overflow-y-auto">
         <div className="flex items-center justify-between lg:justify-end">
-          <div className="flex items-center gap-3 lg:hidden">
-            <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-10 h-10 object-contain" />
-            <div>
-              <span className="font-bold text-sm text-[#0B2348] dark:text-white block">ZACAST CS CONNECT</span>
-              <span className="text-[11px] text-slate-500 dark:text-slate-400">ND 2 Computer Science</span>
+          <div className="flex items-center gap-3 lg:hidden min-w-0">
+            <img src={activeLogoSrc} alt="ZACAST Logo" className="w-10 h-10 object-contain shrink-0" />
+            <div className="min-w-0">
+              <span className="font-display font-extrabold text-sm text-[#007A33] dark:text-white block truncate">
+                {activeAppTitle}
+              </span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                {selectedDept.name} · {programmeLevel}
+              </span>
             </div>
           </div>
-          <div className="lg:hidden">
+          <div className="lg:hidden shrink-0">
             <PWAInstallButton compact />
           </div>
         </div>
@@ -683,62 +775,215 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           initial={{ opacity: 0, y: 14, scale: 0.985 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-          className="w-full max-w-md mx-auto my-6 bg-white dark:bg-[#111B21] rounded-2xl border border-slate-200 dark:border-[#222D34] p-6 sm:p-8 shadow-sm"
+          className="w-full max-w-md mx-auto my-6 bg-white dark:bg-[#111B21] rounded-2xl border border-emerald-200/80 dark:border-[#222D34] p-6 sm:p-8 shadow-sm"
         >
-          {/* Header */}
-          <div className="text-center mb-5">
-            <div className="w-14 h-14 mx-auto mb-3 hidden lg:flex items-center justify-center">
-              <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-full h-full object-contain" />
-            </div>
-            <h2 className="text-xl font-bold text-[#0B2348] dark:text-[#E9EDEF]">
-              {mode === 'login' && 'Sign in to your account'}
-              {mode === 'register' && 'Create student account'}
-              {mode === 'recovery' && 'Reset password with OTP'}
-              {mode === 'lecturer' && 'Lecturer Portal'}
-              {mode === 'lecturer_recovery' && 'Lecturer Password Reset'}
-            </h2>
-            <p className="mt-1 text-xs text-slate-500 dark:text-[#8696A0]">
-              {mode === 'login' && 'Use your Admission Number or Full Name with your password'}
-              {mode === 'register' && 'Enter your Admission Number to auto-fill, or sign up with your name'}
-              {mode === 'recovery' && 'Receive a 6-digit OTP via Gmail or WhatsApp number'}
-              {mode === 'lecturer' && 'Sign in with your Name and Super Admin Staff Access Code'}
-              {mode === 'lecturer_recovery' && 'Reset your Lecturer Admin password with your Staff Code'}
-            </p>
-          </div>
+          {/* STEP 1: CHOOSE DEPARTMENT */}
+          {setupStep === 'department' && (
+            <div className="space-y-4">
+              <div className="text-center">
+                <div className="w-16 h-16 mx-auto mb-3 rounded-2xl bg-emerald-50 dark:bg-slate-800 p-2 flex items-center justify-center">
+                  <img
+                    src={`${import.meta.env.BASE_URL}zacast-logo.png`}
+                    alt="ZACAST"
+                    className="w-full h-full object-contain"
+                  />
+                </div>
+                <h2 className="font-display text-xl font-extrabold text-[#007A33] dark:text-white">
+                  Select Your Department
+                </h2>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Choose your department to access your departmental portal and updates.
+                </p>
+              </div>
 
-          {/* Mode Tabs */}
-          {(mode === 'login' || mode === 'register') && (
-            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-[#202C33] rounded-xl mb-5">
+              {loadingDepts ? (
+                <div className="py-8 flex justify-center">
+                  <div className="w-7 h-7 rounded-full border-2 border-[#00843D] border-t-transparent animate-spin" />
+                </div>
+              ) : (
+                <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+                  {departments.map((dept) => (
+                    <button
+                      key={dept.id}
+                      type="button"
+                      onClick={() => handleSelectDepartment(dept)}
+                      className="w-full flex items-center gap-3.5 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-700 hover:border-[#00843D] hover:bg-emerald-50/70 dark:hover:bg-emerald-950/30 transition-all text-left cursor-pointer group"
+                    >
+                      <div className="w-12 h-12 rounded-xl bg-white dark:bg-slate-800 border border-slate-100 dark:border-slate-700 p-1.5 flex items-center justify-center shrink-0">
+                        <img
+                          src={dept.logo_url || `${import.meta.env.BASE_URL}zacast-logo.png`}
+                          alt={dept.name}
+                          className="w-full h-full object-contain"
+                        />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <p className="font-bold text-sm text-slate-900 dark:text-white truncate">
+                          {dept.name}
+                        </p>
+                        <p className="text-[11px] text-[#087A45] font-semibold">
+                          Department Code: {dept.code}
+                        </p>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-[#00843D] shrink-0" />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-center gap-2 text-[11px] text-slate-500">
+                <Building2 className="w-3.5 h-3.5 text-[#00843D]" />
+                <span>Saved automatically on this device until you sign out</span>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 2: CHOOSE ND 1 OR ND 2 */}
+          {setupStep === 'level' && (
+            <div className="space-y-4">
+              <div className="text-center">
+                <div className="w-16 h-16 mx-auto mb-3 rounded-2xl bg-emerald-50 dark:bg-slate-800 p-2 flex items-center justify-center">
+                  <img src={activeLogoSrc} alt={selectedDept.name} className="w-full h-full object-contain" />
+                </div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#00843D]">
+                  {selectedDept.name} Department
+                </p>
+                <h2 className="font-display text-xl font-extrabold text-slate-900 dark:text-white mt-0.5">
+                  Choose Your Level (ND)
+                </h2>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Each level has its own groups, announcements, documents, and notifications.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3">
+                <button
+                  type="button"
+                  onClick={() => handleSelectLevel('ND 1')}
+                  className="flex items-center justify-between p-4 rounded-2xl border-2 border-emerald-200 dark:border-emerald-900/50 hover:border-[#00843D] hover:bg-emerald-50/70 dark:hover:bg-emerald-950/30 transition-all text-left cursor-pointer"
+                >
+                  <div className="flex items-center gap-3">
+                    <span className="w-11 h-11 rounded-xl bg-[#00843D] text-white font-display font-black text-sm flex items-center justify-center shrink-0">
+                      ND 1
+                    </span>
+                    <div>
+                      <p className="font-bold text-sm text-slate-900 dark:text-white">ND 1 Students &amp; Lecturers</p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Sign up with Full Name (Admission No. optional)
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-5 h-5 text-[#00843D]" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleSelectLevel('ND 2')}
+                  className="flex items-center justify-between p-4 rounded-2xl border-2 border-emerald-200 dark:border-emerald-900/50 hover:border-[#00843D] hover:bg-emerald-50/70 dark:hover:bg-emerald-950/30 transition-all text-left cursor-pointer"
+                >
+                  <div className="flex items-center gap-3">
+                    <span className="w-11 h-11 rounded-xl bg-[#EAB308] text-[#052E16] font-display font-black text-sm flex items-center justify-center shrink-0">
+                      ND 2
+                    </span>
+                    <div>
+                      <p className="font-bold text-sm text-slate-900 dark:text-white">ND 2 Students &amp; Lecturers</p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {selectedDept.name === 'Computer Science'
+                          ? 'Includes 215 official ND 2 roster lookup'
+                          : 'ND 2 departmental hub & announcements'}
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-5 h-5 text-[#00843D]" />
+                </button>
+              </div>
+
               <button
                 type="button"
-                onClick={() => {
-                  setMode('login');
-                  setErrorMsg(null);
-                }}
-                className={`min-h-[40px] rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
-                  mode === 'login'
-                    ? 'bg-white dark:bg-slate-900 text-[#0B2348] dark:text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-                }`}
+                onClick={() => setSetupStep('department')}
+                className="w-full min-h-[42px] inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-[#00843D] cursor-pointer"
               >
-                Sign In
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('register');
-                  setErrorMsg(null);
-                }}
-                className={`min-h-[40px] rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
-                  mode === 'register'
-                    ? 'bg-white dark:bg-slate-900 text-[#0B2348] dark:text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-                }`}
-              >
-                Create Account
+                <ArrowLeft className="w-4 h-4" /> Change Department
               </button>
             </div>
           )}
+
+          {/* STEP 3: AUTH FORMS */}
+          {setupStep === 'auth' && (
+            <>
+              {/* Active Department & ND Selection Pill */}
+              <div className="mb-4 flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/50">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Layers className="w-4 h-4 text-[#00843D] shrink-0" />
+                  <span className="text-xs font-bold text-[#007A33] dark:text-emerald-300 truncate">
+                    {selectedDept.name} · {programmeLevel}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSetupStep('department')}
+                  className="text-[11px] font-bold text-[#00843D] dark:text-emerald-400 hover:underline shrink-0 cursor-pointer"
+                >
+                  Change
+                </button>
+              </div>
+
+              {/* Header */}
+              <div className="text-center mb-5">
+                <div className="w-14 h-14 mx-auto mb-3 hidden lg:flex items-center justify-center">
+                  <img src={activeLogoSrc} alt="Department Logo" className="w-full h-full object-contain" />
+                </div>
+                <h2 className="font-display text-xl font-extrabold text-[#007A33] dark:text-[#E9EDEF]">
+                  {mode === 'login' && 'Sign in to your account'}
+                  {mode === 'register' && `Create ${programmeLevel} account`}
+                  {mode === 'recovery' && 'Reset password with OTP'}
+                  {mode === 'lecturer' && 'Lecturer Portal'}
+                  {mode === 'lecturer_recovery' && 'Lecturer Password Reset'}
+                </h2>
+                <p className="mt-1 text-xs text-slate-500 dark:text-[#8696A0]">
+                  {mode === 'login' && 'Use your Admission Number or Full Name with your password'}
+                  {mode === 'register' &&
+                    (programmeLevel === 'ND 1'
+                      ? 'Register with your Full Name (Admission No. is optional and can be added later)'
+                      : 'Enter your Admission Number to auto-fill, or sign up with your name')}
+                  {mode === 'recovery' && 'Receive a 6-digit OTP via Gmail or WhatsApp number'}
+                  {mode === 'lecturer' && `Sign in for ${selectedDept.name} (${programmeLevel}) using your Staff Code`}
+                  {mode === 'lecturer_recovery' && 'Reset your Lecturer Admin password with your Staff Code'}
+                </p>
+              </div>
+
+              {/* Mode Tabs */}
+              {(mode === 'login' || mode === 'register') && (
+                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-[#202C33] rounded-xl mb-5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('login');
+                      setErrorMsg(null);
+                    }}
+                    className={`min-h-[40px] rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
+                      mode === 'login'
+                        ? 'bg-white dark:bg-slate-900 text-[#00843D] dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                    }`}
+                  >
+                    Sign In
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('register');
+                      setErrorMsg(null);
+                    }}
+                    className={`min-h-[40px] rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
+                      mode === 'register'
+                        ? 'bg-white dark:bg-slate-900 text-[#00843D] dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                    }`}
+                  >
+                    Create Account
+                  </button>
+                </div>
+              )}
 
           {errorMsg && (
             <div className="mb-4 flex items-start gap-2.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 p-3 text-xs text-red-700 dark:text-red-300">
@@ -1418,10 +1663,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
               </div>
             </form>
           )}
+            </>
+          )}
         </motion.div>
 
         <p className="text-center text-[11px] text-slate-500 dark:text-slate-400">
-          © 2026 ZACAST CS CONNECT · Computer Science Department ND 2
+          © 2026 ZACAST STUDENT CONNECT · {selectedDept.name} ({programmeLevel})
         </p>
       </div>
     </div>

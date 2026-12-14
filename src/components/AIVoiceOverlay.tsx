@@ -1,14 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AudioLines,
+  ArrowLeft,
+  Check,
+  Keyboard,
   Mic,
   MicOff,
-  Radio,
+  MoreVertical,
+  Pause,
+  Play,
   Send,
   Sparkles,
   Square,
   Volume2,
-  X,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import type { AIChatMessage } from '../lib/aiAssistant';
@@ -20,6 +23,7 @@ import {
   downsampleTo16kHz,
   float32ToInt16Base64,
   playAudioBase64,
+  playZacastSpeech,
   sendAIVoiceTurn,
   speakWithBrowserTTS,
   stopZacastSpeech,
@@ -32,10 +36,123 @@ interface AIVoiceOverlayProps {
   onChangeVoice: (voice: AIVoicePreset) => void;
   onTurnComplete: (userText: string, aiText: string) => void;
   onClose: () => void;
+  brandTitle?: string;
+  brandLogo?: string;
+  departmentName?: string;
+  programmeLevel?: string;
 }
 
 type VoiceEngineMode = 'live' | 'turn';
 type VoiceStatus = 'connecting' | 'listening' | 'recording' | 'thinking' | 'speaking' | 'ready' | 'error';
+
+const WAVEFORM_BASE_WEIGHTS = [
+  0.22, 0.34, 0.56, 0.36, 0.72, 0.58, 0.38, 0.88, 0.66, 0.44, 0.52,
+  0.94, 0.62, 0.42, 0.78, 0.58, 0.36, 0.72, 0.48, 0.62, 0.34, 0.24,
+];
+
+const RobotAssistantGraphic: React.FC<{ active: boolean; speaking: boolean }> = ({ active, speaking }) => (
+  <svg
+    viewBox="0 0 140 140"
+    className="w-full h-full select-none"
+    aria-hidden="true"
+  >
+    <defs>
+      <linearGradient id="robotBgGrad" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stopColor="#07A84D" />
+        <stop offset="100%" stopColor="#005D24" />
+      </linearGradient>
+      <linearGradient id="robotWhiteBody" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stopColor="#FFFFFF" />
+        <stop offset="100%" stopColor="#E6F2EA" />
+      </linearGradient>
+      <linearGradient id="robotHeadphone" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stopColor="#35E06C" />
+        <stop offset="100%" stopColor="#008936" />
+      </linearGradient>
+    </defs>
+
+    <circle cx="70" cy="70" r="68" fill="url(#robotBgGrad)" />
+
+    {/* Antenna */}
+    <rect x="68" y="18" width="4" height="12" rx="2" fill="#D9EFE0" />
+    <circle cx="70" cy="17" r="5" fill="#46EC7D" />
+
+    {/* Headphone band */}
+    <path
+      d="M 30 67 C 30 34, 110 34, 110 67"
+      fill="none"
+      stroke="#FFFFFF"
+      strokeWidth="6"
+      strokeLinecap="round"
+    />
+
+    {/* Shoulders / torso */}
+    <path
+      d="M 41 124 C 42 103, 53 96, 70 96 C 87 96, 98 103, 99 124 Z"
+      fill="url(#robotWhiteBody)"
+    />
+    {/* Green shoulder accent */}
+    <path
+      d="M 47 124 C 48 117, 57 114, 70 114 C 83 114, 92 117, 93 124 Z"
+      fill="#0FA94E"
+      opacity="0.9"
+    />
+    {/* Chest power indicator */}
+    <circle cx="70" cy="107" r="4.5" fill={speaking || active ? '#28E066' : '#0EA24B'} />
+
+    {/* Neck */}
+    <rect x="61" y="88" width="18" height="11" rx="4" fill="#9BB5A6" />
+
+    {/* Head outer white shell */}
+    <rect x="33" y="34" width="74" height="58" rx="28" fill="url(#robotWhiteBody)" />
+
+    {/* Left & right green headphone earcups */}
+    <rect x="23" y="49" width="14" height="29" rx="7" fill="url(#robotHeadphone)" />
+    <rect x="103" y="49" width="14" height="29" rx="7" fill="url(#robotHeadphone)" />
+    <rect x="20" y="57" width="4" height="13" rx="2" fill="#9FF5BA" />
+    <rect x="116" y="57" width="4" height="13" rx="2" fill="#9FF5BA" />
+
+    {/* Mic boom arm */}
+    <path
+      d="M 108 75 C 108 91, 95 95, 83 94"
+      fill="none"
+      stroke="#E6F4EB"
+      strokeWidth="2.8"
+      strokeLinecap="round"
+    />
+    <ellipse cx="81" cy="94" rx="4" ry="2.5" fill="#18B852" />
+
+    {/* Dark glossy face visor */}
+    <rect x="43" y="45" width="54" height="32" rx="14" fill="#0D1924" />
+
+    {/* Glowing cyan-emerald eyes */}
+    <ellipse
+      cx="57"
+      cy="60"
+      rx="6"
+      ry={speaking ? 6.5 : 5}
+      fill="#4CF2FF"
+    />
+    <ellipse
+      cx="83"
+      cy="60"
+      rx="6"
+      ry={speaking ? 6.5 : 5}
+      fill="#4CF2FF"
+    />
+    <circle cx="55.5" cy="58.5" r="1.8" fill="#FFFFFF" opacity="0.85" />
+    <circle cx="81.5" cy="58.5" r="1.8" fill="#FFFFFF" opacity="0.85" />
+
+    {/* Friendly smile */}
+    <path
+      d="M 63 82 Q 70 87 77 82"
+      fill="none"
+      stroke="#15803D"
+      strokeWidth="2.6"
+      strokeLinecap="round"
+    />
+  </svg>
+);
 
 export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
   history,
@@ -43,6 +160,10 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
   onChangeVoice,
   onTurnComplete,
   onClose,
+  brandTitle = 'ZACAST STUDENT CONNECT',
+  brandLogo = '/zacast-logo.png',
+  departmentName = 'Computer Science',
+  programmeLevel = '',
 }) => {
   const [engineMode, setEngineMode] = useState<VoiceEngineMode>(() =>
     buildLiveWebSocketUrl(selectedVoice) ? 'live' : 'turn'
@@ -51,10 +172,12 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
     buildLiveWebSocketUrl(selectedVoice) ? 'connecting' : 'ready'
   );
   const [muted, setMuted] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [userCaption, setUserCaption] = useState('');
   const [aiCaption, setAiCaption] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [waveTick, setWaveTick] = useState(0);
 
   // Refs prevent stale closures inside ScriptProcessor & WebSocket callbacks
   const wsRef = useRef<WebSocket | null>(null);
@@ -87,6 +210,17 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
   useEffect(() => {
     mutedRef.current = muted;
   }, [muted]);
+
+  // Smooth waveform animation driver when listening, recording, or speaking
+  useEffect(() => {
+    if (status !== 'listening' && status !== 'recording' && status !== 'speaking' && status !== 'thinking') {
+      return;
+    }
+    const id = window.setInterval(() => {
+      setWaveTick((prev) => (prev + 1) % 1000);
+    }, 110);
+    return () => window.clearInterval(id);
+  }, [status]);
 
   const stopLiveResources = useCallback(() => {
     if (processorRef.current) {
@@ -187,7 +321,7 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
       if (!openedOnce && !cancelled) {
         fallbackToTurnMode();
       }
-    }, 4500);
+    }, 3500);
 
     const startLiveSession = async () => {
       try {
@@ -342,6 +476,7 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
     if (status === 'thinking') return;
     stopZacastSpeech();
     setErrorMessage(null);
+    setMuted(false);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       micStreamRef.current = stream;
@@ -377,6 +512,8 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
             mimeType: mimeType.split(';')[0],
             voiceName: voiceRef.current,
             history: historyRef.current,
+            departmentName,
+            programmeLevel,
           });
           if (!mountedRef.current) return;
           setUserCaption(result.transcript);
@@ -387,7 +524,7 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
           if (result.audioBase64) {
             await playAudioBase64(result.audioBase64, result.mimeType || 'audio/wav');
           } else {
-            await speakWithBrowserTTS(result.reply);
+            await playZacastSpeech(result.reply, voiceRef.current);
           }
           if (mountedRef.current) setStatus('ready');
         } catch (err) {
@@ -398,7 +535,7 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
       };
 
       mediaRecorderRef.current = recorder;
-      recorder.start(250);
+      recorder.start(200);
       setStatus('recording');
     } catch {
       setErrorMessage('Microphone permission is required for voice chat.');
@@ -413,7 +550,7 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
     }
   };
 
-  const handleToggleMute = () => {
+  const handleToggleMic = () => {
     if (engineMode === 'live') {
       const next = !muted;
       setMuted(next);
@@ -433,6 +570,38 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
     }
   };
 
+  const handleTogglePause = () => {
+    if (status === 'speaking') {
+      playerRef.current?.interrupt();
+      stopZacastSpeech();
+      setStatus(engineMode === 'live' ? 'listening' : 'ready');
+      return;
+    }
+    if (engineMode === 'live') {
+      const next = !muted;
+      setMuted(next);
+      if (next && wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'audioStreamEnd' }));
+      }
+    } else if (status === 'recording') {
+      stopAndSendTurnRecording();
+    } else {
+      setMuted((prev) => !prev);
+    }
+  };
+
+  const handleSelectVoice = async (preset: AIVoicePreset) => {
+    onChangeVoice(preset);
+    setMenuOpen(false);
+    if (engineMode === 'turn') {
+      try {
+        await playZacastSpeech(`Voice changed to ${preset}. I am ready to help.`, preset);
+      } catch {
+        await speakWithBrowserTTS(`Voice changed to ${preset}`, preset);
+      }
+    }
+  };
+
   const handleClose = () => {
     commitTurnIfPresent();
     stopLiveResources();
@@ -446,208 +615,312 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
       ? 'Connecting to ZACAST Voice...'
       : status === 'listening'
         ? muted
-          ? 'Microphone muted'
-          : 'Listening... Speak naturally'
+          ? 'Paused · Tap mic to resume'
+          : 'Listening... Speak now'
         : status === 'recording'
-          ? 'Recording... Tap Send when done'
+          ? 'Listening... Speak now'
           : status === 'thinking'
-            ? 'ZACAST AI is thinking...'
+            ? 'Thinking... Please wait'
             : status === 'speaking'
-              ? 'ZACAST AI is speaking...'
+              ? `Speaking (${selectedVoice})...`
               : status === 'error'
                 ? 'Microphone unavailable'
                 : 'Tap the mic button to speak';
 
-  const orbScale =
-    status === 'speaking'
-      ? 1.14
-      : status === 'listening' || status === 'recording'
-        ? 1 + Math.min(0.22, audioLevel * 0.25)
-        : 1;
+  const tapCaption =
+    status === 'recording'
+      ? 'Tap to send'
+      : status === 'listening' && !muted
+        ? 'Tap to stop'
+        : status === 'speaking'
+          ? 'Tap to stop'
+          : status === 'thinking'
+            ? 'Processing...'
+            : 'Tap to speak';
+
+  const isListeningOrRecording = (status === 'listening' && !muted) || status === 'recording';
+  const isSpeaking = status === 'speaking';
 
   return (
     <div
       role="dialog"
       aria-label="ZACAST AI Voice Chat"
-      className="fixed inset-0 z-50 bg-gradient-to-b from-[#07111A] via-[#0B141A] to-[#061816] text-white flex flex-col justify-between p-4 sm:p-6 overflow-hidden"
+      className="fixed inset-0 z-50 bg-gradient-to-b from-[#07A43F] via-[#00843D] to-[#00692D] p-1.5 sm:p-4 flex items-center justify-center overflow-hidden"
     >
-      {/* Top Bar */}
-      <div className="flex flex-col gap-3 shrink-0">
-        <div className="flex items-center justify-between gap-2">
+      {/* Crisp white rounded phone bezel matching mockup */}
+      <div className="relative w-full max-w-md h-full rounded-[28px] border-[3px] border-white bg-[radial-gradient(circle_at_50%_26%,#A8F1BE_0%,#EAFCF0_42%,#FFFFFF_74%,#C2F3D1_100%)] shadow-2xl flex flex-col justify-between overflow-hidden">
+        {/* Top Green App Header */}
+        <div className="relative z-20 bg-gradient-to-r from-[#007B32] via-[#008637] to-[#006F2D] text-white px-4 py-3.5 flex items-center justify-between gap-2 shrink-0 shadow-sm">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-full zacast-ai-ring p-[2px] shrink-0">
-              <div className="w-full h-full rounded-full bg-[#0B141A] flex items-center justify-center">
-                <AudioLines className="w-4 h-4 text-emerald-300" />
-              </div>
+            <button
+              type="button"
+              onClick={handleClose}
+              aria-label="Back to text chat"
+              className="w-9 h-9 -ml-1 rounded-full hover:bg-white/15 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+
+            <div className="w-10 h-10 rounded-full bg-white p-0.5 ring-2 ring-[#F2C91E]/85 shadow-sm shrink-0 flex items-center justify-center overflow-hidden">
+              <img
+                src={brandLogo}
+                alt={brandTitle}
+                className="w-full h-full object-contain rounded-full"
+              />
             </div>
+
             <div className="min-w-0">
-              <p className="text-sm font-bold leading-tight truncate">ZACAST AI Voice</p>
-              <p className="text-[11px] text-emerald-300/85 flex items-center gap-1">
-                <Radio className="w-3 h-3" />
-                {engineMode === 'live' ? 'Gemini Live Audio' : 'Voice Chat'}
+              <p className="font-display text-[13px] sm:text-[14px] font-extrabold tracking-wide uppercase leading-tight text-white">
+                {brandTitle}
+              </p>
+              <p className="text-[11px] font-medium text-white/90 leading-tight">
+                Voice Chat · {selectedVoice}
               </p>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleClose}
-            aria-label="Close voice chat"
-            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer shrink-0"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => setMenuOpen((prev) => !prev)}
+              aria-label="Choose ZACAST AI voice"
+              className="w-9 h-9 rounded-full hover:bg-white/15 flex items-center justify-center cursor-pointer transition-colors"
+            >
+              <MoreVertical className="w-5 h-5" />
+            </button>
+
+            {menuOpen && (
+              <div className="absolute right-0 mt-2 w-56 rounded-2xl bg-white text-slate-900 shadow-2xl border border-emerald-100 py-1.5 z-50">
+                <div className="px-3.5 py-1.5 border-b border-slate-100 flex items-center gap-1.5">
+                  <Volume2 className="w-3.5 h-3.5 text-[#00843D]" />
+                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#006B2E]">
+                    Select AI Voice (5)
+                  </span>
+                </div>
+                {AI_VOICE_PRESETS.map((preset) => {
+                  const active = selectedVoice === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => void handleSelectVoice(preset.id)}
+                      className={`w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-2 text-xs hover:bg-emerald-50 cursor-pointer ${
+                        active ? 'bg-emerald-50/80 text-[#007A33] font-bold' : 'text-slate-700 font-medium'
+                      }`}
+                    >
+                      <div>
+                        <p className="leading-tight">{preset.label}</p>
+                        <p className="text-[10px] text-slate-500">{preset.tone}</p>
+                      </div>
+                      {active && <Check className="w-4 h-4 text-[#00843D] shrink-0" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
 
-        {/* Preset Voice Selector */}
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
-          <span className="text-[11px] text-slate-400 font-semibold shrink-0 mr-1 inline-flex items-center gap-1">
-            <Volume2 className="w-3.5 h-3.5 text-emerald-400" /> Voice:
-          </span>
-          {AI_VOICE_PRESETS.map((preset) => {
-            const active = selectedVoice === preset.id;
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                onClick={() => onChangeVoice(preset.id)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  active
-                    ? 'bg-[#00A884] text-[#07111A]'
-                    : 'bg-white/10 text-slate-300 hover:bg-white/15'
+        {/* Center Hero Area */}
+        <div
+          onClick={() => {
+            if (menuOpen) setMenuOpen(false);
+          }}
+          className="relative z-10 flex-1 flex flex-col items-center justify-center px-5 py-2 gap-3.5 min-h-0"
+        >
+          {/* Robot Halo Emblem */}
+          <div className="relative flex items-center justify-center">
+            <motion.div
+              animate={{
+                scale: isSpeaking ? [1, 1.15, 1] : isListeningOrRecording ? [1, 1.09, 1] : 1,
+                opacity: isSpeaking ? [0.45, 0.85, 0.45] : isListeningOrRecording ? [0.3, 0.55, 0.3] : 0.25,
+              }}
+              transition={{ duration: isSpeaking ? 1.1 : 1.9, repeat: Infinity, ease: 'easeInOut' }}
+              className="absolute w-44 h-44 sm:w-48 sm:h-48 rounded-full bg-[#3CE877]/35 blur-xl pointer-events-none"
+            />
+            <motion.div
+              animate={{
+                scale: isSpeaking ? 1.05 : isListeningOrRecording ? 1 + Math.min(0.08, audioLevel * 0.14) : 1,
+              }}
+              transition={{ type: 'spring', stiffness: 200, damping: 18 }}
+              className="relative w-36 h-36 sm:w-40 sm:h-40 rounded-full p-[4px] bg-gradient-to-tr from-[#00A859] via-[#E8C41E] to-[#29D66A] shadow-[0_8px_28px_rgba(0,132,61,0.28)]"
+            >
+              <div className="w-full h-full rounded-full border-[3px] border-white overflow-hidden bg-[#007D38]">
+                <RobotAssistantGraphic active={isListeningOrRecording} speaking={isSpeaking} />
+              </div>
+            </motion.div>
+          </div>
+
+          {/* Bold Brand Heading */}
+          <div className="text-center">
+            <h2 className="font-display text-[22px] sm:text-[25px] font-extrabold uppercase tracking-tight leading-[1.08] text-[#006B2E]">
+              {brandTitle}
+            </h2>
+          </div>
+
+          {/* Mint AI Voice Assistant Pill */}
+          <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#C6F3D4] border border-[#A2E8BA] shadow-2xs">
+            <span
+              className={`w-3 h-3 rounded-full ${
+                status === 'thinking'
+                  ? 'bg-amber-500 animate-ping'
+                  : 'bg-[#00993E]'
+              }`}
+            />
+            <span className="text-xs sm:text-sm font-bold text-[#054F24]">
+              AI Voice Assistant
+            </span>
+          </div>
+
+          {/* Crisp Mint Waveform Pill Container */}
+          <div className="w-full max-w-[310px] rounded-full bg-[#DDF8E5] border border-[#BFEFD0] px-5 py-3.5 flex items-center justify-center gap-[3.5px] shadow-2xs">
+            {WAVEFORM_BASE_WEIGHTS.map((weight, idx) => {
+              let dynamicHeight = weight;
+              if (isSpeaking) {
+                const wave = Math.abs(Math.sin((waveTick + idx * 1.4) * 0.55));
+                dynamicHeight = Math.min(1, weight * (0.55 + wave * 0.65));
+              } else if (isListeningOrRecording) {
+                const boost = Math.max(0.18, audioLevel * 0.9);
+                const ripple = Math.abs(Math.cos((waveTick + idx * 0.9) * 0.45));
+                dynamicHeight = Math.min(1, weight * (0.45 + boost * ripple));
+              } else if (status === 'thinking') {
+                const pulse = Math.abs(Math.sin((waveTick + idx) * 0.35));
+                dynamicHeight = 0.25 + pulse * 0.35;
+              }
+              const pxHeight = Math.max(8, Math.round(dynamicHeight * 42));
+              return (
+                <span
+                  key={idx}
+                  style={{ height: `${pxHeight}px` }}
+                  className="w-[4px] rounded-full bg-gradient-to-b from-[#17BA52] to-[#008C38] transition-[height] duration-100"
+                />
+              );
+            })}
+          </div>
+
+          {/* Status Text */}
+          <p className="text-[15px] font-semibold text-[#0F172A] text-center">
+            {statusText}
+          </p>
+
+          {/* Compact Captions / Errors when active */}
+          {(errorMessage || userCaption || aiCaption) && (
+            <div className="w-full max-w-[340px] space-y-1.5 max-h-24 overflow-y-auto px-1">
+              {errorMessage && (
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-1.5 text-[11px] font-medium text-red-700 text-center">
+                  {errorMessage}
+                </div>
+              )}
+              {userCaption && (
+                <div className="rounded-xl bg-white/90 border border-emerald-100 px-3 py-1.5 text-[11px] text-slate-800 shadow-2xs">
+                  <span className="font-bold text-[#00843D]">You: </span>
+                  {userCaption}
+                </div>
+              )}
+              {aiCaption && (
+                <div className="rounded-xl bg-[#E7FBEF] border border-[#B2ECC9] px-3 py-1.5 text-[11px] text-[#053D1B] shadow-2xs">
+                  <span className="font-bold text-[#00843D]">ZACAST AI: </span>
+                  {aiCaption}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Bottom Controls + Green & Gold Wave Ribbon */}
+        <div className="relative z-20 pt-1 pb-7 px-6 shrink-0 flex flex-col items-center">
+          <div className="relative z-10 flex items-center justify-center gap-6 sm:gap-8">
+            {/* Left Keyboard Button */}
+            <button
+              type="button"
+              onClick={handleClose}
+              aria-label="Switch to text keyboard"
+              className="w-12 h-12 rounded-full bg-white hover:bg-slate-50 text-[#0F172A] shadow-md border border-emerald-100 flex items-center justify-center cursor-pointer transition-transform active:scale-95"
+            >
+              <Keyboard className="w-5 h-5" />
+            </button>
+
+            {/* Center Glowing Mic Button */}
+            <button
+              type="button"
+              onClick={handleToggleMic}
+              disabled={status === 'thinking'}
+              aria-label={
+                status === 'recording'
+                  ? 'Send voice message'
+                  : status === 'speaking'
+                    ? 'Stop speaking'
+                    : engineMode === 'live'
+                      ? muted
+                        ? 'Unmute microphone'
+                        : 'Mute microphone'
+                      : 'Start speaking'
+              }
+              className="relative w-24 h-24 rounded-full bg-[#C3F3D2]/85 p-2.5 flex items-center justify-center cursor-pointer transition-transform active:scale-95 disabled:opacity-60 shadow-md"
+            >
+              <span
+                className={`w-full h-full rounded-full border-[2.5px] border-white shadow-inner flex items-center justify-center text-white ${
+                  status === 'recording'
+                    ? 'bg-[#008E3B] ring-4 ring-[#2AE16F]/40'
+                    : status === 'speaking'
+                      ? 'bg-[#D99B08]'
+                      : muted
+                        ? 'bg-slate-600'
+                        : 'bg-[#00993E] hover:bg-[#008435]'
                 }`}
               >
-                {preset.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Center Animated Gemini-style Orb & Live Captions */}
-      <div className="flex-1 flex flex-col items-center justify-center gap-6 min-h-0 px-2">
-        <div className="relative flex items-center justify-center">
-          {/* Outer Halo */}
-          <motion.div
-            animate={{
-              scale: status === 'speaking' ? [1, 1.28, 1] : status === 'listening' || status === 'recording' ? [1, 1.15, 1] : 1,
-              opacity: status === 'speaking' ? [0.45, 0.85, 0.45] : status === 'listening' || status === 'recording' ? [0.3, 0.6, 0.3] : 0.25,
-            }}
-            transition={{ duration: status === 'speaking' ? 1.4 : 2.2, repeat: Infinity, ease: 'easeInOut' }}
-            className="absolute w-56 h-56 sm:w-64 sm:h-64 rounded-full bg-gradient-to-tr from-[#00A884]/35 via-sky-500/25 to-emerald-300/35 blur-2xl pointer-events-none"
-          />
-
-          {/* Interactive Voice Orb */}
-          <motion.button
-            type="button"
-            onClick={engineMode === 'turn' ? handleToggleMute : undefined}
-            animate={{ scale: orbScale }}
-            transition={{ type: 'spring', stiffness: 180, damping: 16 }}
-            aria-label={engineMode === 'turn' ? 'Tap voice orb to speak' : 'ZACAST AI live voice orb'}
-            className="relative w-40 h-40 sm:w-48 sm:h-48 rounded-full zacast-ai-ring p-[4px] shadow-2xl cursor-pointer focus:outline-none"
-          >
-            <div className="w-full h-full rounded-full bg-gradient-to-br from-[#0D2136] via-[#0B141A] to-[#083A2E] flex flex-col items-center justify-center gap-2 border border-white/15">
-              {status === 'thinking' ? (
-                <Sparkles className="w-10 h-10 text-emerald-300 animate-spin" />
-              ) : status === 'speaking' ? (
-                <AudioLines className="w-11 h-11 text-emerald-300 animate-pulse" />
-              ) : (
-                <Sparkles className="w-10 h-10 text-emerald-300" />
-              )}
-              <span className="text-[11px] font-bold tracking-wide uppercase text-emerald-200/90">
-                {status === 'speaking'
-                  ? 'Speaking'
-                  : status === 'recording'
-                    ? 'Recording'
-                    : status === 'thinking'
-                      ? 'Thinking'
-                      : status === 'listening'
-                        ? muted
-                          ? 'Muted'
-                          : 'Listening'
-                        : 'ZACAST AI'}
+                {status === 'thinking' ? (
+                  <Sparkles className="w-8 h-8 animate-spin" />
+                ) : status === 'recording' ? (
+                  <Send className="w-7 h-7" />
+                ) : status === 'speaking' ? (
+                  <Square className="w-7 h-7" />
+                ) : muted ? (
+                  <MicOff className="w-8 h-8" />
+                ) : (
+                  <Mic className="w-9 h-9" />
+                )}
               </span>
-            </div>
-          </motion.button>
-        </div>
+            </button>
 
-        <p className="text-sm font-semibold text-emerald-200 text-center">{statusText}</p>
+            {/* Right Pause / Resume Button */}
+            <button
+              type="button"
+              onClick={handleTogglePause}
+              aria-label={muted ? 'Resume voice' : 'Pause voice'}
+              className="w-12 h-12 rounded-full bg-white p-[3px] shadow-md flex items-center justify-center cursor-pointer transition-transform active:scale-95"
+            >
+              <span className="w-full h-full rounded-full bg-[#00993E] hover:bg-[#008435] text-white flex items-center justify-center">
+                {muted ? <Play className="w-5 h-5 fill-current ml-0.5" /> : <Pause className="w-5 h-5 fill-current" />}
+              </span>
+            </button>
+          </div>
 
-        {/* Live Captions */}
-        <div className="w-full max-w-md space-y-2 max-h-40 overflow-y-auto px-1">
-          {errorMessage && (
-            <div className="rounded-xl bg-red-950/70 border border-red-500/40 px-3.5 py-2.5 text-xs text-red-200 text-center">
-              {errorMessage}
-            </div>
-          )}
-          {userCaption && (
-            <div className="rounded-xl bg-white/10 px-3.5 py-2 text-xs text-slate-100">
-              <span className="font-bold text-emerald-300">You: </span>
-              {userCaption}
-            </div>
-          )}
-          {aiCaption && (
-            <div className="rounded-xl bg-[#005C4B]/45 border border-emerald-400/20 px-3.5 py-2 text-xs text-white">
-              <span className="font-bold text-emerald-300">ZACAST AI: </span>
-              {aiCaption}
-            </div>
-          )}
-        </div>
-      </div>
+          <p className="relative z-10 mt-2 text-sm font-semibold text-[#0F172A]">
+            {tapCaption}
+          </p>
 
-      {/* Bottom Controls */}
-      <div className="flex items-center justify-center gap-5 pb-3 shrink-0">
-        {engineMode === 'live' ? (
-          <button
-            type="button"
-            onClick={handleToggleMute}
-            aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
-            className={`w-14 h-14 rounded-full flex items-center justify-center cursor-pointer transition-colors shadow-lg ${
-              muted
-                ? 'bg-amber-500/25 border border-amber-400/50 text-amber-200'
-                : 'bg-white/15 hover:bg-white/25 text-white'
-            }`}
+          {/* Bottom Green + Gold Wave Layers */}
+          <svg
+            viewBox="0 0 400 72"
+            preserveAspectRatio="none"
+            className="absolute bottom-0 inset-x-0 w-full h-[64px] pointer-events-none"
+            aria-hidden="true"
           >
-            {muted ? <MicOff className="w-6 h-6" /> : <Mic className="w-6 h-6" />}
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={handleToggleMute}
-            disabled={status === 'thinking'}
-            aria-label={
-              status === 'recording'
-                ? 'Send voice message'
-                : status === 'speaking'
-                  ? 'Stop speaking'
-                  : 'Start speaking'
-            }
-            className={`w-16 h-16 rounded-full flex items-center justify-center cursor-pointer transition-transform active:scale-95 shadow-xl disabled:opacity-50 ${
-              status === 'recording'
-                ? 'bg-[#00A884] text-[#07111A]'
-                : status === 'speaking'
-                  ? 'bg-amber-500 text-white'
-                  : 'bg-[#00A884] hover:bg-[#029474] text-[#07111A]'
-            }`}
-          >
-            {status === 'recording' ? (
-              <Send className="w-6 h-6" />
-            ) : status === 'speaking' ? (
-              <Square className="w-6 h-6" />
-            ) : (
-              <Mic className="w-7 h-7" />
-            )}
-          </button>
-        )}
-
-        <button
-          type="button"
-          onClick={handleClose}
-          aria-label="End voice chat"
-          className="w-14 h-14 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center cursor-pointer shadow-lg transition-transform active:scale-95"
-        >
-          <X className="w-6 h-6" />
-        </button>
+            <path
+              d="M 0 18 Q 145 78 400 8 L 400 72 L 0 72 Z"
+              fill="#F2C91E"
+            />
+            <path
+              d="M 0 34 Q 175 84 400 18 L 400 72 L 0 72 Z"
+              fill="#008936"
+            />
+            <path
+              d="M 0 50 Q 210 86 400 30 L 400 72 L 0 72 Z"
+              fill="#006627"
+            />
+          </svg>
+        </div>
       </div>
     </div>
   );

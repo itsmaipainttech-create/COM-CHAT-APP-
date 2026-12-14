@@ -37,39 +37,10 @@ interface AIChatPanelProps {
   prefillPrompt?: string | null;
   onConsumePrefill?: () => void;
   onBack?: () => void;
+  brandTitle?: string;
+  brandLogo?: string;
+  departmentName?: string;
 }
-
-const STARTER_PROMPTS: Array<{
-  label: string;
-  prompt: string;
-  mode: AIMode;
-  lang: AITargetLanguage;
-}> = [
-  {
-    label: 'Translate to Hausa',
-    prompt: 'Welcome to Computer Science ND 2. Our class starts at 9:00 AM.',
-    mode: 'translate',
-    lang: 'Hausa',
-  },
-  {
-    label: 'CS ND 2 Study Help',
-    prompt: 'Explain Stacks and Queues in Data Structures with simple real-life examples.',
-    mode: 'study',
-    lang: 'Auto',
-  },
-  {
-    label: 'Summarize Notes',
-    prompt: 'Summarize this text into short bullet points: ',
-    mode: 'summarize',
-    lang: 'Auto',
-  },
-  {
-    label: 'Draft Class Notice',
-    prompt: 'Write a short polite announcement reminding ND 2 CS students to submit their assignment by Friday.',
-    mode: 'chat',
-    lang: 'Auto',
-  },
-];
 
 const QUICK_MODES: Array<{
   id: string;
@@ -90,7 +61,42 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   prefillPrompt,
   onConsumePrefill,
   onBack,
+  brandTitle = 'ZACAST STUDENT CONNECT',
+  brandLogo = '/zacast-logo.png',
+  departmentName = 'Computer Science',
 }) => {
+  const programmeLevel = currentUser.programme_level || 'ND 2';
+  const starterPrompts: Array<{
+    label: string;
+    prompt: string;
+    mode: AIMode;
+    lang: AITargetLanguage;
+  }> = [
+    {
+      label: 'Translate to Hausa',
+      prompt: `Welcome to ${departmentName} ${programmeLevel}. Our class starts at 9:00 AM.`,
+      mode: 'translate',
+      lang: 'Hausa',
+    },
+    {
+      label: `${programmeLevel} Study Help`,
+      prompt: `Explain a core topic in ${departmentName} (${programmeLevel}) with simple real-life examples.`,
+      mode: 'study',
+      lang: 'Auto',
+    },
+    {
+      label: 'Summarize Notes',
+      prompt: 'Summarize this text into short bullet points: ',
+      mode: 'summarize',
+      lang: 'Auto',
+    },
+    {
+      label: 'Draft Class Notice',
+      prompt: `Write a short polite announcement reminding ${programmeLevel} ${departmentName} students to submit their assignment by Friday.`,
+      mode: 'chat',
+      lang: 'Auto',
+    },
+  ];
   const [messages, setMessages] = useState<AIChatMessage[]>(() => loadAIChatHistory(currentUser.id));
   const [draft, setDraft] = useState('');
   const [mode, setMode] = useState<AIMode>('chat');
@@ -157,6 +163,8 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         history: messages,
         mode: activeMode,
         targetLanguage: activeLang,
+        departmentName,
+        programmeLevel,
       });
       setMessages((prev) => [
         ...prev,
@@ -242,7 +250,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   return (
     <div className="flex flex-col h-full w-full max-w-full overflow-hidden bg-[#EFEAE2] dark:bg-[#0B141A]">
       {/* Header */}
-      <div className="h-14 px-2.5 sm:px-4 w-full max-w-full bg-[#0B2348] text-white flex items-center justify-between gap-2 shrink-0 border-b border-white/10">
+      <div className="h-14 px-2.5 sm:px-4 w-full max-w-full bg-[#007B32] text-white flex items-center justify-between gap-2 shrink-0 border-b border-white/10">
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
           {onBack && (
             <button
@@ -255,14 +263,14 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
             </button>
           )}
           <div className="relative w-9 h-9 rounded-full zacast-ai-ring p-[2.5px] shrink-0 shadow-xs">
-            <div className="w-full h-full rounded-full bg-[#0B2348] flex items-center justify-center">
-              <Sparkles className="w-4 h-4 text-emerald-300" />
+            <div className="w-full h-full rounded-full bg-white flex items-center justify-center overflow-hidden">
+              <img src={brandLogo} alt="ZACAST AI" className="w-full h-full object-contain" />
             </div>
           </div>
           <div className="min-w-0">
-            <p className="text-sm font-bold truncate leading-tight">ZACAST AI</p>
-            <p className="text-[11px] text-white/75 truncate">
-              Ask anything · Translate · CS ND 2 Study
+            <p className="font-display text-sm font-extrabold truncate leading-tight">ZACAST AI</p>
+            <p className="text-[11px] text-white/85 truncate">
+              Ask anything · Translate · {departmentName} {programmeLevel}
             </p>
           </div>
         </div>
@@ -333,15 +341,15 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
               </div>
             </div>
             <div className="space-y-1">
-              <h3 className="text-lg font-extrabold text-[#0B2348] dark:text-white">
+              <h3 className="font-display text-lg font-extrabold text-[#006B2E] dark:text-white">
                 Sannu, {currentUser.full_name.split(' ')[0]}!
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
-                Ask ZACAST AI anything, get ND 2 Computer Science study explanations, summarize class notes, or translate messages into Hausa, English, Arabic, or French.
+                Ask ZACAST AI anything, get {programmeLevel} {departmentName} study explanations, summarize class notes, or translate messages into Hausa, English, Arabic, or French.
               </p>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-left">
-              {STARTER_PROMPTS.map((item) => (
+              {starterPrompts.map((item) => (
                 <button
                   key={item.label}
                   type="button"
@@ -519,7 +527,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
           aria-label="Open ZACAST AI voice chat"
           className="w-11 h-11 rounded-full zacast-ai-ring p-[2px] flex items-center justify-center shrink-0 cursor-pointer shadow-xs transition-transform active:scale-95"
         >
-          <span className="w-full h-full rounded-full bg-[#0B2348] flex items-center justify-center text-emerald-300">
+          <span className="w-full h-full rounded-full bg-[#007B32] flex items-center justify-center text-white">
             <AudioLines className="w-4 h-4" />
           </span>
         </button>
@@ -541,6 +549,10 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
           onChangeVoice={setVoicePreset}
           onTurnComplete={handleVoiceTurnComplete}
           onClose={() => setVoiceOpen(false)}
+          brandTitle={brandTitle}
+          brandLogo={brandLogo}
+          departmentName={departmentName}
+          programmeLevel={programmeLevel}
         />
       )}
     </div>

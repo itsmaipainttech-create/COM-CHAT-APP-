@@ -1,14 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  Bell,
   BookOpen,
+  Building2,
   Camera,
   Check,
   CheckCircle2,
   Copy,
+  Database,
   Download,
   Edit3,
+  FlaskConical,
   GraduationCap,
+  HardDrive,
   Link2,
+  Mic,
+  Play,
   Plus,
   Search,
   Share2,
@@ -22,8 +30,10 @@ import {
   UserX,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
+  DEFAULT_CS_DEPARTMENT,
   buildLecturerShareLink,
   formatFileSize,
   getHighestRole,
@@ -32,6 +42,9 @@ import {
   superAdminDeleteUser,
 } from '../lib/supabase';
 import { compressImageForFastUpload } from '../lib/mediaSpeed';
+import { loadCachedChatMessages, saveCachedChatMessages } from '../lib/offlineChatCache';
+import { askZacastAI } from '../lib/aiAssistant';
+import { AI_VOICE_PRESETS, playZacastSpeech, type AIVoicePreset } from '../lib/aiVoiceClient';
 import {
   extractSupabaseErrorMessage,
   validateApkReleaseForm,
@@ -43,6 +56,7 @@ import type {
   AccountStatus,
   AppReleaseRecord,
   AppRole,
+  DepartmentRecord,
   LecturerInvite,
   Profile,
   ReportRecord,
@@ -68,11 +82,45 @@ interface AuditLogRow {
   created_at: string;
 }
 
-type AdminSubTab = 'users' | 'lecturers' | 'roster' | 'apk';
+type AdminSubTab = 'users' | 'departments' | 'lecturers' | 'roster' | 'apk' | 'tester';
+
+type TestStatus = 'idle' | 'running' | 'pass' | 'warn' | 'fail';
+
+interface DiagnosticResult {
+  id: string;
+  label: string;
+  status: TestStatus;
+  detail: string;
+  durationMs?: number;
+}
 
 function generateRandomStaffCode(): string {
   const digits = Math.floor(1000 + Math.random() * 9000);
   return `ZAC-LEC-${digits}`;
+}
+
+function playTestChime(): boolean {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return false;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    osc.frequency.setValueAtTime(1174.66, ctx.currentTime + 0.09);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.32);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
@@ -80,7 +128,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   globalRole,
   onRefreshProfiles,
 }) => {
+  const isSuperAdmin = globalRole === 'super_admin';
+
   const [subTab, setSubTab] = useState<AdminSubTab>('users');
+  const [departments, setDepartments] = useState<DepartmentRecord[]>([DEFAULT_CS_DEPARTMENT]);
+  const [workspaceDeptId, setWorkspaceDeptId] = useState<string>(() =>
+    isSuperAdmin ? 'all' : currentUser.department_id || 'all'
+  );
+  const [workspaceLevel, setWorkspaceLevel] = useState<'All' | 'ND 1' | 'ND 2'>(() =>
+    isSuperAdmin
+      ? 'All'
+      : currentUser.programme_level === 'ND 1'
+        ? 'ND 1'
+        : currentUser.programme_level === 'ND 2'
+          ? 'ND 2'
+          : 'All'
+  );
+
   const [users, setUsers] = useState<UserWithRoles[]>([]);
   const [reports, setReports] = useState<ReportRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRow[]>([]);
@@ -95,10 +159,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Departments CRUD state (Super Admin only)
+  const [deptName, setDeptName] = useState('');
+  const [deptCode, setDeptCode] = useState('');
+  const [deptColor, setDeptColor] = useState('#00843D');
+  const [deptLogoUrl, setDeptLogoUrl] = useState<string | null>(null);
+  const [savingDept, setSavingDept] = useState(false);
+  const [uploadingDeptLogo, setUploadingDeptLogo] = useState(false);
+  const deptLogoInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [editingDept, setEditingDept] = useState<DepartmentRecord | null>(null);
+  const [editDeptName, setEditDeptName] = useState('');
+  const [editDeptCode, setEditDeptCode] = useState('');
+  const [editDeptColor, setEditDeptColor] = useState('#00843D');
+  const [editDeptLogoUrl, setEditDeptLogoUrl] = useState<string | null>(null);
+  const editDeptLogoInputRef = useRef<HTMLInputElement | null>(null);
+
   // Create Lecturer Invite state (Super Admin only)
   const [newLecName, setNewLecName] = useState('');
   const [newLecCode, setNewLecCode] = useState(() => generateRandomStaffCode());
   const [newLecEmail, setNewLecEmail] = useState('');
+  const [newLecDeptId, setNewLecDeptId] = useState<string>('default');
+  const [newLecLevel, setNewLecLevel] = useState<'ND 1' | 'ND 2' | 'All'>('ND 2');
   const [newLecCourseInput, setNewLecCourseInput] = useState('');
   const [newLecCourses, setNewLecCourses] = useState<string[]>([]);
   const [creatingLecturer, setCreatingLecturer] = useState(false);
@@ -110,6 +192,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [editAdmission, setEditAdmission] = useState('');
   const [editSerial, setEditSerial] = useState('');
   const [editPhone, setEditPhone] = useState('');
+  const [editDeptId, setEditDeptId] = useState<string>('');
   const [editLevel, setEditLevel] = useState('ND 2');
   const [editAbout, setEditAbout] = useState('');
   const [editStatus, setEditStatus] = useState<AccountStatus>('active');
@@ -132,7 +215,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [apkFile, setApkFile] = useState<File | null>(null);
   const [uploadingApk, setUploadingApk] = useState(false);
 
-  const isSuperAdmin = globalRole === 'super_admin';
+  // Feature Tester state
+  const [testResults, setTestResults] = useState<DiagnosticResult[]>([
+    { id: 'db', label: 'Database & Multi-Dept Schema (005)', status: 'idle', detail: 'Not run yet' },
+    { id: 'isolation', label: 'Department & ND Isolation Scope', status: 'idle', detail: 'Not run yet' },
+    { id: 'notifications', label: 'Notification Alert & Chime Sound', status: 'idle', detail: 'Not run yet' },
+    { id: 'permissions', label: 'Mic, Camera & Push Permissions', status: 'idle', detail: 'Not run yet' },
+    { id: 'storage', label: 'Storage Buckets (Media, Logos, Docs, APK)', status: 'idle', detail: 'Not run yet' },
+    { id: 'lecturer_rpc', label: 'Lecturer Portal Login RPC', status: 'idle', detail: 'Not run yet' },
+    { id: 'offline_cache', label: 'Offline Chat Cache Read/Write', status: 'idle', detail: 'Not run yet' },
+    { id: 'ai_voice', label: 'ZACAST AI Chat & Voice TTS', status: 'idle', detail: 'Not run yet' },
+  ]);
+  const [testVoicePreset, setTestVoicePreset] = useState<AIVoicePreset>('Kore');
+  const [runningAllTests, setRunningAllTests] = useState(false);
 
   const loadAdminData = useCallback(async () => {
     const [
@@ -146,6 +241,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       rosterRes,
       apkRes,
       lecturerRes,
+      deptRes,
     ] = await Promise.all([
       supabase.from('profiles').select('*').order('created_at', { ascending: false }),
       supabase.from('user_roles').select('*'),
@@ -159,6 +255,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       isSuperAdmin
         ? supabase.from('lecturer_invites').select('*').order('created_at', { ascending: false })
         : Promise.resolve({ data: null, error: null }),
+      supabase.from('departments').select('*').order('name', { ascending: true }),
     ]);
 
     const roleMap = new Map<string, AppRole[]>();
@@ -187,6 +284,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!lecturerRes.error && lecturerRes.data) {
       setLecturerInvites(lecturerRes.data as LecturerInvite[]);
     }
+    if (!deptRes.error && deptRes.data && deptRes.data.length > 0) {
+      const list = deptRes.data as DepartmentRecord[];
+      setDepartments(list);
+      setNewLecDeptId((prev) => (prev === 'default' && list[0]?.id ? list[0].id : prev));
+    } else {
+      setDepartments([DEFAULT_CS_DEPARTMENT]);
+    }
 
     setStats({
       totalUsers: combined.length,
@@ -200,6 +304,63 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     void loadAdminData();
   }, [loadAdminData]);
+
+  // Sync lecturer create form defaults to current workspace selection
+  useEffect(() => {
+    if (workspaceDeptId !== 'all') {
+      setNewLecDeptId(workspaceDeptId);
+    }
+    if (workspaceLevel === 'ND 1' || workspaceLevel === 'ND 2') {
+      setNewLecLevel(workspaceLevel);
+    }
+  }, [workspaceDeptId, workspaceLevel]);
+
+  const deptById = useMemo(() => {
+    const m = new Map<string, DepartmentRecord>();
+    for (const d of departments) m.set(d.id, d);
+    return m;
+  }, [departments]);
+
+  const activeWorkspaceDept = useMemo(() => {
+    if (workspaceDeptId === 'all') return null;
+    return deptById.get(workspaceDeptId) || departments[0] || DEFAULT_CS_DEPARTMENT;
+  }, [deptById, departments, workspaceDeptId]);
+
+  const scopedUsers = useMemo(() => {
+    return users.filter((u) => {
+      if (workspaceDeptId !== 'all') {
+        const userDeptId = u.department_id;
+        if (userDeptId && userDeptId !== workspaceDeptId) return false;
+        if (!userDeptId && activeWorkspaceDept && u.department && u.department !== activeWorkspaceDept.name) {
+          return false;
+        }
+      }
+      if (workspaceLevel !== 'All') {
+        const lvl = (u.programme_level || 'ND 2').toLowerCase();
+        if (lvl !== workspaceLevel.toLowerCase() && !lvl.includes('all')) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [activeWorkspaceDept, users, workspaceDeptId, workspaceLevel]);
+
+  const scopedLecturerInvites = useMemo(() => {
+    return lecturerInvites.filter((inv) => {
+      if (workspaceDeptId !== 'all' && inv.department_id && inv.department_id !== workspaceDeptId) {
+        return false;
+      }
+      if (
+        workspaceLevel !== 'All' &&
+        inv.programme_level &&
+        inv.programme_level !== 'All' &&
+        inv.programme_level !== workspaceLevel
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [lecturerInvites, workspaceDeptId, workspaceLevel]);
 
   const setAccountStatus = async (userId: string, status: AccountStatus) => {
     setErrorMsg(null);
@@ -238,7 +399,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       target_type: 'user_role',
       target_id: target.id,
     });
-    setFeedback(currentlyAdmin ? `Revoked Admin from ${target.full_name}.` : `Granted Admin to ${target.full_name}.`);
+    setFeedback(
+      currentlyAdmin
+        ? `Revoked ${target.programme_level || ''} Admin role from ${target.full_name}.`
+        : `Granted ${target.programme_level || ''} Admin role to ${target.full_name}.`
+    );
     await loadAdminData();
   };
 
@@ -253,6 +418,119 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setFeedback(
       `Deleted ${res.deleted_name || target.full_name} permanently. That student can now create a fresh account anytime.`
     );
+    await loadAdminData();
+    onRefreshProfiles();
+  };
+
+  // Department Logo upload & CRUD
+  const uploadDeptLogoFile = async (file: File, target: 'create' | 'edit') => {
+    setUploadingDeptLogo(true);
+    setErrorMsg(null);
+    try {
+      const prepared = await compressImageForFastUpload(file);
+      const ext = prepared.name.split('.').pop()?.toLowerCase() || 'png';
+      const path = `logos/${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
+      const { error: upErr } = await supabase.storage
+        .from('department-logos')
+        .upload(path, prepared, { upsert: true, contentType: prepared.type || 'image/png' });
+      if (upErr) throw upErr;
+      const { data: pub } = supabase.storage.from('department-logos').getPublicUrl(path);
+      if (target === 'create') {
+        setDeptLogoUrl(pub.publicUrl);
+      } else {
+        setEditDeptLogoUrl(pub.publicUrl);
+      }
+      setFeedback('Department logo uploaded! Save department to apply it across the app.');
+    } catch (err) {
+      setErrorMsg(
+        extractSupabaseErrorMessage(err, 'Could not upload department logo. Run SQL migration 005 first.')
+      );
+    } finally {
+      setUploadingDeptLogo(false);
+    }
+  };
+
+  const handleCreateDepartment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin) return;
+    setErrorMsg(null);
+    setFeedback(null);
+    const nameTrim = deptName.trim();
+    const codeTrim = deptCode.trim().toUpperCase();
+    if (nameTrim.length < 2) {
+      setErrorMsg('Enter a valid Department Name (e.g. Science Laboratory Technology).');
+      return;
+    }
+    if (codeTrim.length < 2) {
+      setErrorMsg('Enter a short Department Code (e.g. SLT).');
+      return;
+    }
+
+    setSavingDept(true);
+    try {
+      const { error } = await supabase.from('departments').insert({
+        name: nameTrim,
+        code: codeTrim,
+        primary_color: deptColor,
+        logo_url: deptLogoUrl || '/zacast-logo.png',
+        created_by: currentUser.id,
+        is_active: true,
+      });
+      if (error) throw error;
+
+      setFeedback(`Added ${nameTrim} (${codeTrim}) with ND 1 & ND 2 spaces ready!`);
+      setDeptName('');
+      setDeptCode('');
+      setDeptColor('#00843D');
+      setDeptLogoUrl(null);
+      await loadAdminData();
+      onRefreshProfiles();
+    } catch (err) {
+      setErrorMsg(
+        extractSupabaseErrorMessage(err, 'Could not create department. Ensure migration 005 is applied.')
+      );
+    } finally {
+      setSavingDept(false);
+    }
+  };
+
+  const handleSaveEditedDept = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !editingDept) return;
+    setErrorMsg(null);
+    setSavingDept(true);
+    try {
+      const { error } = await supabase
+        .from('departments')
+        .update({
+          name: editDeptName.trim(),
+          code: editDeptCode.trim().toUpperCase(),
+          primary_color: editDeptColor,
+          logo_url: editDeptLogoUrl || '/zacast-logo.png',
+        })
+        .eq('id', editingDept.id);
+      if (error) throw error;
+      setFeedback(`Updated ${editDeptName.trim()}. All logged-in users in this department will automatically see the updated name and logo.`);
+      setEditingDept(null);
+      await loadAdminData();
+      onRefreshProfiles();
+    } catch (err) {
+      setErrorMsg(extractSupabaseErrorMessage(err, 'Could not update department.'));
+    } finally {
+      setSavingDept(false);
+    }
+  };
+
+  const handleDeleteDepartment = async (dept: DepartmentRecord) => {
+    if (!isSuperAdmin) return;
+    setErrorMsg(null);
+    const { error } = await supabase.from('departments').delete().eq('id', dept.id);
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+    if (workspaceDeptId === dept.id) setWorkspaceDeptId('all');
+    setFeedback(`Deleted department ${dept.name}.`);
     await loadAdminData();
     onRefreshProfiles();
   };
@@ -289,19 +567,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         ? [...newLecCourses, pendingCourse]
         : newLecCourses;
 
+    const targetDeptId =
+      newLecDeptId && newLecDeptId !== 'default' && newLecDeptId !== 'default-cs'
+        ? newLecDeptId
+        : departments[0]?.id !== 'default-cs'
+          ? departments[0]?.id || null
+          : null;
+
     setCreatingLecturer(true);
     try {
-      const { error } = await supabase.from('lecturer_invites').insert({
+      const payload: Record<string, unknown> = {
         full_name: newLecName.trim(),
         staff_code: cleanCode,
         email: newLecEmail.trim() || null,
         courses_taught: finalCourses,
         created_by: currentUser.id,
         is_active: true,
-      });
+        department_id: targetDeptId,
+        programme_level: newLecLevel,
+      };
+      let { error } = await supabase.from('lecturer_invites').insert(payload);
+      if (
+        error &&
+        (error.message.toLowerCase().includes('department_id') ||
+          error.message.toLowerCase().includes('programme_level'))
+      ) {
+        delete payload.department_id;
+        delete payload.programme_level;
+        const retry = await supabase.from('lecturer_invites').insert(payload);
+        error = retry.error;
+      }
       if (error) throw error;
 
-      setFeedback(`Created Lecturer Code ${cleanCode} for ${newLecName.trim()}. Copy the login link below and share it!`);
+      setFeedback(
+        `Created Lecturer Code ${cleanCode} for ${newLecName.trim()} (${newLecLevel}). Copy the login link below and share it!`
+      );
       setNewLecName('');
       setNewLecCode(generateRandomStaffCode());
       setNewLecEmail('');
@@ -310,7 +610,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await loadAdminData();
     } catch (err) {
       setErrorMsg(
-        extractSupabaseErrorMessage(err, 'Failed to create lecturer code. Ensure migration 004 is applied.')
+        extractSupabaseErrorMessage(err, 'Failed to create lecturer code. Ensure migration 004/005 is applied.')
       );
     } finally {
       setCreatingLecturer(false);
@@ -330,7 +630,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const copyLecturerInviteMessage = async (inv: LecturerInvite) => {
     const link = buildLecturerShareLink(inv.full_name, inv.staff_code);
-    const shareText = `ZACAST CS CONNECT — Lecturer Portal Access\nName: ${inv.full_name}\nStaff Code: ${inv.staff_code}\nLogin Link: ${link}`;
+    const deptName = inv.department_id ? deptById.get(inv.department_id)?.name || 'Department' : 'Computer Science';
+    const levelLabel = inv.programme_level || 'ND 2';
+    const shareText = `ZACAST STUDENT CONNECT — Lecturer Portal Access\nDepartment: ${deptName} (${levelLabel})\nName: ${inv.full_name}\nStaff Code: ${inv.staff_code}\nLogin Link: ${link}`;
     await navigator.clipboard?.writeText(shareText);
     setCopiedInviteId(inv.id);
     setFeedback(`Copied login link & Staff Code for ${inv.full_name}!`);
@@ -339,11 +641,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const shareLecturerInvite = async (inv: LecturerInvite) => {
     const link = buildLecturerShareLink(inv.full_name, inv.staff_code);
-    const shareText = `ZACAST CS CONNECT — Lecturer Portal Access\nName: ${inv.full_name}\nStaff Code: ${inv.staff_code}\nLogin Link: ${link}`;
+    const deptName = inv.department_id ? deptById.get(inv.department_id)?.name || 'Department' : 'Computer Science';
+    const levelLabel = inv.programme_level || 'ND 2';
+    const shareText = `ZACAST STUDENT CONNECT — Lecturer Portal Access\nDepartment: ${deptName} (${levelLabel})\nName: ${inv.full_name}\nStaff Code: ${inv.staff_code}\nLogin Link: ${link}`;
     if (navigator.share) {
       try {
         await navigator.share({
-          title: 'ZACAST CS CONNECT Lecturer Portal',
+          title: 'ZACAST STUDENT CONNECT Lecturer Portal',
           text: shareText,
           url: link,
         });
@@ -394,6 +698,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setEditAdmission(u.admission_number);
     setEditSerial(u.serial_number ? String(u.serial_number) : '');
     setEditPhone(u.phone_number || '');
+    setEditDeptId(u.department_id || departments[0]?.id || '');
     setEditLevel(u.programme_level || 'ND 2');
     setEditAbout(u.about || '');
     setEditStatus(u.account_status);
@@ -448,6 +753,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setSavingEdit(true);
     try {
       const parsedSerial = editSerial.trim() ? Number.parseInt(editSerial.trim(), 10) : null;
+      const chosenDept = deptById.get(editDeptId);
       const payload: Record<string, unknown> = {
         full_name: editFullName.trim(),
         admission_number: editAdmission.trim().toUpperCase(),
@@ -458,11 +764,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         is_verified: editVerified,
         avatar_url: editAvatarUrl,
         serial_number: Number.isNaN(parsedSerial) ? null : parsedSerial,
+        ...(chosenDept && chosenDept.id !== 'default-cs'
+          ? { department_id: chosenDept.id, department: chosenDept.name }
+          : chosenDept
+            ? { department: chosenDept.name }
+            : {}),
       };
 
       let { error } = await supabase.from('profiles').update(payload).eq('id', editingUser.id);
-      if (error && error.message.toLowerCase().includes('serial_number')) {
+      if (
+        error &&
+        (error.message.toLowerCase().includes('serial_number') ||
+          error.message.toLowerCase().includes('department_id'))
+      ) {
         delete payload.serial_number;
+        delete payload.department_id;
         const retry = await supabase.from('profiles').update(payload).eq('id', editingUser.id);
         error = retry.error;
       }
@@ -623,20 +939,229 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     await loadAdminData();
   };
 
-  const filteredUsers = users.filter((u) => {
+  // Interactive Feature Tester (Super Admin only)
+  const updateTestRow = (id: string, patch: Partial<DiagnosticResult>) => {
+    setTestResults((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+  };
+
+  const runSingleTest = async (id: string) => {
+    const start = performance.now();
+    updateTestRow(id, { status: 'running', detail: 'Running diagnostic...' });
+    const elapsed = () => Math.round(performance.now() - start);
+
+    try {
+      if (id === 'db') {
+        const [dRes, pRes, pendRes] = await Promise.all([
+          supabase.from('departments').select('id', { count: 'exact', head: true }),
+          supabase.from('profiles').select('id', { count: 'exact', head: true }),
+          supabase.from('pending_student_messages').select('id', { count: 'exact', head: true }),
+        ]);
+        if (dRes.error || pendRes.error) {
+          updateTestRow(id, {
+            status: 'warn',
+            detail: `Migration 005 pending: ${(dRes.error || pendRes.error)?.message}`,
+            durationMs: elapsed(),
+          });
+        } else {
+          updateTestRow(id, {
+            status: 'pass',
+            detail: `Connected! ${dRes.count ?? 1} dept(s), ${pRes.count ?? 0} profile(s), pending_student_messages ready.`,
+            durationMs: elapsed(),
+          });
+        }
+      } else if (id === 'isolation') {
+        const nd1Count = scopedUsers.filter((u) => u.programme_level === 'ND 1').length;
+        const nd2Count = scopedUsers.filter((u) => (u.programme_level || 'ND 2') === 'ND 2').length;
+        const { error: rpcErr } = await supabase.rpc('matches_scope', {
+          target_dept: activeWorkspaceDept?.id !== 'default-cs' ? activeWorkspaceDept?.id || null : null,
+          target_level: workspaceLevel === 'All' ? 'ND 2' : workspaceLevel,
+        });
+        if (rpcErr) {
+          updateTestRow(id, {
+            status: 'warn',
+            detail: `Scope counts (ND 1: ${nd1Count}, ND 2: ${nd2Count}). Run migration 005 for RLS matches_scope.`,
+            durationMs: elapsed(),
+          });
+        } else {
+          updateTestRow(id, {
+            status: 'pass',
+            detail: `RLS matches_scope active! Workspace view: ND 1 (${nd1Count}), ND 2 (${nd2Count}) across ${departments.length} dept(s).`,
+            durationMs: elapsed(),
+          });
+        }
+      } else if (id === 'notifications') {
+        const chimePlayed = playTestChime();
+        const perm = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+        if (typeof Notification !== 'undefined' && perm === 'granted') {
+          try {
+            new Notification('ZACAST STUDENT CONNECT Test', {
+              body: 'Notification alerts and sound chimes are active.',
+              icon: '/zacast-logo.png',
+            });
+          } catch {
+            // Mobile WebView handles notifications natively
+          }
+        }
+        updateTestRow(id, {
+          status: chimePlayed ? 'pass' : 'warn',
+          detail: `Chime played: ${chimePlayed ? 'Yes' : 'No'} · Browser Notification Permission: ${perm}`,
+          durationMs: elapsed(),
+        });
+      } else if (id === 'permissions') {
+        let micState = 'prompt';
+        let camState = 'prompt';
+        if (navigator.permissions?.query) {
+          try {
+            const m = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+            micState = m.state;
+          } catch {
+            micState = 'available via prompt';
+          }
+          try {
+            const c = await navigator.permissions.query({ name: 'camera' as PermissionName });
+            camState = c.state;
+          } catch {
+            camState = 'available via prompt';
+          }
+        }
+        const notif = typeof Notification !== 'undefined' ? Notification.permission : 'native/default';
+        updateTestRow(id, {
+          status: 'pass',
+          detail: `Mic: ${micState} · Camera: ${camState} · Notifications: ${notif}`,
+          durationMs: elapsed(),
+        });
+      } else if (id === 'storage') {
+        const buckets = ['avatars', 'chat-media', 'documents', 'statuses', 'department-logos', 'app-releases'];
+        const results = await Promise.all(
+          buckets.map(async (b) => {
+            const { error } = await supabase.storage.from(b).list('', { limit: 1 });
+            return { b, ok: !error };
+          })
+        );
+        const failing = results.filter((r) => !r.ok).map((r) => r.b);
+        updateTestRow(id, {
+          status: failing.length === 0 ? 'pass' : 'warn',
+          detail:
+            failing.length === 0
+              ? `All ${buckets.length} storage buckets reachable!`
+              : `Warning on bucket(s): ${failing.join(', ')}`,
+          durationMs: elapsed(),
+        });
+      } else if (id === 'lecturer_rpc') {
+        const { data, error } = await supabase.rpc('verify_lecturer_login', {
+          p_name: '__ZACAST_DIAG_CHECK__',
+          p_code: '0000',
+          p_department_id: null,
+          p_programme_level: null,
+        });
+        if (error) {
+          updateTestRow(id, {
+            status: 'warn',
+            detail: `4-param RPC returned: ${error.message}`,
+            durationMs: elapsed(),
+          });
+        } else {
+          updateTestRow(id, {
+            status: 'pass',
+            detail: `Lecturer Portal RPC active (response ok=${String(Boolean(data?.ok))}).`,
+            durationMs: elapsed(),
+          });
+        }
+      } else if (id === 'offline_cache') {
+        const diagConvId = `zacast_diag_${currentUser.id}`;
+        const sample = [
+          {
+            id: 'diag-msg-1',
+            conversation_id: diagConvId,
+            sender_id: currentUser.id,
+            message_type: 'text' as const,
+            body: 'Offline diagnostic check',
+            reply_to_message_id: null,
+            forwarded_from_message_id: null,
+            is_edited: false,
+            edited_at: null,
+            is_deleted_for_everyone: false,
+            deleted_at: null,
+            created_at: new Date().toISOString(),
+          },
+        ];
+        saveCachedChatMessages(diagConvId, sample);
+        const readBack = loadCachedChatMessages(diagConvId);
+        localStorage.removeItem(`zacast-chat-msgs-v1:${diagConvId}`);
+        updateTestRow(id, {
+          status: readBack.length === 1 ? 'pass' : 'fail',
+          detail:
+            readBack.length === 1
+              ? 'Offline chat cache write/read verified cleanly.'
+              : 'Could not verify offline chat cache storage.',
+          durationMs: elapsed(),
+        });
+      } else if (id === 'ai_voice') {
+        const reply = await askZacastAI({
+          message: 'Reply in one short sentence confirming ZACAST STUDENT CONNECT AI is online.',
+          history: [],
+          mode: 'chat',
+          departmentName: activeWorkspaceDept?.name || 'Computer Science',
+          programmeLevel: workspaceLevel === 'All' ? 'ND 2' : workspaceLevel,
+        });
+        await playZacastSpeech(`ZACAST AI ${testVoicePreset} voice is active.`, testVoicePreset);
+        updateTestRow(id, {
+          status: 'pass',
+          detail: `AI replied & spoke (${testVoicePreset}): "${reply.slice(0, 90)}"`,
+          durationMs: elapsed(),
+        });
+      }
+    } catch (err) {
+      updateTestRow(id, {
+        status: 'fail',
+        detail: err instanceof Error ? err.message : 'Test failed.',
+        durationMs: elapsed(),
+      });
+    }
+  };
+
+  const handleRunAllTests = async () => {
+    setRunningAllTests(true);
+    try {
+      for (const row of testResults) {
+        await runSingleTest(row.id);
+      }
+    } finally {
+      setRunningAllTests(false);
+    }
+  };
+
+  const filteredUsers = scopedUsers.filter((u) => {
     const q = search.trim().toLowerCase();
     if (!q) return true;
     return u.full_name.toLowerCase().includes(q) || u.admission_number.toLowerCase().includes(q);
   });
+
+  const adminTabs = [
+    { id: 'users' as const, label: `Members (${scopedUsers.length})`, icon: Users },
+    ...(isSuperAdmin
+      ? [
+          { id: 'departments' as const, label: `Departments (${departments.length})`, icon: Building2 },
+          { id: 'lecturers' as const, label: `Lecturers (${scopedLecturerInvites.length})`, icon: BookOpen },
+        ]
+      : []),
+    { id: 'roster' as const, label: 'CS ND 2 Roster (215)', icon: GraduationCap },
+    { id: 'apk' as const, label: `Android APK (${apkReleases.length})`, icon: Smartphone },
+    ...(isSuperAdmin
+      ? [{ id: 'tester' as const, label: 'Feature Tester', icon: FlaskConical }]
+      : []),
+  ];
 
   return (
     <div className="h-full overflow-y-auto scroll-smooth-touch bg-[#F4F6F8] dark:bg-[#0B141A] p-4 sm:p-6">
       <div className="max-w-5xl mx-auto space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
-            <h2 className="text-lg font-bold text-[#0B2348] dark:text-[#E9EDEF]">Admin Dashboard</h2>
+            <h2 className="font-display text-lg font-extrabold text-[#006B2E] dark:text-[#E9EDEF]">
+              {isSuperAdmin ? 'Super Admin Control Center' : 'Department Admin Dashboard'}
+            </h2>
             <p className="text-xs text-slate-500 dark:text-[#8696A0]">
-              Edit user profiles, manage the 215 ND 2 roster, create Lecturer codes, upload official APK releases, and moderate reports
+              Manage departments, ND 1 &amp; ND 2 students, admins, lecturers, official APK builds, and system diagnostics
             </p>
           </div>
           <label className="max-w-full min-w-0 flex items-center gap-2 text-xs font-medium bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] px-3.5 py-2 rounded-xl cursor-pointer">
@@ -645,18 +1170,71 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </label>
         </div>
 
+        {/* Workspace Scope Bar (Super Admin picks which Department & ND they work on; ND Admins see their scoped space) */}
+        <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-emerald-200/80 dark:border-[#222D34] p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#E7F8ED] dark:bg-[#133827] flex items-center justify-center shrink-0 overflow-hidden p-1">
+              <img
+                src={activeWorkspaceDept?.logo_url || '/zacast-logo.png'}
+                alt={activeWorkspaceDept?.name || 'All Departments'}
+                className="w-full h-full object-contain"
+              />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#00843D] dark:text-[#00A884]">
+                Active Workspace Scope
+              </p>
+              <p className="text-xs sm:text-sm font-bold text-[#0B2348] dark:text-white truncate">
+                {workspaceDeptId === 'all' ? 'All Departments' : activeWorkspaceDept?.name || 'Computer Science'} ·{' '}
+                {workspaceLevel === 'All' ? 'ND 1 & ND 2' : workspaceLevel}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {isSuperAdmin ? (
+              <>
+                <select
+                  aria-label="Filter workspace department"
+                  value={workspaceDeptId}
+                  onChange={(e) => setWorkspaceDeptId(e.target.value)}
+                  className="min-h-[38px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] border border-slate-200 dark:border-[#2A3942] text-xs font-semibold text-slate-900 dark:text-[#E9EDEF]"
+                >
+                  <option value="all">All Departments</option>
+                  {departments.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name} ({d.code})
+                    </option>
+                  ))}
+                </select>
+                <div className="inline-flex rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] p-1 border border-slate-200 dark:border-[#2A3942]">
+                  {(['All', 'ND 1', 'ND 2'] as const).map((lvl) => (
+                    <button
+                      key={lvl}
+                      type="button"
+                      onClick={() => setWorkspaceLevel(lvl)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
+                        workspaceLevel === lvl
+                          ? 'bg-[#00843D] text-white'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                      }`}
+                    >
+                      {lvl}
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <span className="px-3 py-1.5 rounded-xl bg-[#E7F8ED] dark:bg-[#005C4B] text-[#006B2E] dark:text-white text-xs font-bold">
+                Locked to {currentUser.department || 'Computer Science'} · {currentUser.programme_level || 'ND 2'}
+              </span>
+            )}
+          </div>
+        </div>
+
         {/* Admin Sub-tabs */}
         <div className="flex flex-wrap gap-2">
-          {(
-            [
-              { id: 'users', label: `Members & Reports (${users.length})`, icon: Users },
-              ...(isSuperAdmin
-                ? [{ id: 'lecturers' as const, label: `Lecturers & Codes (${lecturerInvites.length})`, icon: BookOpen }]
-                : []),
-              { id: 'roster', label: 'ND 2 Roster (215)', icon: GraduationCap },
-              { id: 'apk', label: `Android APK (${apkReleases.length})`, icon: Smartphone },
-            ] as const
-          ).map((tab) => {
+          {adminTabs.map((tab) => {
             const Icon = tab.icon;
             const active = subTab === tab.id;
             return (
@@ -670,7 +1248,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 }}
                 className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors ${
                   active
-                    ? 'bg-[#087A45] dark:bg-[#00A884] text-white'
+                    ? 'bg-[#00843D] dark:bg-[#00A884] text-white shadow-xs'
                     : 'bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] text-slate-700 dark:text-[#D1D7DB]'
                 }`}
               >
@@ -697,12 +1275,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4">
-                <p className="text-xs text-slate-500">Total Members</p>
-                <p className="text-2xl font-bold text-[#0B2348] dark:text-white mt-1 tabular-nums">{stats.totalUsers}</p>
+                <p className="text-xs text-slate-500">Scoped Members</p>
+                <p className="text-2xl font-bold text-[#0B2348] dark:text-white mt-1 tabular-nums">{scopedUsers.length}</p>
+                <p className="text-[10px] text-slate-400 mt-0.5">Total college: {stats.totalUsers}</p>
               </div>
               <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4">
                 <p className="text-xs text-slate-500">Pending Approvals</p>
-                <p className="text-2xl font-bold text-amber-600 mt-1 tabular-nums">{stats.pending}</p>
+                <p className="text-2xl font-bold text-amber-600 mt-1 tabular-nums">
+                  {scopedUsers.filter((u) => u.account_status === 'pending').length}
+                </p>
               </div>
               <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4">
                 <p className="text-xs text-slate-500">Active Groups</p>
@@ -716,7 +1297,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
               <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <h3 className="text-sm font-bold text-[#0B2348] dark:text-white">Registered Users &amp; Profiles</h3>
+                <h3 className="text-sm font-bold text-[#0B2348] dark:text-white">
+                  Registered Users &amp; ND Admins ({filteredUsers.length})
+                </h3>
                 <div className="relative w-full sm:w-64">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
@@ -729,91 +1312,99 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
-              <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-96 overflow-y-auto">
-                {filteredUsers.map((u) => {
-                  const highest = getHighestRole(u.roles);
-                  return (
-                    <div key={u.id} className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <Avatar src={u.avatar_url} name={u.full_name} size="sm" />
-                        <div className="min-w-0">
-                          <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">{u.full_name}</p>
-                          <p className="text-[11px] text-slate-500 font-mono truncate">
-                            {u.serial_number ? `#${u.serial_number} · ` : ''}
-                            {formatDisplayAdmission(u.admission_number)} · {getRoleDisplayLabel(highest)} · {u.account_status}
-                          </p>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[420px] overflow-y-auto">
+                {filteredUsers.length === 0 ? (
+                  <p className="p-6 text-center text-xs text-slate-500">
+                    No members found in the current Department / ND filter.
+                  </p>
+                ) : (
+                  filteredUsers.map((u) => {
+                    const highest = getHighestRole(u.roles);
+                    const uDept = (u.department_id && deptById.get(u.department_id)?.name) || u.department || 'Computer Science';
+                    const uLevel = u.programme_level || 'ND 2';
+                    return (
+                      <div key={u.id} className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <Avatar src={u.avatar_url} name={u.full_name} size="sm" />
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">{u.full_name}</p>
+                            <p className="text-[11px] text-slate-500 font-mono truncate">
+                              {u.serial_number ? `#${u.serial_number} · ` : ''}
+                              {formatDisplayAdmission(u.admission_number)} · {uDept} ({uLevel}) · {getRoleDisplayLabel(highest)} · {u.account_status}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openEditUserModal(u)}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#0B2348] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" /> Edit
+                          </button>
+                          {u.id !== currentUser.id && (
+                            <>
+                              {u.account_status !== 'active' && (
+                                <button
+                                  type="button"
+                                  onClick={() => void setAccountStatus(u.id, 'active')}
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#087A45] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <UserCheck className="w-3.5 h-3.5" /> Approve
+                                </button>
+                              )}
+                              {u.account_status !== 'suspended' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmAction({
+                                      label: `Suspend ${u.full_name}?`,
+                                      run: () => setAccountStatus(u.id, 'suspended'),
+                                    })
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg border border-red-200 text-red-600 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <UserX className="w-3.5 h-3.5" /> Suspend
+                                </button>
+                              )}
+                              {isSuperAdmin && highest !== 'super_admin' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmAction({
+                                        label: u.roles.includes('admin')
+                                          ? `Revoke ${uLevel} Admin role from ${u.full_name}?`
+                                          : `Make ${u.full_name} an Admin for ${uDept} (${uLevel})?`,
+                                        run: () => toggleAdminRole(u),
+                                      })
+                                    }
+                                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#2A3942] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <ShieldCheck className="w-3.5 h-3.5 text-[#087A45] dark:text-[#00A884]" />
+                                    {u.roles.includes('admin') ? 'Revoke Admin' : `Make ${uLevel} Admin`}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmAction({
+                                        label: `PERMANENTLY DELETE ${u.full_name}'s account? They will be able to create a fresh account afterwards.`,
+                                        run: () => handleDeleteUserAccount(u),
+                                      })
+                                    }
+                                    className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" /> Delete
+                                  </button>
+                                </>
+                              )}
+                            </>
+                          )}
                         </div>
                       </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => openEditUserModal(u)}
-                          className="px-2.5 py-1.5 rounded-lg bg-[#0B2348] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" /> Edit Profile
-                        </button>
-                        {u.id !== currentUser.id && (
-                          <>
-                            {u.account_status !== 'active' && (
-                              <button
-                                type="button"
-                                onClick={() => void setAccountStatus(u.id, 'active')}
-                                className="px-2.5 py-1.5 rounded-lg bg-[#087A45] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                              >
-                                <UserCheck className="w-3.5 h-3.5" /> Approve
-                              </button>
-                            )}
-                            {u.account_status !== 'suspended' && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setConfirmAction({
-                                    label: `Suspend ${u.full_name}?`,
-                                    run: () => setAccountStatus(u.id, 'suspended'),
-                                  })
-                                }
-                                className="px-2.5 py-1.5 rounded-lg border border-red-200 text-red-600 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                              >
-                                <UserX className="w-3.5 h-3.5" /> Suspend
-                              </button>
-                            )}
-                            {isSuperAdmin && highest !== 'super_admin' && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setConfirmAction({
-                                      label: u.roles.includes('admin')
-                                        ? `Revoke Admin role from ${u.full_name}?`
-                                        : `Grant Admin role to ${u.full_name}?`,
-                                      run: () => toggleAdminRole(u),
-                                    })
-                                  }
-                                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#2A3942] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                                >
-                                  <ShieldCheck className="w-3.5 h-3.5 text-[#087A45] dark:text-[#00A884]" />
-                                  {u.roles.includes('admin') ? 'Revoke Admin' : 'Make Admin'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setConfirmAction({
-                                      label: `PERMANENTLY DELETE ${u.full_name}'s account? They will be able to create a fresh account with their Admission Number or Name afterwards.`,
-                                      run: () => handleDeleteUserAccount(u),
-                                    })
-                                  }
-                                  className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" /> Delete Account
-                                </button>
-                              </>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })
+                )}
               </div>
             </div>
 
@@ -877,6 +1468,203 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </>
         )}
 
+        {/* TAB: DEPARTMENTS & DYNAMIC LOGOS (Super Admin Only) */}
+        {subTab === 'departments' && isSuperAdmin && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <form
+              onSubmit={handleCreateDepartment}
+              className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-5 space-y-4"
+            >
+              <div>
+                <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] flex items-center gap-2">
+                  <Building2 className="w-4 h-4 text-[#00843D]" /> Add New Department
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-[#8696A0] mt-0.5">
+                  Each department automatically includes isolated ND 1 &amp; ND 2 portals and updates the app logo &amp; header title when its members log in.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <div className="w-16 h-16 rounded-2xl bg-[#E7F8ED] dark:bg-[#202C33] border border-emerald-200 flex items-center justify-center p-1.5 overflow-hidden shrink-0">
+                  <img
+                    src={deptLogoUrl || '/zacast-logo.png'}
+                    alt="Department Logo Preview"
+                    className="w-full h-full object-contain"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={() => deptLogoInputRef.current?.click()}
+                    disabled={uploadingDeptLogo}
+                    className="px-3 py-2 rounded-xl bg-[#E7F8ED] text-[#006B2E] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    {uploadingDeptLogo ? 'Uploading Logo...' : 'Upload Department Logo'}
+                  </button>
+                  <p className="text-[11px] text-slate-500">PNG/JPG badge (optional — defaults to ZACAST crest)</p>
+                  <input
+                    ref={deptLogoInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void uploadDeptLogoFile(f, 'create');
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold mb-1">Department Name *</label>
+                <input
+                  type="text"
+                  value={deptName}
+                  onChange={(e) => setDeptName(e.target.value)}
+                  placeholder="e.g. Science Laboratory Technology"
+                  required
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] text-sm text-slate-900 dark:text-[#E9EDEF]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Department Code *</label>
+                  <input
+                    type="text"
+                    value={deptCode}
+                    onChange={(e) => setDeptCode(e.target.value.toUpperCase())}
+                    placeholder="e.g. SLT"
+                    required
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] text-sm font-mono uppercase text-slate-900 dark:text-[#E9EDEF]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Brand Accent Color</label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="color"
+                      value={deptColor}
+                      onChange={(e) => setDeptColor(e.target.value)}
+                      className="w-12 h-[42px] rounded-xl border-0 bg-transparent cursor-pointer"
+                    />
+                    <span className="text-xs font-mono text-slate-600 dark:text-slate-300">{deptColor}</span>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingDept}
+                className="w-full min-h-[44px] rounded-xl bg-[#00843D] hover:bg-[#006B2E] disabled:opacity-60 text-white text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                {savingDept ? 'Saving Department...' : 'Create Department (ND 1 & ND 2)'}
+              </button>
+            </form>
+
+            <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-5 space-y-3">
+              <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">
+                College Departments ({departments.length})
+              </h3>
+              <div className="space-y-3 max-h-[500px] overflow-y-auto">
+                {departments.map((dept) => {
+                  const deptUsers = users.filter(
+                    (u) => u.department_id === dept.id || u.department === dept.name
+                  );
+                  const nd1Count = deptUsers.filter((u) => u.programme_level === 'ND 1').length;
+                  const nd2Count = deptUsers.filter((u) => (u.programme_level || 'ND 2') === 'ND 2').length;
+
+                  return (
+                    <div
+                      key={dept.id}
+                      className="rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] border border-slate-200/70 dark:border-[#2A3942] p-3.5 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-11 h-11 rounded-xl bg-white p-1 border border-slate-200 shrink-0 flex items-center justify-center overflow-hidden">
+                            <img
+                              src={dept.logo_url || '/zacast-logo.png'}
+                              alt={dept.name}
+                              className="w-full h-full object-contain"
+                            />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] truncate">
+                              {dept.name} <span className="text-xs font-mono text-[#00843D]">({dept.code})</span>
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-[#8696A0]">
+                              ND 1: {nd1Count} member(s) · ND 2: {nd2Count} member(s)
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingDept(dept);
+                              setEditDeptName(dept.name);
+                              setEditDeptCode(dept.code);
+                              setEditDeptColor(dept.primary_color || '#00843D');
+                              setEditDeptLogoUrl(dept.logo_url || '/zacast-logo.png');
+                            }}
+                            aria-label={`Edit ${dept.name}`}
+                            className="p-2 rounded-lg bg-white dark:bg-[#111B21] text-slate-700 dark:text-slate-200 hover:text-[#00843D] cursor-pointer"
+                          >
+                            <Edit3 className="w-4 h-4" />
+                          </button>
+                          {dept.id !== 'default-cs' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmAction({
+                                  label: `Delete department "${dept.name}"? Existing profiles will stay unlinked until reassigned.`,
+                                  run: () => handleDeleteDepartment(dept),
+                                })
+                              }
+                              aria-label={`Delete ${dept.name}`}
+                              className="p-2 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setWorkspaceDeptId(dept.id);
+                            setWorkspaceLevel('ND 1');
+                            setSubTab('users');
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-[#E7F8ED] text-[#006B2E] text-[11px] font-bold cursor-pointer"
+                        >
+                          Manage ND 1
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setWorkspaceDeptId(dept.id);
+                            setWorkspaceLevel('ND 2');
+                            setSubTab('users');
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-[#00843D] text-white text-[11px] font-bold cursor-pointer"
+                        >
+                          Manage ND 2
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* TAB: LECTURERS & ACCESS CODES (Super Admin Only) */}
         {subTab === 'lecturers' && isSuperAdmin && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -889,8 +1677,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <BookOpen className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> Create Lecturer Access Code
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-[#8696A0] mt-0.5">
-                  Lecturers sign in via Lecturer Portal using their Name and Staff Code — no Admission Number needed. They automatically get Admin privileges.
+                  Each Lecturer code is scoped to its assigned Department and ND level (ND 1, ND 2, or All) so lecturers only enter their authorized portal.
                 </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Department *</label>
+                  <select
+                    value={newLecDeptId}
+                    onChange={(e) => setNewLecDeptId(e.target.value)}
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] text-xs sm:text-sm text-slate-900 dark:text-[#E9EDEF]"
+                  >
+                    {departments.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name} ({d.code})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">ND Level *</label>
+                  <select
+                    value={newLecLevel}
+                    onChange={(e) => setNewLecLevel(e.target.value as 'ND 1' | 'ND 2' | 'All')}
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] text-xs sm:text-sm text-slate-900 dark:text-[#E9EDEF]"
+                  >
+                    <option value="ND 1">ND 1</option>
+                    <option value="ND 2">ND 2</option>
+                    <option value="All">All Levels (ND 1 &amp; ND 2)</option>
+                  </select>
+                </div>
               </div>
 
               <div>
@@ -997,93 +1814,101 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-5 space-y-3">
               <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">
-                Created Lecturer Access Codes ({lecturerInvites.length})
+                Created Lecturer Access Codes ({scopedLecturerInvites.length})
               </h3>
-              {lecturerInvites.length === 0 ? (
+              {scopedLecturerInvites.length === 0 ? (
                 <p className="text-xs text-slate-500 dark:text-[#8696A0]">
-                  No lecturer access codes created yet. Create one on the left, copy the invite link, and share it with the lecturer.
+                  No lecturer access codes match the current Department / ND workspace.
                 </p>
               ) : (
                 <div className="space-y-3 max-h-[500px] overflow-y-auto">
-                  {lecturerInvites.map((inv) => (
-                    <div
-                      key={inv.id}
-                      className="rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] border border-slate-200/70 dark:border-[#2A3942] p-3.5 space-y-2.5"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] truncate">
-                              {inv.full_name}
+                  {scopedLecturerInvites.map((inv) => {
+                    const invDeptName =
+                      (inv.department_id && deptById.get(inv.department_id)?.name) || 'Computer Science';
+                    const invLevel = inv.programme_level || 'ND 2';
+                    return (
+                      <div
+                        key={inv.id}
+                        className="rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] border border-slate-200/70 dark:border-[#2A3942] p-3.5 space-y-2.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] truncate">
+                                {inv.full_name}
+                              </p>
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                  inv.claimed_by
+                                    ? 'bg-[#E6F4EC] text-[#087A45] dark:bg-[#005C4B] dark:text-[#E9EDEF]'
+                                    : 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                                }`}
+                              >
+                                {inv.claimed_by ? 'Active Admin' : 'Pending Login'}
+                              </span>
+                              <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200">
+                                {invDeptName} · {invLevel}
+                              </span>
+                            </div>
+                            <p className="text-xs font-mono font-bold text-[#087A45] dark:text-[#00A884] mt-0.5">
+                              Code: {inv.staff_code}
                             </p>
-                            <span
-                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                                inv.claimed_by
-                                  ? 'bg-[#E6F4EC] text-[#087A45] dark:bg-[#005C4B] dark:text-[#E9EDEF]'
-                                  : 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
-                              }`}
-                            >
-                              {inv.claimed_by ? 'Active Admin' : 'Pending Login'}
-                            </span>
+                            {inv.courses_taught && inv.courses_taught.length > 0 && (
+                              <p className="text-[11px] text-slate-500 dark:text-[#8696A0] mt-0.5">
+                                Courses: {inv.courses_taught.join(', ')}
+                              </p>
+                            )}
                           </div>
-                          <p className="text-xs font-mono font-bold text-[#087A45] dark:text-[#00A884] mt-0.5">
-                            Code: {inv.staff_code}
-                          </p>
-                          {inv.courses_taught && inv.courses_taught.length > 0 && (
-                            <p className="text-[11px] text-slate-500 dark:text-[#8696A0] mt-0.5">
-                              Courses: {inv.courses_taught.join(', ')}
-                            </p>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirmAction({
+                                label: `Remove lecturer code ${inv.staff_code} for ${inv.full_name}?`,
+                                run: () => handleDeleteLecturerInvite(inv),
+                              })
+                            }
+                            aria-label="Delete lecturer code"
+                            className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setConfirmAction({
-                              label: `Remove lecturer code ${inv.staff_code} for ${inv.full_name}?`,
-                              run: () => handleDeleteLecturerInvite(inv),
-                            })
-                          }
-                          aria-label="Delete lecturer code"
-                          className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer shrink-0"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
 
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void copyLecturerInviteMessage(inv)}
-                          className="px-3 py-1.5 rounded-lg bg-[#087A45] dark:bg-[#00A884] text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                        >
-                          {copiedInviteId === inv.id ? (
-                            <>
-                              <Check className="w-3.5 h-3.5" /> Copied Link &amp; Code
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3.5 h-3.5" /> Copy Login Link
-                            </>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void shareLecturerInvite(inv)}
-                          className="px-3 py-1.5 rounded-lg bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#2A3942] text-slate-700 dark:text-[#E9EDEF] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Share2 className="w-3.5 h-3.5" /> Share to Lecturer
-                        </button>
-                        <a
-                          href={buildLecturerShareLink(inv.full_name, inv.staff_code)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="px-2.5 py-1.5 rounded-lg text-[11px] text-[#0B2348] dark:text-[#53BDEB] inline-flex items-center gap-1 hover:underline"
-                        >
-                          <Link2 className="w-3.5 h-3.5" /> Preview
-                        </a>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void copyLecturerInviteMessage(inv)}
+                            className="px-3 py-1.5 rounded-lg bg-[#087A45] dark:bg-[#00A884] text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            {copiedInviteId === inv.id ? (
+                              <>
+                                <Check className="w-3.5 h-3.5" /> Copied Link &amp; Code
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" /> Copy Login Link
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void shareLecturerInvite(inv)}
+                            className="px-3 py-1.5 rounded-lg bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#2A3942] text-slate-700 dark:text-[#E9EDEF] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Share2 className="w-3.5 h-3.5" /> Share to Lecturer
+                          </button>
+                          <a
+                            href={buildLecturerShareLink(inv.full_name, inv.staff_code)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-2.5 py-1.5 rounded-lg text-[11px] text-[#0B2348] dark:text-[#53BDEB] inline-flex items-center gap-1 hover:underline"
+                          >
+                            <Link2 className="w-3.5 h-3.5" /> Preview
+                          </a>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1096,7 +1921,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-[#0B2348] dark:text-white">
-                  Official ND 2 Roster (215 Students)
+                  Computer Science ND 2 Official Roster (215 Students)
                 </h3>
                 <p className="text-[11px] text-slate-500">
                   Pre-upload a student&apos;s photo or edit their name/admission no. so it auto-fills on signup.
@@ -1156,10 +1981,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3.5"
             >
               <h3 className="text-sm font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
-                <Upload className="w-4 h-4 text-[#087A45]" /> Upload Official ZACAST APK
+                <Upload className="w-4 h-4 text-[#087A45]" /> Upload Official ZACAST STUDENT CONNECT APK
               </h3>
               <p className="text-xs text-slate-500">
-                Upload the compiled Android `.apk` here so students can download and share the official app directly inside Profile, Docs, and browser install prompts.
+                Upload the compiled Android `.apk` here so students across all departments can download and share the official app directly inside Profile &amp; Docs.
               </p>
 
               <div>
@@ -1168,7 +1993,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   type="text"
                   value={apkVersion}
                   onChange={(e) => setApkVersion(e.target.value)}
-                  placeholder="e.g. 1.0.2"
+                  placeholder="e.g. 2.0.0"
                   required
                   className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm"
                 />
@@ -1263,7 +2088,201 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </div>
         )}
+
+        {/* TAB: SUPER ADMIN FEATURE TESTER */}
+        {subTab === 'tester' && isSuperAdmin && (
+          <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] flex items-center gap-2">
+                  <FlaskConical className="w-4 h-4 text-[#00843D]" /> Super Admin Live Feature Tester
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-[#8696A0] mt-0.5">
+                  Run real diagnostics on Database 005, Department/ND Isolation, Notifications, Permissions, Storage, Lecturer RPC, Offline Chat Cache, and AI Voice TTS.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Select AI Voice for TTS Test"
+                  value={testVoicePreset}
+                  onChange={(e) => setTestVoicePreset(e.target.value as AIVoicePreset)}
+                  className="min-h-[38px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] text-xs font-semibold"
+                >
+                  {AI_VOICE_PRESETS.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      Voice: {v.label} ({v.tone})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void handleRunAllTests()}
+                  disabled={runningAllTests}
+                  className="min-h-[38px] px-4 rounded-xl bg-[#00843D] hover:bg-[#006B2E] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  {runningAllTests ? 'Running All Tests...' : 'Run All Tests'}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {testResults.map((item) => {
+                const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
+                  db: Database,
+                  isolation: Building2,
+                  notifications: Bell,
+                  permissions: Mic,
+                  storage: HardDrive,
+                  lecturer_rpc: BookOpen,
+                  offline_cache: Activity,
+                  ai_voice: Sparkles,
+                };
+                const Icon = iconMap[item.id] || FlaskConical;
+
+                return (
+                  <div
+                    key={item.id}
+                    className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 ${
+                      item.status === 'pass'
+                        ? 'bg-emerald-50/70 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900'
+                        : item.status === 'warn'
+                          ? 'bg-amber-50/70 dark:bg-amber-950/20 border-amber-200 dark:border-amber-900'
+                          : item.status === 'fail'
+                            ? 'bg-red-50/70 dark:bg-red-950/20 border-red-200 dark:border-red-900'
+                            : 'bg-[#F4F6F8] dark:bg-[#202C33] border-slate-200 dark:border-[#2A3942]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <Icon className="w-4 h-4 text-[#00843D] shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-[#0B2348] dark:text-[#E9EDEF]">{item.label}</p>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 break-words">
+                            {item.detail}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="shrink-0 flex items-center gap-1.5">
+                        {item.status === 'pass' && <CheckCircle2 className="w-4 h-4 text-[#00843D]" />}
+                        {item.status === 'fail' && <XCircle className="w-4 h-4 text-red-600" />}
+                        {item.status === 'warn' && <ShieldAlert className="w-4 h-4 text-amber-600" />}
+                        {typeof item.durationMs === 'number' && (
+                          <span className="text-[10px] font-mono text-slate-500">{item.durationMs}ms</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => void runSingleTest(item.id)}
+                        disabled={item.status === 'running' || runningAllTests}
+                        className="px-3 py-1.5 rounded-lg bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#2A3942] text-[11px] font-bold text-[#006B2E] dark:text-[#00A884] cursor-pointer disabled:opacity-50"
+                      >
+                        {item.status === 'running' ? 'Testing...' : 'Test Feature'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* Edit Department Modal */}
+      {editingDept && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 overflow-y-auto">
+          <form
+            onSubmit={handleSaveEditedDept}
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h4 className="text-base font-bold text-[#0B2348] dark:text-white">Edit Department &amp; Logo</h4>
+              <button
+                type="button"
+                onClick={() => setEditingDept(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <div className="w-14 h-14 rounded-2xl bg-[#E7F8ED] border border-emerald-200 p-1.5 overflow-hidden shrink-0 flex items-center justify-center">
+                <img
+                  src={editDeptLogoUrl || '/zacast-logo.png'}
+                  alt="Department Logo"
+                  className="w-full h-full object-contain"
+                />
+              </div>
+              <div>
+                <button
+                  type="button"
+                  onClick={() => editDeptLogoInputRef.current?.click()}
+                  disabled={uploadingDeptLogo}
+                  className="px-3 py-1.5 rounded-xl bg-[#E7F8ED] text-[#006B2E] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  {uploadingDeptLogo ? 'Uploading...' : 'Change Logo'}
+                </button>
+                <input
+                  ref={editDeptLogoInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void uploadDeptLogoFile(f, 'edit');
+                  }}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold mb-1">Department Name *</label>
+              <input
+                type="text"
+                value={editDeptName}
+                onChange={(e) => setEditDeptName(e.target.value)}
+                required
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold mb-1">Code *</label>
+                <input
+                  type="text"
+                  value={editDeptCode}
+                  onChange={(e) => setEditDeptCode(e.target.value.toUpperCase())}
+                  required
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm font-mono uppercase"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">Primary Color</label>
+                <input
+                  type="color"
+                  value={editDeptColor}
+                  onChange={(e) => setEditDeptColor(e.target.value)}
+                  className="w-full h-[40px] rounded-xl bg-transparent cursor-pointer"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={savingDept}
+              className="w-full min-h-[44px] rounded-xl bg-[#00843D] hover:bg-[#006B2E] disabled:opacity-60 text-white text-sm font-bold cursor-pointer"
+            >
+              {savingDept ? 'Saving...' : 'Save Department Changes'}
+            </button>
+          </form>
+        </div>
+      )}
 
       {/* Edit Registered User Modal */}
       {editingUser && (
@@ -1273,7 +2292,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-xl space-y-3.5 max-h-[92vh] overflow-y-auto"
           >
             <div className="flex items-center justify-between">
-              <h4 className="text-base font-bold text-[#0B2348] dark:text-white">Edit Student Profile</h4>
+              <h4 className="text-base font-bold text-[#0B2348] dark:text-white">Edit Member Profile</h4>
               <button
                 type="button"
                 onClick={() => setEditingUser(null)}
@@ -1307,7 +2326,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
               <div className="text-xs text-slate-500">
                 <p className="font-semibold text-[#0B2348] dark:text-white">Profile Picture</p>
-                <p>Tap the camera icon to upload or replace this student&apos;s photo.</p>
+                <p>Tap the camera icon to upload or replace this member&apos;s photo.</p>
               </div>
             </div>
 
@@ -1346,6 +2365,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 />
               </div>
             </div>
+
+            {isSuperAdmin && (
+              <div>
+                <label className="block text-xs font-semibold mb-1">Department</label>
+                <select
+                  value={editDeptId}
+                  onChange={(e) => setEditDeptId(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm"
+                >
+                  {departments.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name} ({d.code})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-3">
               <div>

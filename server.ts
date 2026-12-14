@@ -64,6 +64,42 @@ function stripSpeechFormatting(text: string): string {
     .slice(0, 3500);
 }
 
+function ensureWavBufferBase64(rawBase64: string, rawMimeType?: string): { audioBase64: string; mimeType: string } {
+  const bytes = Buffer.from(rawBase64, 'base64');
+  const hasRiff =
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46;
+
+  if (hasRiff || (rawMimeType && rawMimeType.includes('wav') && bytes.length > 44)) {
+    return { audioBase64: rawBase64, mimeType: 'audio/wav' };
+  }
+
+  const rateMatch = rawMimeType?.match(/rate=(\d+)/i);
+  const sampleRate = rateMatch ? Number(rateMatch[1]) || 24000 : 24000;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + bytes.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(bytes.length, 40);
+
+  return {
+    audioBase64: Buffer.concat([header, bytes]).toString('base64'),
+    mimeType: 'audio/wav',
+  };
+}
+
 async function synthesizeZacastSpeech(
   text: string,
   voiceName: string
@@ -94,10 +130,7 @@ async function synthesizeZacastSpeech(
       const parts = response.candidates?.[0]?.content?.parts ?? [];
       for (const part of parts) {
         if (part.inlineData?.data) {
-          return {
-            audioBase64: part.inlineData.data,
-            mimeType: part.inlineData.mimeType || 'audio/wav',
-          };
+          return ensureWavBufferBase64(part.inlineData.data, part.inlineData.mimeType);
         }
       }
     } catch (err) {
@@ -111,11 +144,11 @@ async function synthesizeZacastSpeech(
 }
 
 const ZACAST_AI_BASE_INSTRUCTION = [
-  'You are ZACAST AI, an intelligent, friendly academic and communication assistant built into ZACAST CS CONNECT for Computer Science Department (ND 2) students and lecturers at Zamfara College of Arts, Science and Technology (ZACAST).',
+  'You are ZACAST AI, an intelligent, fast academic and communication assistant built into ZACAST STUDENT CONNECT for students and lecturers across all departments at Zamfara College of Arts, Science and Technology (ZACAST), Gusau.',
   'Capabilities:',
   '- Answer questions clearly and concisely in English, Hausa, Arabic, French, or whatever language the user writes or speaks in.',
   '- Translate text accurately between Hausa, English, Arabic, French, Yoruba, Igbo, and Nigerian Pidgin while preserving tone and meaning.',
-  '- Help ND 2 Computer Science students understand programming, algorithms, databases, networking, and assignments, and summarize lecture notes cleanly.',
+  '- Help ND 1 and ND 2 students understand programming, algorithms, databases, science, coursework, and summarize lecture notes cleanly.',
 ].join('\n');
 
 // Simple in-memory rate limiter for identity resolution, OTP, & AI chat
@@ -167,7 +200,7 @@ async function sendRealWhatsAppOtpMessage(
         to: toDigits,
         type: 'text',
         text: {
-          body: `ZACAST CS CONNECT verification code: ${code}. Valid for 10 minutes. Do not share this code.`,
+          body: `ZACAST STUDENT CONNECT verification code: ${code}. Valid for 10 minutes. Do not share this code.`,
         },
       }),
     });
@@ -185,7 +218,7 @@ async function sendRealWhatsAppOtpMessage(
     const params = new URLSearchParams({
       From: twilioFrom.startsWith('whatsapp:') ? twilioFrom : `whatsapp:${twilioFrom}`,
       To: `whatsapp:+${toDigits}`,
-      Body: `ZACAST CS CONNECT verification code: ${code}. Valid for 10 minutes.`,
+      Body: `ZACAST STUDENT CONNECT verification code: ${code}. Valid for 10 minutes.`,
     });
     const authHeader = Buffer.from(`${twilioSid}:${twilioToken}`).toString('base64');
     const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${twilioSid}/Messages.json`, {
@@ -219,7 +252,7 @@ async function createServer() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      app: 'ZACAST CS CONNECT',
+      app: 'ZACAST STUDENT CONNECT',
       timestamp: new Date().toISOString(),
     });
   });
@@ -397,6 +430,8 @@ async function createServer() {
     const message = String(req.body?.message ?? '').trim();
     const mode = String(req.body?.mode ?? 'chat');
     const targetLanguage = String(req.body?.targetLanguage ?? 'Auto').trim();
+    const departmentName = String(req.body?.departmentName ?? 'Computer Science').trim();
+    const programmeLevel = String(req.body?.programmeLevel ?? '').trim();
     const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
 
     if (!message || message.length > 6000) {
@@ -405,12 +440,13 @@ async function createServer() {
     }
 
     try {
+      const levelContext = programmeLevel ? ` (${programmeLevel})` : '';
       const systemInstruction = [
-        'You are ZACAST AI, an intelligent, friendly academic and communication assistant built into ZACAST CS CONNECT for Computer Science Department (ND 2) students and lecturers at Zamfara College of Arts, Science and Technology (ZACAST).',
+        `You are ZACAST AI, a fast, friendly academic and communication assistant built into ZACAST STUDENT CONNECT for ${departmentName}${levelContext} students and lecturers at Zamfara College of Arts, Science and Technology (ZACAST).`,
         'Capabilities:',
         '- Answer questions clearly and concisely in English, Hausa, Arabic, French, or whatever language the user writes in.',
         '- Translate text accurately between Hausa, English, Arabic, French, Yoruba, Igbo, and Nigerian Pidgin while preserving tone and meaning.',
-        '- Help ND 2 Computer Science students understand programming, algorithms, databases, networking, and assignments, and summarize lecture notes cleanly.',
+        `- Help ${departmentName} students understand coursework, programming, assignments, and summarize lecture notes cleanly.`,
         '- You may use *bold* for key headings and _italic_ for emphasis when helpful.',
         mode === 'translate' && targetLanguage && targetLanguage !== 'Auto'
           ? `Current task: Translate the user's text cleanly and naturally into ${targetLanguage}. Provide the translated text first, and only add a brief note if helpful.`
@@ -985,7 +1021,7 @@ export class ErrorOverlay extends HTMLElement {}
   });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`ZACAST CS CONNECT server listening on http://0.0.0.0:${PORT}`);
+    console.log(`ZACAST STUDENT CONNECT server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

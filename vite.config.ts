@@ -28,11 +28,11 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: base,
-          name: 'ZACAST CS CONNECT',
-          short_name: 'ZACAST CS',
+          name: 'ZACAST STUDENT CONNECT',
+          short_name: 'ZACAST CONNECT',
           description:
-            'Official communication platform for Computer Science Department ND 2, Zamfara College of Arts, Science and Technology (ZACAST).',
-          theme_color: '#0B2348',
+            'Official multi-department communication platform for Zamfara College of Arts, Science and Technology (ZACAST) Gusau.',
+          theme_color: '#00843D',
           background_color: '#FFFFFF',
           display: 'standalone',
           orientation: 'portrait-primary',

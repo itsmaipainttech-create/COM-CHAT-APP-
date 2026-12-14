@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 
 interface AvatarProps {
   src?: string | null;
@@ -29,6 +29,12 @@ export const Avatar: React.FC<AvatarProps> = ({
   statusViewed = false,
   className = '',
 }) => {
+  const [imgError, setImgError] = useState(false);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [src]);
+
   const initials = (name || 'U')
     .trim()
     .split(/\s+/)
@@ -36,17 +42,20 @@ export const Avatar: React.FC<AvatarProps> = ({
     .map((p) => p[0]?.toUpperCase() || '')
     .join('');
 
-  const avatarContent = src ? (
+  const showImage = Boolean(src && src.trim().length > 0 && !imgError);
+
+  const avatarContent = showImage ? (
     <img
-      src={src}
+      src={src!}
       alt={name}
       referrerPolicy="no-referrer"
-      className={`${sizeMap[size]} rounded-full object-cover border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800`}
+      onError={() => setImgError(true)}
+      className={`${sizeMap[size]} rounded-full object-cover border border-emerald-200 dark:border-slate-700 bg-emerald-50 dark:bg-slate-800`}
     />
   ) : (
     <div
       aria-label={name}
-      className={`${sizeMap[size]} rounded-full bg-[#0B2348] text-white font-semibold flex items-center justify-center select-none`}
+      className={`${sizeMap[size]} rounded-full bg-[#00843D] text-white font-semibold flex items-center justify-center select-none border border-emerald-600/20`}
     >
       {initials}
     </div>

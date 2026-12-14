@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { MessageSquarePlus, Pin, Search, Sparkles, Users, X, Archive } from 'lucide-react';
-import { formatTimeShort, supabase } from '../lib/supabase';
+import { MessageSquarePlus, Pin, Search, Send, Sparkles, UserPlus, Users, X, Archive } from 'lucide-react';
+import { formatTimeShort, sendPendingStudentMessage, supabase } from '../lib/supabase';
 import { formatMessagePreview } from '../lib/pollCodec';
 import { FormattedMessageText } from '../lib/textFormatter';
 import type { ConversationSummary, Profile } from '../types/database';
@@ -40,6 +40,12 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
   const [userSearch, setUserSearch] = useState('');
   const [creating, setCreating] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [pendingModalOpen, setPendingModalOpen] = useState(false);
+  const [pendingName, setPendingName] = useState('');
+  const [pendingAdm, setPendingAdm] = useState('');
+  const [pendingBody, setPendingBody] = useState('');
+  const [pendingSending, setPendingSending] = useState(false);
+  const [pendingSuccess, setPendingSuccess] = useState<string | null>(null);
 
   const showAIRow = useMemo(() => {
     if (!onOpenAI || filter === 'archived') return false;
@@ -120,6 +126,47 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
     }
   };
 
+  const handleSendPendingMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingName.trim() || !pendingBody.trim()) {
+      setErrorMsg('Enter the student name and your message.');
+      return;
+    }
+    setPendingSending(true);
+    setErrorMsg(null);
+    setPendingSuccess(null);
+    try {
+      const res = await sendPendingStudentMessage({
+        departmentId: currentUser.department_id,
+        programmeLevel: currentUser.programme_level || 'ND 2',
+        targetName: pendingName.trim(),
+        targetAdmissionNumber: pendingAdm.trim() || undefined,
+        body: pendingBody.trim(),
+      });
+      if (!res.ok) {
+        setErrorMsg(res.error || 'Could not queue message.');
+        return;
+      }
+      if (res.delivered_directly && res.conversation_id) {
+        setPendingModalOpen(false);
+        setNewChatOpen(false);
+        setPendingName('');
+        setPendingAdm('');
+        setPendingBody('');
+        onRefresh();
+        const existing = conversations.find((c) => c.id === res.conversation_id);
+        if (existing) onSelectConversation(existing);
+      } else {
+        setPendingSuccess(
+          `Message queued for ${pendingName.trim()}. They will receive it automatically as soon as they create their account!`
+        );
+        setPendingBody('');
+      }
+    } finally {
+      setPendingSending(false);
+    }
+  };
+
   return (
     <div className="relative flex flex-col h-full w-full max-w-full overflow-hidden bg-white dark:bg-[#111B21]">
       {/* Search + New Chat */}
@@ -154,7 +201,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
               onClick={() => setFilter(tab)}
               className={`flex-1 py-1.5 rounded-md text-xs font-semibold capitalize transition-colors cursor-pointer ${
                 filter === tab
-                  ? 'bg-white dark:bg-[#111B21] text-[#0B2348] dark:text-[#00A884] shadow-2xs'
+                  ? 'bg-white dark:bg-[#111B21] text-[#007A33] dark:text-[#00A884] shadow-2xs'
                   : 'text-slate-600 dark:text-[#8696A0]'
               }`}
             >
@@ -184,7 +231,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
             </div>
             <div className="flex-1 min-w-0">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-sm font-bold text-[#0B2348] dark:text-white truncate">
+                <span className="text-sm font-bold text-[#007A33] dark:text-white truncate">
                   ZACAST AI
                 </span>
                 <span className="text-[10px] font-bold text-[#087A45] shrink-0">
@@ -266,7 +313,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
                 </div>
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] truncate inline-flex items-center gap-1.5">
+                    <span className="text-sm font-bold text-[#0A2E1A] dark:text-[#E9EDEF] truncate inline-flex items-center gap-1.5">
                       <span className="truncate">{title}</span>
                       {!isGroup && conv.other_user?.is_lecturer && (
                         <span className="px-1.5 py-0.2 rounded bg-[#E6F4EC] dark:bg-[#005C4B] text-[#087A45] dark:text-[#00A884] text-[9px] font-bold shrink-0">
@@ -335,61 +382,154 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
               className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl overflow-hidden flex flex-col max-h-[82vh]"
             >
               <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 dark:border-slate-800">
-                <h3 className="text-base font-bold text-[#0B2348] dark:text-white">Start Private Chat</h3>
+                <h3 className="text-base font-bold text-[#007A33] dark:text-white">Start Private Chat</h3>
                 <button
                   type="button"
-                  onClick={() => setNewChatOpen(false)}
+                  onClick={() => {
+                    setNewChatOpen(false);
+                    setPendingModalOpen(false);
+                  }}
                   className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
-            <div className="p-3 border-b border-slate-100 dark:border-slate-800">
-              <input
-                type="text"
-                value={userSearch}
-                onChange={(e) => setUserSearch(e.target.value)}
-                placeholder="Search by full name or admission number..."
-                autoFocus
-                className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
-              />
-              {errorMsg && <p className="mt-2 text-xs text-red-600">{errorMsg}</p>}
-            </div>
-            <div className="flex-1 overflow-y-auto scroll-smooth-touch divide-y divide-slate-100 dark:divide-slate-800">
-              {directoryUsers.length === 0 ? (
-                <p className="p-6 text-center text-xs text-slate-500">No active users found.</p>
-              ) : (
-                directoryUsers.map((u) => (
+              <div className="p-3 border-b border-slate-100 dark:border-slate-800 space-y-2">
+                <input
+                  type="text"
+                  value={userSearch}
+                  onChange={(e) => setUserSearch(e.target.value)}
+                  placeholder="Search by full name or admission number..."
+                  autoFocus
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+                />
+                {errorMsg && <p className="text-xs text-red-600">{errorMsg}</p>}
+                {pendingSuccess && (
+                  <p className="text-xs text-[#007A33] dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 rounded-lg px-2.5 py-2">
+                    {pendingSuccess}
+                  </p>
+                )}
+              </div>
+
+              {pendingModalOpen ? (
+                <form onSubmit={handleSendPendingMessage} className="p-4 space-y-3 overflow-y-auto">
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-bold text-[#007A33] dark:text-emerald-300">
+                      Message Student Not Yet on App
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setPendingModalOpen(false)}
+                      className="text-xs font-semibold text-slate-500 hover:underline cursor-pointer"
+                    >
+                      Back to list
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    If this student signs up later (using their name or admission number), all your messages will appear immediately in their Chats.
+                  </p>
+                  <input
+                    type="text"
+                    required
+                    value={pendingName}
+                    onChange={(e) => setPendingName(e.target.value)}
+                    placeholder="Student full name *"
+                    className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+                  />
+                  <input
+                    type="text"
+                    value={pendingAdm}
+                    onChange={(e) => setPendingAdm(e.target.value)}
+                    placeholder="Admission number (optional for ND 1)"
+                    className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+                  />
+                  <textarea
+                    required
+                    rows={3}
+                    value={pendingBody}
+                    onChange={(e) => setPendingBody(e.target.value)}
+                    placeholder="Write your message..."
+                    className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+                  />
                   <button
-                    key={u.id}
-                    type="button"
-                    disabled={creating}
-                    onClick={() => void handleStartDirectChat(u)}
-                    className="w-full px-4 py-3 flex items-center gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    type="submit"
+                    disabled={pendingSending}
+                    className="w-full min-h-[42px] rounded-xl bg-[#00843D] hover:bg-[#006B31] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
                   >
-                    <Avatar
-                      src={u.avatar_url}
-                      name={u.full_name}
-                      size="sm"
-                      isOnline={u.is_online}
-                      showOnline
-                      hasActiveStatus={Boolean(activeStatusUserIds?.has(u.id))}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-semibold text-[#0B2348] dark:text-white truncate">
-                        {u.full_name}
-                      </p>
-                      <p className="text-xs text-slate-500 font-mono truncate">
-                        {u.admission_number?.startsWith('NOADM-') || u.admission_number?.startsWith('TEMP-')
-                          ? 'No Admission No.'
-                          : u.admission_number}{' '}
-                        · {u.programme_level || 'ND 2'}
-                      </p>
-                    </div>
+                    <Send className="w-3.5 h-3.5" />
+                    {pendingSending ? 'Queueing...' : 'Send Message'}
                   </button>
-                ))
+                </form>
+              ) : (
+                <>
+                  <div className="flex-1 overflow-y-auto scroll-smooth-touch divide-y divide-slate-100 dark:divide-slate-800">
+                    {directoryUsers.length === 0 ? (
+                      <div className="p-6 text-center space-y-2">
+                        <p className="text-xs text-slate-500">No active registered user matches your search.</p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const q = userSearch.trim();
+                            if (/^\d{4,}$/.test(q.replace(/\D/g, ''))) {
+                              setPendingAdm(q);
+                              setPendingName('');
+                            } else {
+                              setPendingName(q);
+                              setPendingAdm('');
+                            }
+                            setPendingModalOpen(true);
+                          }}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-[#00843D] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <UserPlus className="w-3.5 h-3.5" /> Message Offline / Unregistered Student
+                        </button>
+                      </div>
+                    ) : (
+                      directoryUsers.map((u) => (
+                        <button
+                          key={u.id}
+                          type="button"
+                          disabled={creating}
+                          onClick={() => void handleStartDirectChat(u)}
+                          className="w-full px-4 py-3 flex items-center gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <Avatar
+                            src={u.avatar_url}
+                            name={u.full_name}
+                            size="sm"
+                            isOnline={u.is_online}
+                            showOnline
+                            hasActiveStatus={Boolean(activeStatusUserIds?.has(u.id))}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-semibold text-[#0A2E1A] dark:text-white truncate">
+                              {u.full_name}
+                            </p>
+                            <p className="text-xs text-slate-500 font-mono truncate">
+                              {u.admission_number?.startsWith('NOADM-') || u.admission_number?.startsWith('TEMP-')
+                                ? 'No Admission No.'
+                                : u.admission_number}{' '}
+                              · {u.programme_level || 'ND 2'}
+                            </p>
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                  <div className="p-3 border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/80">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingName(userSearch.trim());
+                        setPendingModalOpen(true);
+                      }}
+                      className="w-full min-h-[38px] px-3 rounded-xl border border-[#00843D]/40 text-[#007A33] dark:text-emerald-300 text-xs font-bold hover:bg-emerald-50 dark:hover:bg-emerald-950/40 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" /> Message Student Not Yet Registered
+                    </button>
+                  </div>
+                </>
               )}
-            </div>
             </motion.div>
           </motion.div>
         )}

@@ -1,6 +1,6 @@
 {
 	"appId": "ng.edu.zacast.csconnect",
-	"appName": "ZACAST CS CONNECT",
+	"appName": "ZACAST STUDENT CONNECT",
 	"webDir": "dist",
 	"server": {
 		"androidScheme": "https"

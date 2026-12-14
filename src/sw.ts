@@ -40,12 +40,12 @@ self.addEventListener('push', (event) => {
   try {
     payload = event.data.json();
   } catch {
-    payload = { title: 'ZACAST CS CONNECT', body: event.data.text() };
+    payload = { title: 'ZACAST STUDENT CONNECT', body: event.data.text() };
   }
 
   const iconUrl = new URL('pwa-192x192.png', self.registration.scope).href;
   const fallbackUrl = new URL('./', self.registration.scope).href;
-  const title = payload.title || 'ZACAST CS CONNECT';
+  const title = payload.title || 'ZACAST STUDENT CONNECT';
   const options: NotificationOptions = {
     body: payload.body || 'You have a new update.',
     icon: iconUrl,

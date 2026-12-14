@@ -6,6 +6,17 @@ export type StatusPrivacy = 'everyone' | 'contacts' | 'selected';
 export type CallType = 'voice' | 'video';
 export type CallStatus = 'initiated' | 'ringing' | 'accepted' | 'rejected' | 'missed' | 'ended' | 'failed';
 
+export interface DepartmentRecord {
+  id: string;
+  name: string;
+  code: string;
+  logo_url: string | null;
+  primary_color?: string;
+  created_by?: string | null;
+  is_active: boolean;
+  created_at?: string;
+}
+
 export interface Profile {
   id: string;
   full_name: string;
@@ -17,6 +28,7 @@ export interface Profile {
   avatar_url: string | null;
   about: string;
   department: string;
+  department_id?: string | null;
   programme_level: string | null;
   is_lecturer?: boolean;
   courses_taught?: string[];
@@ -35,6 +47,8 @@ export interface LecturerInvite {
   staff_code: string;
   email: string | null;
   courses_taught: string[];
+  department_id?: string | null;
+  programme_level?: string | null;
   claimed_by: string | null;
   created_by: string | null;
   is_active: boolean;
@@ -166,6 +180,8 @@ export interface GroupInfo {
   description: string;
   avatar_url: string | null;
   created_by: string | null;
+  department_id?: string | null;
+  programme_level?: string | null;
   join_approval_required: boolean;
   is_private?: boolean;
   invite_code: string | null;
@@ -195,11 +211,15 @@ export interface StatusRecord {
   caption: string | null;
   background_color: string | null;
   privacy: StatusPrivacy;
+  department_id?: string | null;
+  programme_level?: string | null;
   expires_at: string;
   created_at: string;
   profile?: Profile;
   views_count?: number;
   viewed_by_me?: boolean;
+  likes_count?: number;
+  liked_by_me?: boolean;
   signed_url?: string;
 }
 
@@ -214,6 +234,8 @@ export interface DocumentRecord {
   title: string;
   description: string;
   category_id: string | null;
+  department_id?: string | null;
+  programme_level?: string | null;
   storage_path: string;
   original_file_name: string;
   mime_type: string | null;
@@ -226,6 +248,18 @@ export interface DocumentRecord {
   updated_at: string;
   category?: DocumentCategory | null;
   uploader?: Profile | null;
+}
+
+export interface PendingStudentMessage {
+  id: string;
+  sender_id: string;
+  department_id: string | null;
+  programme_level: string;
+  target_admission_number: string | null;
+  target_full_name: string;
+  body: string;
+  status: 'pending' | 'delivered';
+  created_at: string;
 }
 
 export interface NotificationRecord {

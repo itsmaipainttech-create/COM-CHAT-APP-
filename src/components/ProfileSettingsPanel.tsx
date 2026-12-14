@@ -21,7 +21,13 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { formatFileSize, getLatestAppRelease, getRoleDisplayLabel, supabase } from '../lib/supabase';
+import {
+  formatFileSize,
+  getLatestAppRelease,
+  getRoleDisplayLabel,
+  supabase,
+  updateMyAdmissionNumber,
+} from '../lib/supabase';
 import { formatDisplayAdmission } from '../data/nd2StudentsRoster';
 import {
   getFontStack,
@@ -73,6 +79,12 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
   const [phone, setPhone] = useState(currentUser.phone_number);
   const [about, setAbout] = useState(currentUser.about || '');
   const [level, setLevel] = useState(currentUser.programme_level || 'ND 2');
+  const [admissionInput, setAdmissionInput] = useState(
+    currentUser.admission_number?.startsWith('NOADM-') || currentUser.admission_number?.startsWith('TEMP-')
+      ? ''
+      : currentUser.admission_number || ''
+  );
+  const [savingAdm, setSavingAdm] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [blockedList, setBlockedList] = useState<Array<{ id: string; blocked_id: string; profile?: Profile }>>([]);
@@ -97,6 +109,11 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
     setPhone(currentUser.phone_number);
     setAbout(currentUser.about || '');
     setLevel(currentUser.programme_level || 'ND 2');
+    setAdmissionInput(
+      currentUser.admission_number?.startsWith('NOADM-') || currentUser.admission_number?.startsWith('TEMP-')
+        ? ''
+        : currentUser.admission_number || ''
+    );
     setLockConfig(getAppLockConfig(currentUser.id));
     setFontPrefs(loadFontPreferences(currentUser.id));
   }, [currentUser]);
@@ -250,10 +267,35 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
     onProfileUpdated();
   };
 
+  const handleSaveAdmissionNumber = async () => {
+    const cleaned = admissionInput.trim();
+    if (!cleaned || cleaned.length < 4) {
+      setStatusMsg('Enter a valid admission number (at least 4 characters).');
+      return;
+    }
+    setSavingAdm(true);
+    setStatusMsg(null);
+    try {
+      const res = await updateMyAdmissionNumber(cleaned);
+      if (!res.ok) {
+        setStatusMsg(res.error || 'Could not update admission number.');
+        return;
+      }
+      setStatusMsg(
+        res.claimed_messages && res.claimed_messages > 0
+          ? `Admission number saved! Delivered ${res.claimed_messages} pending message(s) waiting for you.`
+          : 'Admission number updated successfully.'
+      );
+      onProfileUpdated();
+    } finally {
+      setSavingAdm(false);
+    }
+  };
+
   const handleShareApp = async () => {
     const shareData = {
-      title: 'ZACAST CS CONNECT',
-      text: 'Join ZACAST CS CONNECT — Computer Science Department ND 2 communication app.',
+      title: 'ZACAST STUDENT CONNECT',
+      text: 'Join ZACAST STUDENT CONNECT — Official ZACAST Department communication app.',
       url: window.location.origin,
     };
     if (navigator.share) {
@@ -356,7 +398,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
                 type="text"
                 value={about}
                 onChange={(e) => setAbout(e.target.value)}
-                placeholder="Available for CS ND 2 group discussions"
+                placeholder={`Available for ${currentUser.department || 'Department'} ${currentUser.programme_level || 'ND 2'} discussions`}
                 className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
               />
             </div>
@@ -372,6 +414,30 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
                 <option value="Staff / Lecturer">Staff / Lecturer</option>
               </select>
             </div>
+            {!currentUser.is_lecturer && (
+              <div className="sm:col-span-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                <label className="block text-xs font-semibold mb-1">
+                  Admission Number (ND 1 students can add theirs once issued)
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={admissionInput}
+                    onChange={(e) => setAdmissionInput(e.target.value)}
+                    placeholder="e.g. 2407022001 or ND/CS/24/001"
+                    className="flex-1 min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingAdm}
+                    onClick={() => void handleSaveAdmissionNumber()}
+                    className="min-h-[42px] px-4 rounded-xl bg-[#007A33] hover:bg-[#006128] text-white text-xs font-bold shrink-0 cursor-pointer disabled:opacity-60"
+                  >
+                    {savingAdm ? 'Saving...' : 'Save Admission No.'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
           <button
             type="submit"
@@ -683,8 +749,8 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
                   if (navigator.share) {
                     try {
                       await navigator.share({
-                        title: `ZACAST CS CONNECT v${latestApk.version_name} APK`,
-                        text: `Download ZACAST CS CONNECT Android App (v${latestApk.version_name}):`,
+                        title: `ZACAST STUDENT CONNECT v${latestApk.version_name} APK`,
+                        text: `Download ZACAST STUDENT CONNECT Android App (v${latestApk.version_name}):`,
                         url: latestApk.public_url,
                       });
                       return;
@@ -706,13 +772,13 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
         {/* About & Developer Contact (Exact specifications) */}
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 text-center space-y-4">
           <div className="w-20 h-20 mx-auto">
-            <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST CS CONNECT Logo" className="w-full h-full object-contain" />
+            <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST STUDENT CONNECT Logo" className="w-full h-full object-contain" />
           </div>
           <div>
-            <h3 className="text-lg font-extrabold text-[#0B2348] dark:text-white">ZACAST CS CONNECT</h3>
+            <h3 className="font-display text-lg font-extrabold text-[#007A33] dark:text-white">ZACAST STUDENT CONNECT</h3>
             <p className="text-xs text-[#087A45] font-semibold">Chat · Share · Connect · v1.0.0</p>
             <p className="mt-2 text-xs text-slate-600 dark:text-slate-400 max-w-md mx-auto">
-              A professional communication platform for the Computer Science Department, ND 2, Zamfara College of Arts, Science and Technology (ZACAST).
+              A professional communication platform for {currentUser.department || 'Computer Science'} ({currentUser.programme_level || 'ND 2'}), Zamfara College of Arts, Science and Technology (ZACAST).
             </p>
           </div>
 
@@ -721,7 +787,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
             <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
               <a
                 href="tel:09133584293"
-                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-[#0B2348] dark:text-white text-xs font-semibold inline-flex items-center gap-2 hover:bg-slate-200 dark:hover:bg-slate-700"
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-[#007A33] dark:text-white text-xs font-semibold inline-flex items-center gap-2 hover:bg-slate-200 dark:hover:bg-slate-700"
               >
                 <Phone className="w-4 h-4 text-[#087A45]" /> 09133584293
               </a>
@@ -729,7 +795,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
                 href="https://useemaipaint-pixel.github.io/IT-S-MAIPAINT-TECH-/"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-[#0B2348] dark:text-white text-xs font-semibold inline-flex items-center gap-2 hover:bg-slate-200 dark:hover:bg-slate-700"
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-[#007A33] dark:text-white text-xs font-semibold inline-flex items-center gap-2 hover:bg-slate-200 dark:hover:bg-slate-700"
               >
                 <ExternalLink className="w-4 h-4 text-[#087A45]" /> Developer Portfolio
               </a>
@@ -753,7 +819,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
             </button>
           </div>
 
-          <p className="text-[11px] text-slate-400">© 2026 ZACAST CS CONNECT. All rights reserved.</p>
+          <p className="text-[11px] text-slate-400">© 2026 ZACAST STUDENT CONNECT. All rights reserved.</p>
         </div>
       </div>
 

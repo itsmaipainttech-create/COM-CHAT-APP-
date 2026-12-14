@@ -35,11 +35,11 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
       <button
         type="button"
         onClick={() => setShowGuide(true)}
-        className={`inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[#0B2348] dark:text-slate-100 font-medium hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+        className={`inline-flex items-center justify-center gap-2 rounded-lg border border-emerald-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[#00843D] dark:text-emerald-300 font-medium hover:bg-emerald-50 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
           compact ? 'px-3 py-2 text-xs min-h-[40px]' : 'px-4 py-2.5 text-sm min-h-[44px]'
         }`}
       >
-        <Smartphone className="w-4 h-4 shrink-0 text-[#087A45]" />
+        <Smartphone className="w-4 h-4 shrink-0 text-[#00843D]" />
         <span>{isIOS ? 'Install on iOS' : 'Install App'}</span>
       </button>
 
@@ -55,11 +55,11 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
               <div className="flex items-center gap-3">
                 <img
                   src={`${import.meta.env.BASE_URL}zacast-logo.png`}
-                  alt="ZACAST CS CONNECT"
+                  alt="ZACAST STUDENT CONNECT"
                   className="w-10 h-10 object-contain shrink-0"
                 />
-                <h3 id="pwa-install-title" className="text-base font-bold text-[#0B2348] dark:text-white">
-                  Install ZACAST CS CONNECT
+                <h3 id="pwa-install-title" className="text-base font-bold text-[#00843D] dark:text-white">
+                  Install ZACAST STUDENT CONNECT
                 </h3>
               </div>
               <button
@@ -75,7 +75,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
               <ol className="mt-4 space-y-2 text-sm text-slate-600 dark:text-slate-300 list-decimal pl-5">
                 <li>Tap the <strong>Share</strong> icon in the Safari toolbar.</li>
                 <li>Scroll down and tap <strong>Add to Home Screen</strong>.</li>
-                <li>Tap <strong>Add</strong> to install ZACAST CS CONNECT.</li>
+                <li>Tap <strong>Add</strong> to install ZACAST STUDENT CONNECT.</li>
               </ol>
             ) : (
               <ol className="mt-4 space-y-2 text-sm text-slate-600 dark:text-slate-300 list-decimal pl-5">
@@ -87,7 +87,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
             <button
               type="button"
               onClick={() => setShowGuide(false)}
-              className="mt-5 w-full min-h-[44px] rounded-xl bg-[#0B2348] text-white text-sm font-semibold hover:bg-[#133468] transition-colors cursor-pointer"
+              className="mt-5 w-full min-h-[44px] rounded-xl bg-[#00843D] text-white text-sm font-semibold hover:bg-[#006B31] transition-colors cursor-pointer"
             >
               Got it
             </button>
@@ -142,7 +142,7 @@ export const AutoPWAInstallPrompt: React.FC = () => {
           initial={{ opacity: 0, y: 24 }}
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: 20 }}
-          className="fixed bottom-16 lg:bottom-5 left-3 right-3 sm:left-auto sm:right-5 sm:w-96 z-40 rounded-2xl bg-[#0B2348] text-white border border-white/15 shadow-2xl p-4"
+          className="fixed bottom-16 lg:bottom-5 left-3 right-3 sm:left-auto sm:right-5 sm:w-96 z-40 rounded-2xl bg-[#006B31] text-white border border-emerald-300/20 shadow-2xl p-4"
         >
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
@@ -154,8 +154,8 @@ export const AutoPWAInstallPrompt: React.FC = () => {
                 />
               </div>
               <div className="min-w-0">
-                <p className="text-sm font-bold leading-snug">Install ZACAST CS CONNECT</p>
-                <p className="text-[11px] text-slate-300 mt-0.5 leading-snug">
+                <p className="text-sm font-bold leading-snug">Install ZACAST STUDENT CONNECT</p>
+                <p className="text-[11px] text-emerald-100 mt-0.5 leading-snug">
                   {isInstallable
                     ? 'Tap Install now for instant app access & fast notifications.'
                     : isIOS
@@ -168,7 +168,7 @@ export const AutoPWAInstallPrompt: React.FC = () => {
               type="button"
               onClick={dismiss}
               aria-label="Dismiss install prompt"
-              className="p-1.5 rounded-lg text-slate-300 hover:bg-white/10 cursor-pointer shrink-0"
+              className="p-1.5 rounded-lg text-emerald-100 hover:bg-white/10 cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
@@ -182,7 +182,7 @@ export const AutoPWAInstallPrompt: React.FC = () => {
                   const ok = await install();
                   if (ok) dismiss();
                 }}
-                className="flex-1 min-h-[38px] px-3.5 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                className="flex-1 min-h-[38px] px-3.5 rounded-xl bg-[#EAB308] hover:bg-[#CA8A04] text-[#052E16] text-xs font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <Download className="w-4 h-4" />
                 Install App Now
@@ -195,9 +195,9 @@ export const AutoPWAInstallPrompt: React.FC = () => {
                 onClick={() => {
                   if (apkId) void supabase.rpc('increment_apk_download', { p_release_id: apkId });
                 }}
-                className="flex-1 min-h-[38px] px-3.5 rounded-xl bg-white text-[#0B2348] text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                className="flex-1 min-h-[38px] px-3.5 rounded-xl bg-white text-[#006B31] text-xs font-bold inline-flex items-center justify-center gap-1.5"
               >
-                <Share2 className="w-3.5 h-3.5 text-[#087A45]" />
+                <Share2 className="w-3.5 h-3.5 text-[#00843D]" />
                 Android APK {apkVersion ? `v${apkVersion}` : ''}
               </a>
             )}

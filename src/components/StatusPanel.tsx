@@ -7,11 +7,15 @@ import {
   Heart,
   Image as ImageIcon,
   MoreVertical,
+  Pause,
   Pencil,
+  Play,
   Plus,
   Send,
+  Share2,
   Trash2,
   Video,
+  Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
@@ -33,7 +37,7 @@ interface StatusPanelProps {
   onStatusesChanged?: (activeUserIds: string[]) => void;
 }
 
-const BG_SWATCHES = ['#0B2348', '#087A45', '#1E293B', '#7C2D12', '#4C1D95'];
+const BG_SWATCHES = ['#00843D', '#005F2B', '#0B2348', '#7C2D12', '#4C1D95'];
 const MAX_STATUS_VIDEO_BYTES = 25 * 1024 * 1024;
 const MAX_STATUS_IMAGE_BYTES = 15 * 1024 * 1024;
 const STATUS_CACHE_PREFIX = 'zacast_cache_statuses_v1_';
@@ -91,15 +95,20 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
   const [selectedAudience, setSelectedAudience] = useState<string[]>([]);
   const [mediaFile, setMediaFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [uploadProgressText, setUploadProgressText] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Viewer modal
   const [activeViewer, setActiveViewer] = useState<StatusRecord | null>(null);
+  const [videoMuted, setVideoMuted] = useState(false);
+  const [videoPaused, setVideoPaused] = useState(false);
+  const [viewerNotice, setViewerNotice] = useState<string | null>(null);
   const [viewersList, setViewersList] = useState<
     Array<{ viewer_id: string; viewed_at: string; profile?: Profile }>
   >([]);
 
   const previewUrlsRef = useRef<string[]>([]);
+  const viewerVideoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
     return () => {
@@ -162,17 +171,35 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
       const mutedSet = new Set((muteRows || []).map((m) => m.muted_user_id));
       setMutedIds(mutedSet);
 
-      const rows = ((statusRows || []) as StatusRecord[]).filter((r) => isStatusActive(r));
+      const rows = ((statusRows || []) as StatusRecord[])
+        .filter((r) => isStatusActive(r))
+        .filter((r) => {
+          const deptMatch =
+            !r.department_id ||
+            !currentUser.department_id ||
+            r.department_id === currentUser.department_id;
+          const myLvl = currentUser.programme_level || 'ND 2';
+          const levelMatch =
+            !r.programme_level ||
+            r.programme_level === 'All' ||
+            myLvl.includes('All') ||
+            r.programme_level === myLvl;
+          return deptMatch && levelMatch;
+        });
+      const allIds = rows.map((r) => r.id);
       const ownIds = rows.filter((r) => r.user_id === currentUser.id).map((r) => r.id);
       const storagePaths = rows.map((r) => r.storage_path).filter((p): p is string => Boolean(p));
 
-      const [urlMap, ownViewsRes] = await Promise.all([
+      const [urlMap, ownViewsRes, reactionsRes] = await Promise.all([
         storagePaths.length > 0
           ? batchSignStorageUrls('status-media', storagePaths, 3600)
           : Promise.resolve({} as Record<string, string>),
         ownIds.length > 0
           ? supabase.from('status_views').select('status_id').in('status_id', ownIds)
           : Promise.resolve({ data: [] as Array<{ status_id: string }> }),
+        allIds.length > 0
+          ? supabase.from('status_reactions').select('status_id, user_id, reaction').in('status_id', allIds)
+          : Promise.resolve({ data: [] as Array<{ status_id: string; user_id: string; reaction: string }> }),
       ]);
 
       const viewCountMap = new Map<string, number>();
@@ -180,10 +207,21 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         viewCountMap.set(v.status_id, (viewCountMap.get(v.status_id) || 0) + 1);
       }
 
+      const likeCountMap = new Map<string, number>();
+      const likedByMeSet = new Set<string>();
+      for (const rx of reactionsRes.data || []) {
+        if (rx.reaction === '❤️') {
+          likeCountMap.set(rx.status_id, (likeCountMap.get(rx.status_id) || 0) + 1);
+          if (rx.user_id === currentUser.id) likedByMeSet.add(rx.status_id);
+        }
+      }
+
       const finalRows = rows.map((r) => ({
         ...r,
         viewed_by_me: viewedSet.has(r.id),
         views_count: viewCountMap.get(r.id) ?? 0,
+        likes_count: likeCountMap.get(r.id) ?? 0,
+        liked_by_me: likedByMeSet.has(r.id),
         signed_url: r.storage_path ? urlMap[r.storage_path] : undefined,
       }));
       setStatuses(finalRows);
@@ -205,7 +243,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [currentUser.id, onStatusesChanged, purgeOwnExpiredStatuses]);
+  }, [currentUser.department_id, currentUser.id, currentUser.programme_level, onStatusesChanged, purgeOwnExpiredStatuses]);
 
   useEffect(() => {
     void loadStatuses();
@@ -248,6 +286,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
   const handleCreateStatus = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
+    setUploadProgressText(statusType === 'text' ? 'Publishing status...' : 'Optimizing media...');
     setErrorMsg(null);
     try {
       let storagePath: string | null = null;
@@ -257,16 +296,19 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         if (!mediaFile) {
           setErrorMsg('Choose an image or video file.');
           setSubmitting(false);
+          setUploadProgressText(null);
           return;
         }
         if (statusType === 'image' && mediaFile.size > MAX_STATUS_IMAGE_BYTES) {
           setErrorMsg('Image status must be 15 MB or smaller.');
           setSubmitting(false);
+          setUploadProgressText(null);
           return;
         }
         if (statusType === 'video' && mediaFile.size > MAX_STATUS_VIDEO_BYTES) {
           setErrorMsg('Video status must be 25 MB or smaller for fast upload.');
           setSubmitting(false);
+          setUploadProgressText(null);
           return;
         }
 
@@ -275,40 +317,63 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         localPreviewUrl = URL.createObjectURL(preparedFile);
         previewUrlsRef.current.push(localPreviewUrl);
 
+        setUploadProgressText(
+          `Uploading ${statusType === 'video' ? 'video' : 'photo'} (${Math.max(1, Math.round(preparedFile.size / 1024))} KB)...`
+        );
+
         const ext = (preparedFile.name.split('.').pop() || (statusType === 'video' ? 'mp4' : 'jpg')).toLowerCase();
         storagePath = `${currentUser.id}/${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
         const contentType =
           preparedFile.type || (statusType === 'video' ? 'video/mp4' : 'image/jpeg');
-        const { error: upErr } = await supabase.storage
+
+        const uploadPromise = supabase.storage
           .from('status-media')
           .upload(storagePath, preparedFile, {
             cacheControl: '3600',
             contentType,
           });
+        const timeoutPromise = new Promise<{ error: Error }>((_, reject) =>
+          setTimeout(() => reject(new Error('Upload timed out. Check your internet speed and try a smaller video.')), 45000)
+        );
+        const { error: upErr } = await Promise.race([uploadPromise, timeoutPromise]);
         if (upErr) throw upErr;
       } else if (!textContent.trim()) {
         setErrorMsg('Enter status text.');
         setSubmitting(false);
+        setUploadProgressText(null);
         return;
       }
 
+      setUploadProgressText('Finalizing status...');
       const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-      const { data: inserted, error } = await supabase
+      const baseInsertPayload: Record<string, unknown> = {
+        user_id: currentUser.id,
+        status_type: statusType,
+        text_content: statusType === 'text' ? textContent.trim() : null,
+        background_color: statusType === 'text' ? bgColor : null,
+        storage_path: storagePath,
+        caption: statusType !== 'text' ? caption.trim() || null : null,
+        privacy,
+        expires_at: expiresAt,
+        ...(currentUser.department_id && currentUser.department_id !== 'default-cs'
+          ? { department_id: currentUser.department_id }
+          : {}),
+        programme_level: currentUser.programme_level || 'ND 2',
+      };
+
+      let insRes = await supabase
         .from('statuses')
-        .insert({
-          user_id: currentUser.id,
-          status_type: statusType,
-          text_content: statusType === 'text' ? textContent.trim() : null,
-          background_color: statusType === 'text' ? bgColor : null,
-          storage_path: storagePath,
-          caption: statusType !== 'text' ? caption.trim() || null : null,
-          privacy,
-          expires_at: expiresAt,
-        })
+        .insert(baseInsertPayload)
         .select('*')
         .single();
 
-      if (error || !inserted) throw error || new Error('Status creation failed.');
+      if (insRes.error && /department_id|programme_level/i.test(insRes.error.message)) {
+        const { department_id: _d, programme_level: _l, ...legacyPayload } = baseInsertPayload;
+        insRes = await supabase.from('statuses').insert(legacyPayload).select('*').single();
+      }
+
+      if (insRes.error || !insRes.data) throw insRes.error || new Error('Status creation failed.');
+      const inserted = insRes.data;
 
       if (privacy === 'selected' && selectedAudience.length > 0) {
         const { error: audErr } = await supabase.from('status_allowed_viewers').insert(
@@ -328,6 +393,8 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         profile: currentUser,
         views_count: 0,
         viewed_by_me: false,
+        likes_count: 0,
+        liked_by_me: false,
         signed_url: localPreviewUrl,
       };
       setStatuses((prev) => {
@@ -362,10 +429,14 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
       );
     } finally {
       setSubmitting(false);
+      setUploadProgressText(null);
     }
   };
 
   const openStatusViewer = async (st: StatusRecord) => {
+    setVideoMuted(false);
+    setVideoPaused(false);
+    setViewerNotice(null);
     setActiveViewer(st);
     if (st.user_id !== currentUser.id) {
       await supabase
@@ -391,14 +462,76 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
     }
   };
 
+  const handleToggleLikeStatus = async (st: StatusRecord) => {
+    const currentlyLiked = Boolean(st.liked_by_me);
+    const nextLikesCount = Math.max(0, (st.likes_count || 0) + (currentlyLiked ? -1 : 1));
+    setActiveViewer((prev) =>
+      prev && prev.id === st.id ? { ...prev, liked_by_me: !currentlyLiked, likes_count: nextLikesCount } : prev
+    );
+    setStatuses((prev) =>
+      prev.map((item) =>
+        item.id === st.id ? { ...item, liked_by_me: !currentlyLiked, likes_count: nextLikesCount } : item
+      )
+    );
+
+    if (currentlyLiked) {
+      await supabase
+        .from('status_reactions')
+        .delete()
+        .eq('status_id', st.id)
+        .eq('user_id', currentUser.id);
+    } else {
+      await supabase
+        .from('status_reactions')
+        .upsert(
+          { status_id: st.id, user_id: currentUser.id, reaction: '❤️' },
+          { onConflict: 'status_id,user_id' }
+        );
+    }
+  };
+
+  const handleShareStatus = async (st: StatusRecord) => {
+    const shareTitle = `${st.profile?.full_name || 'Student'} on ZACAST STUDENT CONNECT`;
+    const shareText =
+      st.status_type === 'text'
+        ? st.text_content || ''
+        : st.caption || `Check out this ${st.status_type} status on ZACAST STUDENT CONNECT!`;
+    const shareUrl = st.signed_url || window.location.origin;
+
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: shareTitle,
+          text: shareText,
+          url: shareUrl,
+        });
+        return;
+      } catch {
+        // Fallback to clipboard copy
+      }
+    }
+    try {
+      await navigator.clipboard?.writeText(`${shareText}\n${shareUrl}`.trim());
+      setViewerNotice('Status link & text copied to share!');
+      setTimeout(() => setViewerNotice(null), 2400);
+    } catch {
+      setViewerNotice('Could not copy status link.');
+    }
+  };
+
   const handleReactStatus = async (st: StatusRecord, emoji: string) => {
+    if (emoji === '❤️') {
+      await handleToggleLikeStatus(st);
+      return;
+    }
     await supabase
       .from('status_reactions')
       .upsert(
         { status_id: st.id, user_id: currentUser.id, reaction: emoji },
         { onConflict: 'status_id,user_id' }
       );
-    setErrorMsg(`Reacted ${emoji} to status`);
+    setViewerNotice(`Sent ${emoji}`);
+    setTimeout(() => setViewerNotice(null), 1800);
   };
 
   const handleMuteUser = async (userId: string) => {
@@ -902,6 +1035,18 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                 </div>
               )}
 
+              {submitting && uploadProgressText && (
+                <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-[#00843D]/30 p-3 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-bold text-[#007A33] dark:text-emerald-300">
+                    <span>{uploadProgressText}</span>
+                    <span className="animate-pulse">Fast Upload</span>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-emerald-200 dark:bg-emerald-900 overflow-hidden">
+                    <div className="h-full w-2/3 bg-[#00843D] rounded-full animate-pulse" />
+                  </div>
+                </div>
+              )}
+
               <button
                 type="submit"
                 disabled={submitting}
@@ -914,107 +1059,242 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Fullscreen Status Viewer */}
+      {/* True WhatsApp-Style Edge-to-Edge Fullscreen Status Viewer */}
       <AnimatePresence>
         {activeViewer && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: 0.18 }}
-            className="fixed inset-0 z-50 bg-black flex flex-col justify-between text-white"
+            transition={{ duration: 0.16 }}
+            className="fixed inset-0 z-50 bg-black text-white overflow-hidden select-none"
           >
-            <div className="p-4 flex items-center justify-between bg-gradient-to-b from-black/80 to-transparent">
-              <div className="flex items-center gap-3 min-w-0">
-                <Avatar
-                  src={activeViewer.profile?.avatar_url}
-                  name={activeViewer.profile?.full_name || 'Student'}
-                  size="sm"
-                />
-                <div className="min-w-0">
-                  <p className="text-sm font-bold truncate">{activeViewer.profile?.full_name || 'Student'}</p>
-                  <p className="text-[11px] text-white/70 truncate">
-                    {formatTimeShort(activeViewer.created_at)} ·{' '}
-                    {formatStatusExpiryRemaining(activeViewer.expires_at, nowMs)}
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                {activeViewer.user_id !== currentUser.id ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleMuteUser(activeViewer.user_id)}
-                    className="p-2 rounded-full hover:bg-white/10 text-xs flex items-center gap-1 cursor-pointer"
-                  >
-                    <VolumeX className="w-4 h-4" /> Mute
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteOwnStatus(activeViewer)}
-                    className="p-2 rounded-full hover:bg-white/10 text-red-400 cursor-pointer"
-                    aria-label="Delete status"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setActiveViewer(null)}
-                  className="p-2 rounded-full hover:bg-white/10 cursor-pointer"
-                  aria-label="Close viewer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex-1 flex items-center justify-center p-6">
+            {/* Fullscreen Media / Text Layer */}
+            <div
+              className="absolute inset-0 flex items-center justify-center bg-black"
+              onClick={() => {
+                if (activeViewer.status_type === 'video' && viewerVideoRef.current) {
+                  if (viewerVideoRef.current.paused) {
+                    void viewerVideoRef.current.play();
+                    setVideoPaused(false);
+                  } else {
+                    viewerVideoRef.current.pause();
+                    setVideoPaused(true);
+                  }
+                }
+              }}
+            >
               {activeViewer.status_type === 'text' ? (
                 <div
-                  style={{ backgroundColor: activeViewer.background_color || '#0B2348' }}
-                  className="w-full max-w-md min-h-[320px] rounded-3xl p-8 flex items-center justify-center text-center text-xl font-semibold"
+                  style={{ backgroundColor: activeViewer.background_color || '#00843D' }}
+                  className="w-full h-full flex items-center justify-center p-8 text-center text-2xl sm:text-3xl font-extrabold leading-relaxed tracking-tight"
                 >
-                  {activeViewer.text_content}
+                  <p className="max-w-xl break-words drop-shadow-sm">{activeViewer.text_content}</p>
                 </div>
               ) : activeViewer.status_type === 'image' && activeViewer.signed_url ? (
                 <img
                   src={activeViewer.signed_url}
                   alt={activeViewer.caption || 'Status'}
-                  className="max-h-[75vh] max-w-full rounded-2xl object-contain"
+                  className="w-full h-full object-contain"
                 />
               ) : activeViewer.status_type === 'video' && activeViewer.signed_url ? (
-                <video src={activeViewer.signed_url} controls autoPlay className="max-h-[75vh] max-w-full rounded-2xl" />
+                <>
+                  <video
+                    key={activeViewer.id}
+                    ref={(el) => {
+                      viewerVideoRef.current = el;
+                      if (el) {
+                        el.play().catch(() => {
+                          // If mobile browser blocks unmuted autoplay, automatically play muted
+                          el.muted = true;
+                          setVideoMuted(true);
+                          void el.play().catch(() => {});
+                        });
+                      }
+                    }}
+                    src={activeViewer.signed_url}
+                    autoPlay
+                    playsInline
+                    loop
+                    muted={videoMuted}
+                    className="w-full h-full object-contain"
+                  />
+                  {videoPaused && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/20">
+                      <div className="w-16 h-16 rounded-full bg-black/60 backdrop-blur-xs flex items-center justify-center">
+                        <Play className="w-8 h-8 text-white fill-white ml-1" />
+                      </div>
+                    </div>
+                  )}
+                </>
               ) : (
                 <p className="text-sm text-white/70">Media unavailable</p>
               )}
             </div>
 
-            <div className="p-4 bg-gradient-to-t from-black/85 to-transparent text-center space-y-3">
-              {activeViewer.caption && <p className="text-sm text-white/90">{activeViewer.caption}</p>}
-
-              {activeViewer.user_id === currentUser.id ? (
-                <div className="max-w-md mx-auto bg-white/10 rounded-xl p-3 text-left text-xs">
-                  <p className="font-semibold flex items-center gap-1.5 mb-2">
-                    <Eye className="w-3.5 h-3.5" /> Viewed by {viewersList.length}
-                  </p>
-                  <div className="max-h-28 overflow-y-auto space-y-1">
-                    {viewersList.map((v) => (
-                      <div key={v.viewer_id} className="flex justify-between text-white/80">
-                        <span>{v.profile?.full_name || 'Member'}</span>
-                        <span>{formatTimeShort(v.viewed_at)}</span>
-                      </div>
-                    ))}
+            {/* Top WhatsApp-style Progress + Header Overlay */}
+            <div className="absolute top-0 inset-x-0 z-20 pt-safe bg-gradient-to-b from-black/85 via-black/45 to-transparent">
+              <div className="px-3 pt-2">
+                <div className="w-full h-1 rounded-full bg-white/30 overflow-hidden">
+                  <div className="h-full w-full bg-white rounded-full" />
+                </div>
+              </div>
+              <div className="px-3 py-2.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setActiveViewer(null)}
+                    aria-label="Back"
+                    className="p-1.5 rounded-full hover:bg-white/15 cursor-pointer shrink-0"
+                  >
+                    <ArrowLeft className="w-5 h-5" />
+                  </button>
+                  <Avatar
+                    src={activeViewer.profile?.avatar_url}
+                    name={activeViewer.profile?.full_name || 'Student'}
+                    size="sm"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold truncate drop-shadow-xs">
+                      {activeViewer.profile?.full_name || 'Student'}
+                    </p>
+                    <p className="text-[11px] text-white/80 truncate">
+                      {formatTimeShort(activeViewer.created_at)} ·{' '}
+                      {formatStatusExpiryRemaining(activeViewer.expires_at, nowMs)}
+                    </p>
                   </div>
                 </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {activeViewer.status_type === 'video' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!viewerVideoRef.current) return;
+                          if (viewerVideoRef.current.paused) {
+                            void viewerVideoRef.current.play();
+                            setVideoPaused(false);
+                          } else {
+                            viewerVideoRef.current.pause();
+                            setVideoPaused(true);
+                          }
+                        }}
+                        aria-label={videoPaused ? 'Play video' : 'Pause video'}
+                        className="p-2 rounded-full hover:bg-white/15 cursor-pointer"
+                      >
+                        {videoPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setVideoMuted((m) => !m)}
+                        aria-label={videoMuted ? 'Unmute video' : 'Mute video'}
+                        className="p-2 rounded-full hover:bg-white/15 cursor-pointer"
+                      >
+                        {videoMuted ? <VolumeX className="w-4 h-4 text-amber-300" /> : <Volume2 className="w-4 h-4" />}
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleShareStatus(activeViewer)}
+                    aria-label="Share status"
+                    className="p-2 rounded-full hover:bg-white/15 cursor-pointer"
+                  >
+                    <Share2 className="w-4 h-4" />
+                  </button>
+                  {activeViewer.user_id !== currentUser.id ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleMuteUser(activeViewer.user_id)}
+                      className="px-2.5 py-1.5 rounded-full hover:bg-white/15 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <VolumeX className="w-4 h-4" /> Mute
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteOwnStatus(activeViewer)}
+                      className="p-2 rounded-full hover:bg-white/15 text-red-400 cursor-pointer"
+                      aria-label="Delete status"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Bottom Caption, Like, Share & Reactions Overlay */}
+            <div className="absolute bottom-0 inset-x-0 z-20 px-4 pb-6 pt-10 pb-safe bg-gradient-to-t from-black/90 via-black/55 to-transparent text-center space-y-3">
+              {viewerNotice && (
+                <div className="inline-block px-3.5 py-1 rounded-full bg-[#00843D] text-white text-xs font-bold shadow-md">
+                  {viewerNotice}
+                </div>
+              )}
+
+              {activeViewer.caption && (
+                <p className="text-sm sm:text-base font-medium text-white drop-shadow-sm max-w-xl mx-auto">
+                  {activeViewer.caption}
+                </p>
+              )}
+
+              {/* Primary Like & Share Action Row (Always available like WhatsApp) */}
+              <div className="flex items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => void handleToggleLikeStatus(activeViewer)}
+                  className={`min-h-[42px] px-4 rounded-full font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-all active:scale-95 ${
+                    activeViewer.liked_by_me
+                      ? 'bg-red-500 text-white shadow-lg'
+                      : 'bg-white/15 hover:bg-white/25 text-white backdrop-blur-xs'
+                  }`}
+                >
+                  <Heart className={`w-4 h-4 ${activeViewer.liked_by_me ? 'fill-white' : ''}`} />
+                  <span>{activeViewer.liked_by_me ? 'Liked' : 'Like'}</span>
+                  {(activeViewer.likes_count || 0) > 0 && (
+                    <span className="ml-0.5 tabular-nums">({activeViewer.likes_count})</span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleShareStatus(activeViewer)}
+                  className="min-h-[42px] px-4 rounded-full bg-white/15 hover:bg-white/25 text-white font-bold text-xs inline-flex items-center gap-1.5 backdrop-blur-xs cursor-pointer active:scale-95"
+                >
+                  <Share2 className="w-4 h-4" />
+                  <span>Share</span>
+                </button>
+              </div>
+
+              {activeViewer.user_id === currentUser.id ? (
+                <div className="max-w-md mx-auto bg-white/12 backdrop-blur-xs rounded-2xl p-3 text-left text-xs">
+                  <p className="font-semibold flex items-center justify-between gap-2 mb-2">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Eye className="w-3.5 h-3.5" /> Viewed by {viewersList.length}
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-red-300">
+                      <Heart className="w-3.5 h-3.5 fill-red-400 text-red-400" /> {activeViewer.likes_count || 0} likes
+                    </span>
+                  </p>
+                  {viewersList.length > 0 && (
+                    <div className="max-h-24 overflow-y-auto space-y-1">
+                      {viewersList.map((v) => (
+                        <div key={v.viewer_id} className="flex justify-between text-white/85">
+                          <span>{v.profile?.full_name || 'Member'}</span>
+                          <span>{formatTimeShort(v.viewed_at)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               ) : (
-                <div className="flex flex-wrap justify-center gap-2.5">
-                  {QUICK_REACTION_EMOJIS.map((em) => (
+                <div className="flex flex-wrap justify-center gap-2">
+                  {QUICK_REACTION_EMOJIS.filter((e) => e !== '❤️').map((em) => (
                     <button
                       key={em}
                       type="button"
                       onClick={() => void handleReactStatus(activeViewer, em)}
-                      className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 text-lg cursor-pointer"
+                      className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-lg cursor-pointer active:scale-110 transition-transform"
                     >
                       {em}
                     </button>
