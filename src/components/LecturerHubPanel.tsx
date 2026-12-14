@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { ND2_STUDENTS_ROSTER, formatDisplayAdmission } from '../data/nd2StudentsRoster';
-import { supabase } from '../lib/supabase';
+import { normalizeStrictProgrammeLevel, supabase } from '../lib/supabase';
 import { extractSupabaseErrorMessage } from '../lib/validation';
 import type { MainTab, Profile } from '../types/database';
 import { Avatar } from './Avatar';
@@ -36,6 +36,7 @@ export const LecturerHubPanel: React.FC<LecturerHubPanelProps> = ({
   onViewProfile,
   onProfileUpdated,
 }) => {
+  const myLevel = normalizeStrictProgrammeLevel(currentUser.programme_level);
   const [courses, setCourses] = useState<string[]>(currentUser.courses_taught || []);
   const [customCourse, setCustomCourse] = useState('');
   const [savingCourses, setSavingCourses] = useState(false);
@@ -117,7 +118,7 @@ export const LecturerHubPanel: React.FC<LecturerHubPanelProps> = ({
                 </div>
                 <p className="text-xs text-slate-300 dark:text-[#8696A0] mt-1">
                   {currentUser.staff_code ? `Staff Code: ${currentUser.staff_code} · ` : ''}
-                  Full Admin access to {currentUser.department || 'Computer Science'} ({currentUser.programme_level || 'ND 2'}) groups, documents, students, and class statuses
+                  Full Admin access to {currentUser.department || 'Computer Science'} ({myLevel}) groups, documents, students, and class statuses
                 </p>
               </div>
             </div>
@@ -182,9 +183,9 @@ export const LecturerHubPanel: React.FC<LecturerHubPanelProps> = ({
             className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 text-left hover:border-[#087A45] dark:hover:border-[#00A884] transition-colors cursor-pointer"
           >
             <ShieldCheck className="w-6 h-6 text-[#087A45] dark:text-[#00A884] mb-2" />
-            <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">Manage {currentUser.programme_level || 'ND 2'} Members</p>
+            <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">Manage {myLevel} Members</p>
             <p className="text-[11px] text-slate-500 dark:text-[#8696A0] mt-0.5">
-              Edit student profiles &amp; manage {currentUser.department || 'Department'} records
+              Edit student profiles &amp; manage {currentUser.department || 'Department'} ({myLevel}) records
             </p>
           </button>
 
@@ -194,12 +195,12 @@ export const LecturerHubPanel: React.FC<LecturerHubPanelProps> = ({
             className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 text-left hover:border-[#087A45] dark:hover:border-[#00A884] transition-colors cursor-pointer"
           >
             <GraduationCap className="w-6 h-6 text-[#087A45] dark:text-[#00A884] mb-2" />
-            <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">{currentUser.programme_level || 'ND 2'} Directory</p>
+            <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">{myLevel} Directory</p>
             <p className="text-[11px] text-slate-500 dark:text-[#8696A0] mt-0.5">
               {(!currentUser.department || currentUser.department === 'Computer Science') &&
-              currentUser.programme_level === 'ND 2'
+              myLevel === 'ND 2'
                 ? `Browse all ${ND2_STUDENTS_ROSTER.length} ND 2 Computer Science students`
-                : `Browse ${currentUser.department || 'Department'} (${currentUser.programme_level || 'ND 1'}) students`}
+                : `Browse ${currentUser.department || 'Department'} (${myLevel}) students`}
             </p>
           </button>
 

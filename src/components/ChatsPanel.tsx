@@ -1,7 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { MessageSquarePlus, Pin, Search, Send, Sparkles, UserPlus, Users, X, Archive } from 'lucide-react';
-import { formatTimeShort, getDefaultZacastLogoUrl, sendPendingStudentMessage, supabase } from '../lib/supabase';
+import {
+  formatTimeShort,
+  getDefaultZacastLogoUrl,
+  normalizeStrictProgrammeLevel,
+  sendPendingStudentMessage,
+  supabase,
+} from '../lib/supabase';
 import { formatMessagePreview } from '../lib/pollCodec';
 import { FormattedMessageText } from '../lib/textFormatter';
 import type { ConversationSummary, Profile } from '../types/database';
@@ -138,7 +144,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
     try {
       const res = await sendPendingStudentMessage({
         departmentId: currentUser.department_id,
-        programmeLevel: currentUser.programme_level || 'ND 2',
+        programmeLevel: normalizeStrictProgrammeLevel(currentUser.programme_level),
         targetName: pendingName.trim(),
         targetAdmissionNumber: pendingAdm.trim() || undefined,
         body: pendingBody.trim(),
@@ -519,7 +525,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
                               {u.admission_number?.startsWith('NOADM-') || u.admission_number?.startsWith('TEMP-')
                                 ? 'No Admission No.'
                                 : u.admission_number}{' '}
-                              · {u.programme_level || 'ND 2'}
+                              · {normalizeStrictProgrammeLevel(u.programme_level)}
                             </p>
                           </div>
                         </button>

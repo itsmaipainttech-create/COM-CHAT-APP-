@@ -17,7 +17,13 @@ import {
   ND2_STUDENTS_ROSTER,
   formatDisplayAdmission,
 } from '../data/nd2StudentsRoster';
-import { getDepartmentSelection, sendPendingStudentMessage, supabase } from '../lib/supabase';
+import {
+  getDepartmentSelection,
+  isSameDepartment,
+  normalizeStrictProgrammeLevel,
+  sendPendingStudentMessage,
+  supabase,
+} from '../lib/supabase';
 import type { AppRole, Profile, StudentRosterRow } from '../types/database';
 import { Avatar } from './Avatar';
 
@@ -60,17 +66,17 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
   const [pendingSending, setPendingSending] = useState(false);
   const [pendingNotice, setPendingNotice] = useState<string | null>(null);
 
-  const canSwitchLevel =
-    globalRole === 'super_admin' ||
-    Boolean(currentUser.is_lecturer && (currentUser.programme_level || '').toLowerCase().includes('all'));
+  const canSwitchLevel = globalRole === 'super_admin';
 
   const [adminLevelView, setAdminLevelView] = useState<'ND 1' | 'ND 2'>(() => {
     const saved = getDepartmentSelection()?.programmeLevel;
     if (saved === 'ND 1' || saved === 'ND 2') return saved;
-    return currentUser.programme_level === 'ND 1' ? 'ND 1' : 'ND 2';
+    return normalizeStrictProgrammeLevel(currentUser.programme_level);
   });
 
-  const activeLevel = canSwitchLevel ? adminLevelView : currentUser.programme_level || 'ND 2';
+  const activeLevel = canSwitchLevel
+    ? adminLevelView
+    : normalizeStrictProgrammeLevel(currentUser.programme_level);
 
   const includeCsNd2Roster = useMemo(() => {
     const isCsDept = !currentUser.department || currentUser.department === 'Computer Science';
@@ -120,18 +126,14 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
   }, []);
 
   const scopedDirectoryProfiles = useMemo(() => {
-    const myDeptName = (currentUser.department || 'Computer Science').toLowerCase();
     return allProfiles.filter((p) => {
-      if (globalRole !== 'super_admin') {
-        const sameDept =
-          currentUser.department_id && p.department_id
-            ? p.department_id === currentUser.department_id
-            : (p.department || 'Computer Science').toLowerCase() === myDeptName;
-        if (!sameDept) return false;
+      if (
+        globalRole !== 'super_admin' &&
+        !isSameDepartment(currentUser.department_id, currentUser.department, p.department_id, p.department)
+      ) {
+        return false;
       }
-      const pLevel = p.programme_level || 'ND 2';
-      if (p.is_lecturer && pLevel.toLowerCase().includes('all')) return true;
-      return pLevel === activeLevel;
+      return normalizeStrictProgrammeLevel(p.programme_level) === activeLevel;
     });
   }, [activeLevel, allProfiles, currentUser.department, currentUser.department_id, globalRole]);
 
@@ -213,7 +215,7 @@ export const DirectoryPanel: React.FC<DirectoryPanelProps> = ({
     try {
       const res = await sendPendingStudentMessage({
         departmentId: currentUser.department_id,
-        programmeLevel: currentUser.programme_level || 'ND 2',
+        programmeLevel: normalizeStrictProgrammeLevel(currentUser.programme_level),
         targetName: pendingTarget.name.trim(),
         targetAdmissionNumber: pendingTarget.admissionNumber.trim() || undefined,
         body: pendingBody.trim(),

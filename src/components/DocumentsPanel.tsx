@@ -19,11 +19,14 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  DEFAULT_CS_DEPARTMENT,
   formatFileSize,
   formatTimeShort,
   getAllowedDocumentExtensions,
   getLatestAppRelease,
   isAllowedDocumentFile,
+  isEntityVisibleToUser,
+  normalizeStrictProgrammeLevel,
   supabase,
   triggerRemotePush,
 } from '../lib/supabase';
@@ -35,17 +38,25 @@ import {
   signSingleStorageUrl,
   triggerFastDownloadLink,
 } from '../lib/mediaSpeed';
-import type { AppReleaseRecord, AppRole, DocumentCategory, DocumentRecord, Profile } from '../types/database';
+import type {
+  AppReleaseRecord,
+  AppRole,
+  DepartmentRecord,
+  DocumentCategory,
+  DocumentRecord,
+  Profile,
+} from '../types/database';
 
 interface DocumentsPanelProps {
   currentUser: Profile;
   globalRole: AppRole;
   isOnline: boolean;
+  departments?: DepartmentRecord[];
 }
 
 type FormatFilter = 'all' | 'pdf' | 'doc' | 'ppt' | 'xls' | 'image';
 
-const DOCS_CACHE_KEY = 'zacast_cache_documents_v1';
+const DOCS_CACHE_PREFIX = 'zacast_cache_documents_v2_';
 const CATS_CACHE_KEY = 'zacast_cache_doc_cats_v1';
 const APK_CACHE_KEY = 'zacast_cache_latest_apk_v1';
 
@@ -53,10 +64,15 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
   currentUser,
   globalRole,
   isOnline,
+  departments = [DEFAULT_CS_DEPARTMENT],
 }) => {
+  const isSuperAdmin = globalRole === 'super_admin';
+  const myStrictLevel = normalizeStrictProgrammeLevel(currentUser.programme_level);
+  const docsCacheKey = `${DOCS_CACHE_PREFIX}${currentUser.id}_${currentUser.department_id || 'cs'}_${myStrictLevel}`;
+
   const [documents, setDocuments] = useState<DocumentRecord[]>(() => {
     try {
-      const raw = localStorage.getItem(DOCS_CACHE_KEY);
+      const raw = localStorage.getItem(docsCacheKey);
       return raw ? (JSON.parse(raw) as DocumentRecord[]) : [];
     } catch {
       return [];
@@ -85,7 +101,10 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
   const [categoryId, setCategoryId] = useState('');
   const [isPinned, setIsPinned] = useState(false);
   const [isPublished, setIsPublished] = useState(true);
-  const [targetLevel, setTargetLevel] = useState<string>(currentUser.programme_level || 'ND 2');
+  const [targetDeptId, setTargetDeptId] = useState<string>(
+    currentUser.department_id && currentUser.department_id !== 'default-cs' ? currentUser.department_id : 'all'
+  );
+  const [targetLevel, setTargetLevel] = useState<string>(myStrictLevel);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<{ doc: DocumentRecord; url: string } | null>(null);
@@ -126,7 +145,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
       setLatestApk(apkRes);
 
       try {
-        localStorage.setItem(DOCS_CACHE_KEY, JSON.stringify(loadedDocs));
+        localStorage.setItem(docsCacheKey, JSON.stringify(loadedDocs));
         localStorage.setItem(CATS_CACHE_KEY, JSON.stringify(loadedCats));
         if (apkRes) localStorage.setItem(APK_CACHE_KEY, JSON.stringify(apkRes));
       } catch {
@@ -145,7 +164,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [docsCacheKey]);
 
   useEffect(() => {
     void loadDocuments();
@@ -221,6 +240,12 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
   };
 
   const openUploadModal = (docToEdit?: DocumentRecord) => {
+    const defaultDept =
+      currentUser.department_id && currentUser.department_id !== 'default-cs'
+        ? currentUser.department_id
+        : departments.find((d) => d.name === (currentUser.department || 'Computer Science'))?.id ||
+          departments[0]?.id ||
+          'all';
     if (docToEdit) {
       setEditingDoc(docToEdit);
       setTitle(docToEdit.title);
@@ -228,7 +253,12 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
       setCategoryId(docToEdit.category_id || '');
       setIsPinned(docToEdit.is_pinned);
       setIsPublished(docToEdit.is_published);
-      setTargetLevel(docToEdit.programme_level || currentUser.programme_level || 'ND 2');
+      setTargetDeptId(docToEdit.department_id || (isSuperAdmin ? 'all' : defaultDept));
+      setTargetLevel(
+        isSuperAdmin && docToEdit.programme_level === 'All'
+          ? 'All'
+          : normalizeStrictProgrammeLevel(docToEdit.programme_level || myStrictLevel)
+      );
       setSelectedFile(null);
     } else {
       setEditingDoc(null);
@@ -237,7 +267,8 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
       setCategoryId(categories[0]?.id || '');
       setIsPinned(false);
       setIsPublished(true);
-      setTargetLevel(currentUser.programme_level || 'ND 2');
+      setTargetDeptId(defaultDept);
+      setTargetLevel(myStrictLevel);
       setSelectedFile(null);
     }
     setUploadOpen(true);
@@ -263,6 +294,15 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
       return;
     }
 
+    const effectiveDeptId = isSuperAdmin
+      ? targetDeptId !== 'all' && targetDeptId !== 'default-cs'
+        ? targetDeptId
+        : null
+      : currentUser.department_id && currentUser.department_id !== 'default-cs'
+        ? currentUser.department_id
+        : null;
+    const effectiveLevel = isSuperAdmin ? targetLevel : myStrictLevel;
+
     setUploading(true);
     try {
       if (editingDoc) {
@@ -272,11 +312,12 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
           category_id: categoryId || null,
           is_pinned: isPinned,
           is_published: isPublished,
-          programme_level: targetLevel,
+          department_id: effectiveDeptId,
+          programme_level: effectiveLevel,
         };
         let upRes = await supabase.from('documents').update(updatePayload).eq('id', editingDoc.id);
-        if (upRes.error && /programme_level/i.test(upRes.error.message)) {
-          const { programme_level: _p, ...legacyUpdate } = updatePayload;
+        if (upRes.error && /department_id|programme_level/i.test(upRes.error.message)) {
+          const { department_id: _d, programme_level: _p, ...legacyUpdate } = updatePayload;
           upRes = await supabase.from('documents').update(legacyUpdate).eq('id', editingDoc.id);
         }
         if (upRes.error) throw upRes.error;
@@ -304,10 +345,8 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
           uploaded_by: currentUser.id,
           is_pinned: isPinned,
           is_published: isPublished,
-          ...(currentUser.department_id && currentUser.department_id !== 'default-cs'
-            ? { department_id: currentUser.department_id }
-            : {}),
-          programme_level: targetLevel,
+          department_id: effectiveDeptId,
+          programme_level: effectiveLevel,
         };
 
         let insRes = await supabase.from('documents').insert(insertPayload).select('id').single();
@@ -326,22 +365,33 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
           action: 'document_uploaded',
           target_type: 'document',
           target_id: inserted?.id || null,
-          details: { title: title.trim(), file: selectedFile.name },
+          details: { title: title.trim(), file: selectedFile.name, level: effectiveLevel },
         });
 
         if (isPublished) {
-          const { data: activeUsers } = await supabase
+          let pushQuery = supabase
             .from('profiles')
             .select('id')
             .eq('account_status', 'active');
-          const ids = (activeUsers || []).map((u) => u.id);
-          void triggerRemotePush({
-            recipientIds: ids,
-            title: 'New Department Document',
-            body: title.trim() || selectedFile.name,
-            url: '/?tab=documents',
-            notificationType: 'document',
-          });
+          if (effectiveDeptId) {
+            pushQuery = pushQuery.eq('department_id', effectiveDeptId);
+          } else if (!isSuperAdmin && currentUser.department) {
+            pushQuery = pushQuery.eq('department', currentUser.department);
+          }
+          if (effectiveLevel !== 'All') {
+            pushQuery = pushQuery.eq('programme_level', effectiveLevel);
+          }
+          const { data: activeUsers } = await pushQuery;
+          const ids = (activeUsers || []).map((u) => u.id).filter((id) => id !== currentUser.id);
+          if (ids.length > 0) {
+            void triggerRemotePush({
+              recipientIds: ids,
+              title: 'New Department Document',
+              body: title.trim() || selectedFile.name,
+              url: '/?tab=documents',
+              notificationType: 'document',
+            });
+          }
         }
       }
 
@@ -394,19 +444,10 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
 
   const filteredDocs = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const myLevel = currentUser.programme_level || 'ND 2';
     return documents.filter((d) => {
       if (!isAdmin && !d.is_published) return false;
-      if (globalRole !== 'super_admin') {
-        const deptOk = d.department_id
-          ? !currentUser.department_id || d.department_id === currentUser.department_id
-          : !currentUser.department || currentUser.department === 'Computer Science';
-        const docLevel = d.programme_level || 'ND 2';
-        const lvlOk =
-          docLevel === 'All' ||
-          myLevel.includes('All') ||
-          docLevel === myLevel;
-        if (!deptOk || !lvlOk) return false;
+      if (!isEntityVisibleToUser(currentUser, globalRole, d, { allowNullDeptBroadcast: true })) {
+        return false;
       }
       if (categoryFilter !== 'all' && d.category_id !== categoryFilter) return false;
 
@@ -424,7 +465,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
         d.original_file_name.toLowerCase().includes(q)
       );
     });
-  }, [documents, isAdmin, globalRole, currentUser.department_id, currentUser.programme_level, categoryFilter, formatFilter, search]);
+  }, [documents, isAdmin, currentUser, globalRole, categoryFilter, formatFilter, search]);
 
   const pinnedDocs = useMemo(() => filteredDocs.filter((d) => d.is_pinned), [filteredDocs]);
   const regularDocs = useMemo(() => filteredDocs.filter((d) => !d.is_pinned), [filteredDocs]);
@@ -831,6 +872,24 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                 />
               </div>
 
+              {isSuperAdmin && (
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Target Department</label>
+                  <select
+                    value={targetDeptId}
+                    onChange={(e) => setTargetDeptId(e.target.value)}
+                    className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+                  >
+                    <option value="all">All Departments (College-wide)</option>
+                    {departments.map((dept) => (
+                      <option key={dept.id} value={dept.id}>
+                        {dept.name} ({dept.code})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold mb-1">Category</label>
@@ -850,15 +909,21 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
 
                 <div>
                   <label className="block text-xs font-semibold mb-1">Target Level</label>
-                  <select
-                    value={targetLevel}
-                    onChange={(e) => setTargetLevel(e.target.value)}
-                    className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
-                  >
-                    <option value="ND 1">ND 1 Only</option>
-                    <option value="ND 2">ND 2 Only</option>
-                    <option value="All">All Levels (ND 1 &amp; ND 2)</option>
-                  </select>
+                  {isSuperAdmin ? (
+                    <select
+                      value={targetLevel}
+                      onChange={(e) => setTargetLevel(e.target.value)}
+                      className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+                    >
+                      <option value="ND 1">ND 1 Only</option>
+                      <option value="ND 2">ND 2 Only</option>
+                      <option value="All">All Levels (ND 1 &amp; ND 2)</option>
+                    </select>
+                  ) : (
+                    <div className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300 flex items-center">
+                      {currentUser.department || 'Department'} · {myStrictLevel} Only
+                    </div>
+                  )}
                 </div>
               </div>
 

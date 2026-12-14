@@ -202,20 +202,35 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     ? conversation.group?.name || conversation.title || 'Group Chat'
     : conversation.other_user?.full_name || 'Student';
 
+  const isGroupAdmin = useMemo(
+    () =>
+      Boolean(
+        isGroup &&
+          (conversation.group?.my_group_role === 'leader' ||
+            conversation.member_state?.member_role === 'owner' ||
+            conversation.member_state?.member_role === 'moderator')
+      ),
+    [isGroup, conversation.group?.my_group_role, conversation.member_state?.member_role]
+  );
+
   const canPost = useMemo(() => {
     if (!isGroup || !conversation.group?.is_announcement_group) return true;
     if (globalRole === 'super_admin' || globalRole === 'admin') return true;
-    return conversation.group?.my_group_role === 'leader';
-  }, [isGroup, conversation.group, globalRole]);
+    return isGroupAdmin;
+  }, [isGroup, conversation.group?.is_announcement_group, globalRole, isGroupAdmin]);
 
   const canPinOrModerate = useMemo(() => {
     if (globalRole === 'super_admin' || globalRole === 'admin') return true;
-    return isGroup && conversation.group?.my_group_role === 'leader';
-  }, [globalRole, isGroup, conversation.group]);
+    return isGroupAdmin;
+  }, [globalRole, isGroupAdmin]);
 
   const canAnnounceLecture = useMemo(
-    () => globalRole === 'super_admin' || globalRole === 'admin' || Boolean(currentUser.is_lecturer),
-    [globalRole, currentUser.is_lecturer]
+    () =>
+      globalRole === 'super_admin' ||
+      globalRole === 'admin' ||
+      Boolean(currentUser.is_lecturer) ||
+      Boolean(conversation.group?.is_announcement_group && isGroupAdmin),
+    [globalRole, currentUser.is_lecturer, conversation.group?.is_announcement_group, isGroupAdmin]
   );
 
   const refreshConvTimerRef = useRef<number | null>(null);
@@ -827,6 +842,14 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         (id) => id !== currentUser.id
       );
       if (mentionedIds.length > 0) {
+        const notifDeptId = isGroup
+          ? conversation.group?.department_id ?? null
+          : currentUser.department_id && currentUser.department_id !== 'default-cs'
+            ? currentUser.department_id
+            : null;
+        const notifLevel = isGroup
+          ? conversation.group?.programme_level || currentUser.programme_level || 'ND 2'
+          : currentUser.programme_level || 'ND 2';
         void supabase.from('notifications').insert(
           mentionedIds.map((rid) => ({
             recipient_id: rid,
@@ -836,6 +859,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             body: formatMessagePreview(trimmed).slice(0, 140),
             entity_type: 'conversation',
             entity_id: conversation.id,
+            department_id: notifDeptId,
+            programme_level: notifLevel,
           }))
         );
         void triggerRemotePush({

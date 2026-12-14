@@ -32,6 +32,9 @@ import {
   getDefaultZacastLogoUrl,
   getHighestRole,
   getRoleDisplayLabel,
+  isEntityVisibleToUser,
+  isProfileInUserScope,
+  normalizeStrictProgrammeLevel,
   resolveBrandLogoUrl,
   supabase,
 } from './lib/supabase';
@@ -164,26 +167,10 @@ export default function App() {
       ? 'ZACAST STUDENT CONNECT'
       : `${activeDepartment.name.toUpperCase()} CONNECT`;
 
-  // Strictly scoped profiles & notifications for current user's Department & ND Level
+  // Strictly scoped profiles for current user's Department & ND Level (no 'All'-lecturer bypass)
   const scopedProfiles = useMemo(() => {
     if (!profile) return allProfiles;
-    if (globalRole === 'super_admin') return allProfiles;
-    const myDeptId = profile.department_id;
-    const myDeptName = (profile.department || 'Computer Science').toLowerCase();
-    const myLevel = profile.programme_level || 'ND 2';
-    const isAllLevelLec = Boolean(profile.is_lecturer && myLevel.toLowerCase().includes('all'));
-
-    return allProfiles.filter((p) => {
-      if (p.id === profile.id) return true;
-      const sameDept = myDeptId && p.department_id
-        ? p.department_id === myDeptId
-        : (p.department || 'Computer Science').toLowerCase() === myDeptName;
-      if (!sameDept) return false;
-      if (isAllLevelLec) return true;
-      const peerLevel = p.programme_level || 'ND 2';
-      if (p.is_lecturer && peerLevel.toLowerCase().includes('all')) return true;
-      return peerLevel === myLevel;
-    });
+    return allProfiles.filter((p) => isProfileInUserScope(profile, p, globalRole));
   }, [allProfiles, globalRole, profile]);
 
   const syncAppLockFlag = useCallback((uid: string | null) => {
@@ -333,13 +320,18 @@ export default function App() {
     try {
       const { data } = await supabase
         .from('statuses')
-        .select('user_id')
+        .select('user_id, department_id, programme_level')
         .gt('expires_at', new Date().toISOString());
-      setActiveStatusUserIds(new Set((data || []).map((r) => r.user_id)));
+      const curProf = profileRef.current;
+      const filtered = (data || []).filter((row) => {
+        if (!curProf) return true;
+        return isEntityVisibleToUser(curProf, globalRole, row, { allowNullDeptBroadcast: false });
+      });
+      setActiveStatusUserIds(new Set(filtered.map((r) => r.user_id)));
     } catch {
       // Ignore
     }
-  }, []);
+  }, [globalRole]);
 
   const loadBlockedUsers = useCallback(async (uid: string) => {
     try {
@@ -430,6 +422,7 @@ export default function App() {
         { data: convRows },
         { data: allMembers },
         { data: groupRows },
+        { data: myGroupMemberships },
         { data: lastMsgs },
       ] = await Promise.all([
         supabase.from('conversations').select('*').in('id', convIds),
@@ -438,6 +431,7 @@ export default function App() {
           .select('conversation_id, user_id, profile:profiles!conversation_members_user_id_fkey(*)')
           .in('conversation_id', convIds),
         supabase.from('groups').select('*').in('conversation_id', convIds),
+        supabase.from('group_members').select('group_id, group_role').eq('user_id', uid),
         supabase
           .from('messages')
           .select('*, receipts:message_receipts(*)')
@@ -447,13 +441,15 @@ export default function App() {
       ]);
 
       const groupByConv = new Map((groupRows || []).map((g) => [g.conversation_id, g]));
+      const myGroupRoleMap = new Map(
+        (myGroupMemberships || []).map((gm) => [gm.group_id, gm.group_role as 'leader' | 'member'])
+      );
       const memByConv = new Map(memberships.map((m) => [m.conversation_id, m]));
       const nowIso = new Date().toISOString();
 
       const activeProfile = profileRef.current;
-      const myLevel = activeProfile?.programme_level || 'ND 2';
+      const myLevel = normalizeStrictProgrammeLevel(activeProfile?.programme_level);
       const myDeptId = activeProfile?.department_id;
-      const isAllLevelUser = Boolean(activeProfile?.is_lecturer && myLevel.toLowerCase().includes('all'));
 
       const summaries: ConversationSummary[] = (convRows || [])
         .map((c) => {
@@ -478,10 +474,21 @@ export default function App() {
               ).length;
 
           const grp = groupByConv.get(c.id);
+          const resolvedMyGroupRole: 'leader' | 'member' = grp
+            ? myGroupRoleMap.get(grp.id) ??
+              (myMem?.member_role === 'owner' || myMem?.member_role === 'moderator' ? 'leader' : 'member')
+            : 'member';
+
           return {
             ...c,
             other_user: otherProfile,
-            group: grp ? { ...grp, member_count: membersForConv.length } : null,
+            group: grp
+              ? {
+                  ...grp,
+                  member_count: membersForConv.length,
+                  my_group_role: resolvedMyGroupRole,
+                }
+              : null,
             last_message: latestMsg,
             member_state: myMem
               ? {
@@ -496,27 +503,26 @@ export default function App() {
           };
         })
         .filter((summary) => {
-          if (!activeProfile || globalRole === 'super_admin' || isAllLevelUser) return true;
+          if (!activeProfile || globalRole === 'super_admin') return true;
           if (summary.conversation_type === 'group' && summary.group) {
-            if (myDeptId && summary.group.department_id && summary.group.department_id !== myDeptId) {
-              return false;
-            }
-            const grpLevel = summary.group.programme_level || 'ND 2';
-            if (grpLevel !== 'All' && grpLevel !== myLevel) {
-              return false;
-            }
+            return isEntityVisibleToUser(activeProfile, globalRole, summary.group, {
+              allowNullDeptBroadcast: true,
+            });
           }
           if (summary.conversation_type === 'direct' && summary.other_user) {
-            if (myDeptId && summary.other_user.department_id && summary.other_user.department_id !== myDeptId) {
-              return false;
+            if (isProfileInUserScope(activeProfile, summary.other_user, globalRole)) {
+              return true;
             }
-            const peerLevel = summary.other_user.programme_level || 'ND 2';
-            if (
-              !(summary.other_user.is_lecturer && peerLevel.toLowerCase().includes('all')) &&
-              peerLevel !== myLevel
-            ) {
-              return false;
-            }
+            // Allow Super Admin-initiated direct support chats explicitly stamped to this student's dept + ND
+            const convDept = (summary as { department_id?: string | null }).department_id;
+            const convLevel = (summary as { programme_level?: string | null }).programme_level;
+            return Boolean(
+              convDept &&
+                myDeptId &&
+                convDept === myDeptId &&
+                convLevel &&
+                normalizeStrictProgrammeLevel(convLevel) === myLevel
+            );
           }
           return true;
         });
@@ -530,7 +536,7 @@ export default function App() {
     } finally {
       setLoadingChats(false);
     }
-  }, []);
+  }, [globalRole]);
 
   const loadNotifications = useCallback(async (uid: string) => {
     const { data } = await supabase
@@ -605,17 +611,19 @@ export default function App() {
               programme_level?: string | null;
             };
             const curProf = profileRef.current;
-            const matchesDept =
-              !rec?.department_id || !curProf?.department_id || rec.department_id === curProf.department_id;
-            const matchesLevel =
-              !rec?.programme_level ||
-              rec.programme_level === 'All' ||
-              !curProf?.programme_level ||
-              curProf.programme_level.includes('All') ||
-              rec.programme_level === curProf.programme_level ||
-              globalRole === 'super_admin';
-
-            if (!matchesDept || !matchesLevel) return;
+            if (curProf && globalRole !== 'super_admin') {
+              const allowCollegeBroadcast =
+                rec.entity_type === 'conversation' ||
+                rec.notification_type === 'document' ||
+                rec.notification_type === 'announcement';
+              const visible = isEntityVisibleToUser(
+                curProf,
+                globalRole,
+                { department_id: rec.department_id ?? null, programme_level: rec.programme_level ?? null },
+                { allowNullDeptBroadcast: allowCollegeBroadcast }
+              );
+              if (!visible) return;
+            }
 
             const isCurrentOpenConv =
               rec.entity_type === 'conversation' && rec.entity_id === selectedConvIdRef.current && !document.hidden;
@@ -700,6 +708,8 @@ export default function App() {
 
   const handleOpenDirectChatWithUser = async (target: Profile) => {
     if (!profile) return;
+    if (!isProfileInUserScope(profile, target, globalRole)) return;
+
     const existing = conversations.find(
       (c) => c.conversation_type === 'direct' && c.other_user?.id === target.id
     );
@@ -725,6 +735,7 @@ export default function App() {
     conversationId: string | null
   ) => {
     if (!profile) return;
+    if (!isProfileInUserScope(profile, targetUser, globalRole)) return;
     const { data, error } = await supabase
       .from('calls')
       .insert({
@@ -733,6 +744,10 @@ export default function App() {
         callee_id: targetUser.id,
         call_type: callType,
         call_status: 'ringing',
+        ...(profile.department_id && profile.department_id !== 'default-cs'
+          ? { department_id: profile.department_id }
+          : {}),
+        programme_level: normalizeStrictProgrammeLevel(profile.programme_level),
       })
       .select('id')
       .single();
@@ -779,15 +794,16 @@ export default function App() {
     if (!profile || globalRole === 'super_admin') return notifications;
     return notifications.filter((n) => {
       const rec = n as NotificationRecord & { department_id?: string | null; programme_level?: string | null };
-      const matchesDept =
-        !rec.department_id || !profile.department_id || rec.department_id === profile.department_id;
-      const myLevel = profile.programme_level || 'ND 2';
-      const matchesLevel =
-        !rec.programme_level ||
-        rec.programme_level === 'All' ||
-        myLevel.includes('All') ||
-        rec.programme_level === myLevel;
-      return matchesDept && matchesLevel;
+      const allowCollegeBroadcast =
+        rec.entity_type === 'conversation' ||
+        rec.notification_type === 'document' ||
+        rec.notification_type === 'announcement';
+      return isEntityVisibleToUser(
+        profile,
+        globalRole,
+        { department_id: rec.department_id ?? null, programme_level: rec.programme_level ?? null },
+        { allowNullDeptBroadcast: allowCollegeBroadcast }
+      );
     });
   }, [notifications, profile, globalRole]);
 
@@ -1229,6 +1245,7 @@ export default function App() {
                         currentUser={profile}
                         globalRole={globalRole}
                         allProfiles={scopedProfiles}
+                        departments={departments}
                         conversations={conversations}
                         activeStatusUserIds={activeStatusUserIds}
                         initialSelectedGroupId={selectedGroupId}
@@ -1243,6 +1260,7 @@ export default function App() {
                     ) : activeTab === 'status' ? (
                       <StatusPanel
                         currentUser={profile}
+                        globalRole={globalRole}
                         allProfiles={scopedProfiles}
                         onStatusesChanged={() => void loadActiveStatusUsers()}
                       />
@@ -1255,7 +1273,12 @@ export default function App() {
                         onStartCall={(peer, type, cid) => void handleStartCall(peer, type, cid)}
                       />
                     ) : activeTab === 'documents' ? (
-                      <DocumentsPanel currentUser={profile} globalRole={globalRole} isOnline={isOnline} />
+                      <DocumentsPanel
+                        currentUser={profile}
+                        globalRole={globalRole}
+                        isOnline={isOnline}
+                        departments={departments}
+                      />
                     ) : activeTab === 'directory' ? (
                       <DirectoryPanel
                         currentUser={profile}

@@ -29,6 +29,7 @@ import {
   getDepartmentSelection,
   nameToFallbackAuthEmail,
   normalizeAdmissionNumber,
+  normalizeStrictProgrammeLevel,
   resetLecturerPasswordByCode,
   resolveBrandLogoUrl,
   resolveLoginIdentity,
@@ -116,28 +117,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
   const [lecPassword, setLecPassword] = useState('');
   const [lecNewPassword, setLecNewPassword] = useState('');
 
-  // Load departments from Supabase & check lecturer share link
+  // Auto-open Lecturer Portal when opened via Super Admin share link (?portal=lecturer&name=...&code=...&dept=...&level=...)
   useEffect(() => {
     let active = true;
-    void fetchDepartments().then((list) => {
-      if (!active) return;
-      setDepartments(list);
-      setLoadingDepts(false);
-      const saved = getDepartmentSelection();
-      if (saved) {
-        const matched = list.find((d) => d.id === saved.departmentId || d.name === saved.departmentName);
-        if (matched) setSelectedDept(matched);
-      } else if (list.length > 0) {
-        setSelectedDept(list[0]);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  // Auto-open Lecturer Portal when opened via Super Admin share link (?portal=lecturer&name=...&code=...)
-  useEffect(() => {
+    let urlDeptParam: string | null = null;
+    let urlLevelParam: 'ND 1' | 'ND 2' | null = null;
     try {
       const params = new URLSearchParams(window.location.search);
       if (params.get('portal') === 'lecturer') {
@@ -145,12 +129,57 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
         setMode('lecturer');
         const qName = params.get('name');
         const qCode = params.get('code');
+        urlDeptParam = params.get('dept');
+        const qLevel = params.get('level');
         if (qName) setLecName(qName);
         if (qCode) setLecCode(qCode.toUpperCase());
+        if (qLevel === 'ND 1' || qLevel === 'ND 2') {
+          urlLevelParam = qLevel;
+          setProgrammeLevel(qLevel);
+        }
       }
     } catch {
       // Ignore URL parse errors
     }
+
+    void fetchDepartments().then((list) => {
+      if (!active) return;
+      setDepartments(list);
+      setLoadingDepts(false);
+      let resolvedDept: DepartmentRecord | undefined;
+      if (urlDeptParam) {
+        resolvedDept = list.find(
+          (d) =>
+            d.id === urlDeptParam ||
+            d.code.toLowerCase() === urlDeptParam!.toLowerCase() ||
+            d.name.toLowerCase() === urlDeptParam!.toLowerCase()
+        );
+      }
+      const saved = getDepartmentSelection();
+      if (!resolvedDept && saved) {
+        resolvedDept = list.find((d) => d.id === saved.departmentId || d.name === saved.departmentName);
+      }
+      if (!resolvedDept && list.length > 0) {
+        resolvedDept = list[0];
+      }
+      if (resolvedDept) {
+        setSelectedDept(resolvedDept);
+        if (urlDeptParam || urlLevelParam) {
+          const finalLvl = urlLevelParam || (saved?.programmeLevel === 'ND 1' ? 'ND 1' : 'ND 2');
+          setProgrammeLevel(finalLvl);
+          saveDepartmentSelection({
+            departmentId: resolvedDept.id,
+            departmentName: resolvedDept.name,
+            departmentCode: resolvedDept.code,
+            departmentLogoUrl: resolvedDept.logo_url,
+            programmeLevel: finalLvl,
+          });
+        }
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Live admission number auto-detection (ONLY for Computer Science ND 2)
@@ -258,11 +287,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           supabase.from('user_roles').select('role').eq('user_id', uid),
         ]);
         const isSuper = (userRoles || []).some((r) => r.role === 'super_admin');
-        const profLevel = userProf?.programme_level || 'ND 2';
+        const profLevel = normalizeStrictProgrammeLevel(userProf?.programme_level);
         const profDept = userProf?.department || 'Computer Science';
-        const isAllLevelLec = Boolean(userProf?.is_lecturer && profLevel.toLowerCase().includes('all'));
 
-        if (!isSuper && !isAllLevelLec && userProf) {
+        if (!isSuper && userProf) {
           const deptMatches =
             selectedDept.id !== 'default-cs' && userProf.department_id
               ? userProf.department_id === selectedDept.id
@@ -586,7 +614,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
       const resolvedCode = verified.staff_code || trimmedCode;
       const resolvedDeptId = verified.department_id || deptIdForRpc;
       const resolvedDeptName = verified.department_name || selectedDept.name;
-      const resolvedLevel = verified.programme_level || levelForRpc || 'ND 2';
+      const resolvedLevel = normalizeStrictProgrammeLevel(verified.programme_level || levelForRpc);
+      const matchedDept = departments.find(
+        (d) =>
+          (resolvedDeptId && d.id === resolvedDeptId) ||
+          d.name.toLowerCase() === resolvedDeptName.toLowerCase()
+      );
 
       if (verified.claimed && verified.auth_email) {
         const { data, error } = await supabase.auth.signInWithPassword({
@@ -603,6 +636,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
         }
         if (data.session) {
           await claimLecturerPortalInvite(resolvedName, resolvedCode, resolvedDeptId, resolvedLevel);
+          saveDepartmentSelection({
+            departmentId: matchedDept?.id || resolvedDeptId || selectedDept.id,
+            departmentName: matchedDept?.name || resolvedDeptName,
+            departmentCode: matchedDept?.code || selectedDept.code,
+            departmentLogoUrl: matchedDept?.logo_url ?? selectedDept.logo_url,
+            programmeLevel: resolvedLevel,
+          });
           onSignedIn();
         }
         return;
@@ -659,6 +699,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
         return;
       }
 
+      saveDepartmentSelection({
+        departmentId: matchedDept?.id || resolvedDeptId || selectedDept.id,
+        departmentName: matchedDept?.name || resolvedDeptName,
+        departmentCode: matchedDept?.code || selectedDept.code,
+        departmentLogoUrl: matchedDept?.logo_url ?? selectedDept.logo_url,
+        programmeLevel: resolvedLevel,
+      });
       onSignedIn();
     } catch (err) {
       setErrorMsg(extractSupabaseErrorMessage(err, 'Lecturer login failed.'));
@@ -1528,7 +1575,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
               <div className="rounded-xl bg-[#E6F4EC] dark:bg-[#005C4B]/30 border border-[#087A45]/25 dark:border-[#00A884]/30 p-3 flex items-start gap-2.5 text-xs text-[#0B2348] dark:text-[#E9EDEF]">
                 <ShieldCheck className="w-4 h-4 text-[#087A45] dark:text-[#00A884] shrink-0 mt-0.5" />
                 <p>
-                  Lecturers automatically receive <strong>Admin</strong> permissions, full access to all groups, department documents, courses, and student editing.
+                  Lecturers receive scoped <strong>Admin</strong> permissions exclusively for their assigned Department and ND level ({selectedDept.name} · {programmeLevel}).
                 </p>
               </div>
 

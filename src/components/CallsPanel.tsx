@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Phone, PhoneIncoming, PhoneMissed, PhoneOutgoing, Video, Users } from 'lucide-react';
-import { formatTimeShort, supabase } from '../lib/supabase';
+import { formatTimeShort, normalizeStrictProgrammeLevel, supabase } from '../lib/supabase';
 import { formatDisplayAdmission } from '../data/nd2StudentsRoster';
 import type { CallRecord, Profile } from '../types/database';
 import { Avatar } from './Avatar';
@@ -13,7 +13,7 @@ interface CallsPanelProps {
   onStartCall: (target: Profile, callType: 'voice' | 'video', conversationId: string | null) => void;
 }
 
-const CALLS_CACHE_PREFIX = 'zacast_cache_calls_v1_';
+const CALLS_CACHE_PREFIX = 'zacast_cache_calls_v2_';
 
 export const CallsPanel: React.FC<CallsPanelProps> = ({
   currentUser,
@@ -22,9 +22,12 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({
   onViewProfile,
   onStartCall,
 }) => {
+  const myStrictLevel = normalizeStrictProgrammeLevel(currentUser.programme_level);
+  const callsCacheKey = `${CALLS_CACHE_PREFIX}${currentUser.id}_${currentUser.department_id || 'cs'}_${myStrictLevel}`;
+
   const [calls, setCalls] = useState<CallRecord[]>(() => {
     try {
-      const raw = localStorage.getItem(`${CALLS_CACHE_PREFIX}${currentUser.id}`);
+      const raw = localStorage.getItem(callsCacheKey);
       return raw ? (JSON.parse(raw) as CallRecord[]) : [];
     } catch {
       return [];
@@ -48,7 +51,7 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({
       if (!error && data) {
         setCalls(data as CallRecord[]);
         try {
-          localStorage.setItem(`${CALLS_CACHE_PREFIX}${currentUser.id}`, JSON.stringify(data));
+          localStorage.setItem(callsCacheKey, JSON.stringify(data));
         } catch {
           // Ignore quota issues
         }
@@ -56,7 +59,7 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [currentUser.id]);
+  }, [callsCacheKey, currentUser.id]);
 
   useEffect(() => {
     void loadCalls();

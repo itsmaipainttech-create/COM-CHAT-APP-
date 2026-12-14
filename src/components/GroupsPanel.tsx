@@ -18,13 +18,22 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { getRoleDisplayLabel, supabase } from '../lib/supabase';
+import {
+  DEFAULT_CS_DEPARTMENT,
+  enrollScopeInGroup,
+  getRoleDisplayLabel,
+  isEntityVisibleToUser,
+  normalizeStrictProgrammeLevel,
+  setGroupAdminRole,
+  supabase,
+} from '../lib/supabase';
 import { formatDisplayAdmission } from '../data/nd2StudentsRoster';
 import { extractSupabaseErrorMessage, validateGroupForm } from '../lib/validation';
 import { compressImageForFastUpload } from '../lib/mediaSpeed';
 import type {
   AppRole,
   ConversationSummary,
+  DepartmentRecord,
   GroupInfo,
   GroupMemberRow,
   Profile,
@@ -35,6 +44,7 @@ interface GroupsPanelProps {
   currentUser: Profile;
   globalRole: AppRole;
   allProfiles: Profile[];
+  departments?: DepartmentRecord[];
   conversations: ConversationSummary[];
   initialSelectedGroupId?: string | null;
   activeStatusUserIds?: Set<string>;
@@ -51,12 +61,13 @@ interface JoinRequestRow {
   profile?: Profile;
 }
 
-const GROUPS_CACHE_PREFIX = 'zacast_cache_groups_v1_';
+const GROUPS_CACHE_PREFIX = 'zacast_cache_groups_v2_';
 
 export const GroupsPanel: React.FC<GroupsPanelProps> = ({
   currentUser,
   globalRole,
   allProfiles,
+  departments = [DEFAULT_CS_DEPARTMENT],
   conversations,
   initialSelectedGroupId,
   activeStatusUserIds,
@@ -64,9 +75,14 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
   onViewProfile,
   onRefresh,
 }) => {
+  const isSuperAdmin = globalRole === 'super_admin';
+  const isGlobalAdmin = globalRole === 'super_admin' || globalRole === 'admin';
+  const myStrictLevel = normalizeStrictProgrammeLevel(currentUser.programme_level);
+  const groupsCacheKey = `${GROUPS_CACHE_PREFIX}${currentUser.id}_${currentUser.department_id || 'cs'}_${myStrictLevel}`;
+
   const [groups, setGroups] = useState<GroupInfo[]>(() => {
     try {
-      const raw = localStorage.getItem(`${GROUPS_CACHE_PREFIX}${currentUser.id}`);
+      const raw = localStorage.getItem(groupsCacheKey);
       return raw ? (JSON.parse(raw) as GroupInfo[]) : [];
     } catch {
       return [];
@@ -85,15 +101,22 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
   const [newAnnouncementOnly, setNewAnnouncementOnly] = useState(false);
   const [newApprovalRequired, setNewApprovalRequired] = useState(false);
   const [newIsPrivate, setNewIsPrivate] = useState(false);
+  const [newGroupDeptId, setNewGroupDeptId] = useState<string>('all');
+  const [newGroupLevel, setNewGroupLevel] = useState<'ND 1' | 'ND 2' | 'All'>('All');
+  const [autoEnrollScope, setAutoEnrollScope] = useState(true);
+  const [selectedAdminIds, setSelectedAdminIds] = useState<string[]>([]);
+  const [adminPickerSearch, setAdminPickerSearch] = useState('');
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [syncingMembers, setSyncingMembers] = useState(false);
   const [addMemberId, setAddMemberId] = useState('');
+  const [addCandidateSearch, setAddCandidateSearch] = useState('');
+  const [addAsGroupAdmin, setAddAsGroupAdmin] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [newAvatarFile, setNewAvatarFile] = useState<File | null>(null);
   const [newAvatarPreview, setNewAvatarPreview] = useState<string | null>(null);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [joiningGroupId, setJoiningGroupId] = useState<string | null>(null);
-
-  const isGlobalAdmin = globalRole === 'super_admin' || globalRole === 'admin';
 
   const loadGroups = useCallback(async () => {
     setLoading(true);
@@ -121,22 +144,12 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
           ...g,
           my_group_role: roleMap.get(g.id) ?? null,
         }))
-        .filter((g) => {
-          if (globalRole === 'super_admin') return true;
-          const matchesDept = g.department_id
-            ? !currentUser.department_id || g.department_id === currentUser.department_id
-            : !currentUser.department || currentUser.department === 'Computer Science';
-          const myLevel = currentUser.programme_level || 'ND 2';
-          const grpLevel = g.programme_level || 'ND 2';
-          const matchesLevel =
-            grpLevel === 'All' ||
-            myLevel.includes('All') ||
-            grpLevel === myLevel;
-          return matchesDept && matchesLevel;
-        });
+        .filter((g) =>
+          isEntityVisibleToUser(currentUser, globalRole, g, { allowNullDeptBroadcast: true })
+        );
       setGroups(enriched);
       try {
-        localStorage.setItem(`${GROUPS_CACHE_PREFIX}${currentUser.id}`, JSON.stringify(enriched));
+        localStorage.setItem(groupsCacheKey, JSON.stringify(enriched));
       } catch {
         // Ignore quota errors
       }
@@ -152,7 +165,7 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [currentUser.id, initialSelectedGroupId]);
+  }, [currentUser, globalRole, groupsCacheKey, initialSelectedGroupId]);
 
   useEffect(() => {
     void loadGroups();
@@ -238,23 +251,39 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
       return;
     }
 
+    const effectiveDeptId = isSuperAdmin
+      ? newGroupDeptId !== 'all' && newGroupDeptId !== 'default-cs'
+        ? newGroupDeptId
+        : null
+      : currentUser.department_id && currentUser.department_id !== 'default-cs'
+        ? currentUser.department_id
+        : null;
+    const effectiveLevel: 'ND 1' | 'ND 2' | 'All' = isSuperAdmin ? newGroupLevel : myStrictLevel;
+
+    setCreatingGroup(true);
     try {
       let avatarUrl: string | null = null;
       if (newAvatarFile) {
         avatarUrl = await uploadGroupAvatar(newAvatarFile, 'new');
       }
 
-      const { data: conv, error: convErr } = await supabase
-        .from('conversations')
-        .insert({
-          conversation_type: 'group',
-          title: newName.trim(),
-          avatar_url: avatarUrl,
-          created_by: currentUser.id,
-        })
-        .select('id')
-        .single();
-      if (convErr || !conv) throw convErr || new Error('Failed to create conversation.');
+      const convPayload: Record<string, unknown> = {
+        conversation_type: 'group',
+        title: newName.trim(),
+        avatar_url: avatarUrl,
+        created_by: currentUser.id,
+        department_id: effectiveDeptId,
+        programme_level: effectiveLevel,
+      };
+      let convRes = await supabase.from('conversations').insert(convPayload).select('id').single();
+      if (convRes.error && /department_id|programme_level/i.test(convRes.error.message)) {
+        const { department_id: _d, programme_level: _l, ...legacyConv } = convPayload;
+        convRes = await supabase.from('conversations').insert(legacyConv).select('id').single();
+      }
+      if (convRes.error || !convRes.data) {
+        throw convRes.error || new Error('Failed to create conversation.');
+      }
+      const conv = convRes.data;
 
       const payload: Record<string, unknown> = {
         conversation_id: conv.id,
@@ -265,10 +294,8 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
         is_announcement_group: newAnnouncementOnly,
         join_approval_required: newApprovalRequired,
         is_private: newIsPrivate,
-        ...(currentUser.department_id && currentUser.department_id !== 'default-cs'
-          ? { department_id: currentUser.department_id }
-          : {}),
-        programme_level: currentUser.programme_level || 'ND 2',
+        department_id: effectiveDeptId,
+        programme_level: effectiveLevel,
       };
 
       let grpRes = await supabase.from('groups').insert(payload).select('*').single();
@@ -286,23 +313,71 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
       const grp = grpRes.data;
 
       await Promise.all([
-        supabase.from('group_members').insert({
-          group_id: grp.id,
-          user_id: currentUser.id,
-          group_role: 'leader',
-          added_by: currentUser.id,
-        }),
-        supabase.from('conversation_members').insert({
-          conversation_id: conv.id,
-          user_id: currentUser.id,
-          member_role: 'owner',
-        }),
+        supabase.from('group_members').upsert(
+          {
+            group_id: grp.id,
+            user_id: currentUser.id,
+            group_role: 'leader',
+            added_by: currentUser.id,
+          },
+          { onConflict: 'group_id,user_id' }
+        ),
+        supabase.from('conversation_members').upsert(
+          {
+            conversation_id: conv.id,
+            user_id: currentUser.id,
+            member_role: 'owner',
+          },
+          { onConflict: 'conversation_id,user_id' }
+        ),
       ]);
 
+      let scopeSummary = '';
+      if (isSuperAdmin && (autoEnrollScope || selectedAdminIds.length > 0)) {
+        const enrollRes = await enrollScopeInGroup({
+          groupId: grp.id,
+          departmentId: effectiveDeptId,
+          programmeLevel: effectiveLevel,
+          adminUserIds: selectedAdminIds,
+          autoAddMembers: autoEnrollScope,
+        });
+        if (enrollRes.ok) {
+          scopeSummary = ` · Enrolled ${enrollRes.enrolled_members ?? 0} member(s), ${enrollRes.assigned_admins ?? 0} Group Admin(s).`;
+        } else {
+          // Fallback client-side enrollment for assigned Group Admins before migration 006 is applied
+          const adminIds = Array.from(new Set(selectedAdminIds.filter((id) => id !== currentUser.id)));
+          if (adminIds.length > 0) {
+            await supabase.from('group_members').upsert(
+              adminIds.map((uid) => ({
+                group_id: grp.id,
+                user_id: uid,
+                group_role: 'leader',
+                added_by: currentUser.id,
+              })),
+              { onConflict: 'group_id,user_id' }
+            );
+            await supabase.from('conversation_members').upsert(
+              adminIds.map((uid) => ({
+                conversation_id: conv.id,
+                user_id: uid,
+                member_role: 'moderator',
+              })),
+              { onConflict: 'conversation_id,user_id' }
+            );
+          }
+          scopeSummary = adminIds.length > 0 ? ` · Assigned ${adminIds.length} Group Admin(s).` : '';
+        }
+      }
+
+      setFeedback(`Group "${newName.trim()}" created${scopeSummary}`);
       setCreateOpen(false);
       setNewName('');
       setNewDesc('');
       setNewIsPrivate(false);
+      setNewAnnouncementOnly(false);
+      setNewApprovalRequired(false);
+      setSelectedAdminIds([]);
+      setAdminPickerSearch('');
       if (newAvatarPreview) URL.revokeObjectURL(newAvatarPreview);
       setNewAvatarFile(null);
       setNewAvatarPreview(null);
@@ -310,6 +385,8 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
       await loadGroups();
     } catch (err) {
       setFeedback(extractSupabaseErrorMessage(err, 'Unable to create group.'));
+    } finally {
+      setCreatingGroup(false);
     }
   };
 
@@ -369,35 +446,105 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
 
   const handleAddMember = async () => {
     if (!selectedGroup || !addMemberId) return;
-    await supabase.from('group_members').upsert(
+    setFeedback(null);
+    const nextGroupRole = addAsGroupAdmin ? 'leader' : 'member';
+    const nextConvRole = addAsGroupAdmin ? 'moderator' : 'member';
+    const { error: memErr } = await supabase.from('group_members').upsert(
       {
         group_id: selectedGroup.id,
         user_id: addMemberId,
-        group_role: 'member',
+        group_role: nextGroupRole,
         added_by: currentUser.id,
       },
       { onConflict: 'group_id,user_id' }
     );
+    if (memErr) {
+      setFeedback(extractSupabaseErrorMessage(memErr, 'Unable to add user to group.'));
+      return;
+    }
     if (selectedGroup.conversation_id) {
       await supabase.from('conversation_members').upsert(
         {
           conversation_id: selectedGroup.conversation_id,
           user_id: addMemberId,
-          member_role: 'member',
+          member_role: nextConvRole,
         },
         { onConflict: 'conversation_id,user_id' }
       );
     }
+    if (addAsGroupAdmin) {
+      await setGroupAdminRole({
+        groupId: selectedGroup.id,
+        userId: addMemberId,
+        isAdmin: true,
+      });
+    }
     setAddMemberId('');
+    setAddAsGroupAdmin(false);
+    setFeedback(addAsGroupAdmin ? 'Added as Group Admin.' : 'Member added to group.');
     await loadGroupDetails(selectedGroup);
     onRefresh();
   };
 
   const handleToggleLeader = async (member: GroupMemberRow) => {
     if (!selectedGroup || !canManageSelected) return;
-    const nextRole = member.group_role === 'leader' ? 'member' : 'leader';
-    await supabase.from('group_members').update({ group_role: nextRole }).eq('id', member.id);
+    setFeedback(null);
+    const makeAdmin = member.group_role !== 'leader';
+    const rpcRes = await setGroupAdminRole({
+      groupId: selectedGroup.id,
+      userId: member.user_id,
+      isAdmin: makeAdmin,
+    });
+    if (!rpcRes.ok) {
+      const nextRole = makeAdmin ? 'leader' : 'member';
+      const { error } = await supabase
+        .from('group_members')
+        .update({ group_role: nextRole })
+        .eq('id', member.id);
+      if (error) {
+        setFeedback(extractSupabaseErrorMessage(error, 'Unable to update Group Admin role.'));
+        return;
+      }
+      if (selectedGroup.conversation_id) {
+        await supabase
+          .from('conversation_members')
+          .update({ member_role: makeAdmin ? 'moderator' : 'member' })
+          .eq('conversation_id', selectedGroup.conversation_id)
+          .eq('user_id', member.user_id);
+      }
+    }
+    setFeedback(
+      makeAdmin
+        ? `${member.profile?.full_name || 'Member'} is now a Group Admin.`
+        : `Removed Group Admin permission from ${member.profile?.full_name || 'member'}.`
+    );
     await loadGroupDetails(selectedGroup);
+    onRefresh();
+  };
+
+  const handleSyncScopeMembers = async (group: GroupInfo) => {
+    if (!isSuperAdmin) return;
+    setSyncingMembers(true);
+    setFeedback(null);
+    try {
+      const lvl = (group.programme_level || 'ND 2') as 'ND 1' | 'ND 2' | 'All';
+      const res = await enrollScopeInGroup({
+        groupId: group.id,
+        departmentId: group.department_id ?? null,
+        programmeLevel: lvl === 'All' || lvl === 'ND 1' || lvl === 'ND 2' ? lvl : 'ND 2',
+        adminUserIds: [],
+        autoAddMembers: true,
+      });
+      if (!res.ok) {
+        setFeedback(res.error || 'Run SQL migration 006 to sync all scope members in one tap.');
+        return;
+      }
+      setFeedback(`Synced ${res.enrolled_members ?? 0} member(s) into "${group.name}".`);
+      await loadGroupDetails(group);
+      onRefresh();
+    } finally {
+      setSyncingMembers(false);
+    }
   };
 
   const handleRemoveMember = async (member: GroupMemberRow) => {
@@ -468,6 +615,72 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
     g.name.toLowerCase().includes(search.trim().toLowerCase())
   );
 
+  const formatGroupScopeBadge = (g: GroupInfo) => {
+    const deptName = g.department_id
+      ? departments.find((d) => d.id === g.department_id)?.code || 'Dept'
+      : isSuperAdmin || g.programme_level === 'All'
+        ? 'All Depts'
+        : 'CS';
+    const lvlLabel = g.programme_level === 'All' ? 'ND 1 & ND 2' : normalizeStrictProgrammeLevel(g.programme_level);
+    return `${deptName} · ${lvlLabel}`;
+  };
+
+  const openCreateGroupModal = () => {
+    setFeedback(null);
+    if (isSuperAdmin) {
+      setNewGroupDeptId('all');
+      setNewGroupLevel('All');
+      setAutoEnrollScope(true);
+    } else {
+      setNewGroupDeptId(
+        currentUser.department_id && currentUser.department_id !== 'default-cs'
+          ? currentUser.department_id
+          : 'all'
+      );
+      setNewGroupLevel(myStrictLevel);
+      setAutoEnrollScope(false);
+    }
+    setSelectedAdminIds([]);
+    setAdminPickerSearch('');
+    setCreateOpen(true);
+  };
+
+  const createModalAdminCandidates = allProfiles.filter((p) => {
+    if (p.id === currentUser.id) return false;
+    if (isSuperAdmin) {
+      if (newGroupDeptId !== 'all' && newGroupDeptId !== 'default-cs') {
+        if (p.department_id && p.department_id !== newGroupDeptId) return false;
+      }
+      if (newGroupLevel !== 'All') {
+        if (normalizeStrictProgrammeLevel(p.programme_level) !== newGroupLevel) return false;
+      }
+    }
+    const q = adminPickerSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      p.full_name.toLowerCase().includes(q) ||
+      p.admission_number.toLowerCase().includes(q) ||
+      (p.department || '').toLowerCase().includes(q)
+    );
+  });
+
+  const scopedAddCandidates = selectedGroup
+    ? allProfiles
+        .filter((p) => !members.some((m) => m.user_id === p.id))
+        .filter((p) =>
+          isEntityVisibleToUser(p, 'user', selectedGroup, { allowNullDeptBroadcast: true })
+        )
+        .filter((p) => {
+          const q = addCandidateSearch.trim().toLowerCase();
+          if (!q) return true;
+          return (
+            p.full_name.toLowerCase().includes(q) ||
+            p.admission_number.toLowerCase().includes(q) ||
+            (p.department || '').toLowerCase().includes(q)
+          );
+        })
+    : [];
+
   return (
     <div className="flex flex-col lg:flex-row h-full w-full max-w-full overflow-hidden bg-white dark:bg-[#111B21]">
       {/* Left Group List */}
@@ -477,7 +690,9 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
             <div className="min-w-0">
               <h2 className="font-display text-lg font-extrabold text-[#007A33] dark:text-white">Groups</h2>
               <p className="text-xs text-slate-500">
-                {currentUser.department || 'Department'} · {currentUser.programme_level || 'ND 2'} class &amp; announcement groups
+                {isSuperAdmin
+                  ? 'All departments · ND 1, ND 2 & Combined broadcast groups'
+                  : `${currentUser.department || 'Department'} · ${myStrictLevel} class & announcement groups`}
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -492,7 +707,7 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
               {isGlobalAdmin && (
                 <button
                   type="button"
-                  onClick={() => setCreateOpen(true)}
+                  onClick={openCreateGroupModal}
                   className="min-h-[40px] px-3 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Plus className="w-4 h-4" />
@@ -580,7 +795,11 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                       </div>
                     </div>
                     <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                      {g.my_group_role === 'leader' || isGlobalAdmin ? `${roleText} · ` : ''}
+                      <span className="font-semibold text-[#087A45] dark:text-[#00A884]">
+                        {formatGroupScopeBadge(g)}
+                      </span>
+                      {' · '}
+                      {g.my_group_role === 'leader' ? 'Group Admin · ' : isGlobalAdmin ? `${roleText} · ` : ''}
                       {g.is_announcement_group ? 'Announcements only' : g.description || 'Department group'}
                     </p>
                   </div>
@@ -678,7 +897,7 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                 {selectedGroup.name}
               </h3>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                {members.length} members ·{' '}
+                {formatGroupScopeBadge(selectedGroup)} · {members.length} members ·{' '}
                 {selectedGroup.is_announcement_group ? 'Announcement Group' : 'Open Discussion'}
               </p>
               {selectedGroup.description && (
@@ -757,7 +976,7 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                         void loadGroups();
                       }}
                     />
-                    Announcement-only posting (leaders &amp; admins only)
+                    Announcement-only posting (Group Admins &amp; Dept Admins only)
                   </label>
                   <label className="flex items-center gap-2 cursor-pointer">
                     <input
@@ -773,34 +992,73 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                         void loadGroups();
                       }}
                     />
-                    Require leader/admin approval to join
+                    Require Group Admin approval to join
                   </label>
                 </div>
 
-                {/* Add Member */}
-                <div className="flex flex-col sm:flex-row gap-2 min-w-0">
-                  <select
-                    value={addMemberId}
-                    onChange={(e) => setAddMemberId(e.target.value)}
-                    className="flex-1 min-w-0 w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
-                  >
-                    <option value="">Select student to add...</option>
-                    {allProfiles
-                      .filter((p) => !members.some((m) => m.user_id === p.id))
-                      .map((p) => (
+                {isSuperAdmin && (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      disabled={syncingMembers}
+                      onClick={() => void handleSyncScopeMembers(selectedGroup)}
+                      className="w-full min-h-[38px] px-3 rounded-xl bg-[#E6F4EC] dark:bg-[#005C4B]/40 text-[#087A45] dark:text-[#25D366] text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-[#d1ebd9] cursor-pointer disabled:opacity-60"
+                    >
+                      <Users className="w-3.5 h-3.5" />
+                      {syncingMembers
+                        ? 'Syncing Members...'
+                        : `Sync All ${
+                            selectedGroup.programme_level === 'All'
+                              ? 'ND 1 & ND 2'
+                              : normalizeStrictProgrammeLevel(selectedGroup.programme_level)
+                          } Students & Lecturers`}
+                    </button>
+                  </div>
+                )}
+
+                {/* Add Member / Group Admin */}
+                <div className="space-y-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                  <p className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                    Add Member or Assign Group Admin
+                  </p>
+                  <input
+                    type="text"
+                    value={addCandidateSearch}
+                    onChange={(e) => setAddCandidateSearch(e.target.value)}
+                    placeholder="Filter students/lecturers by name or admission..."
+                    className="w-full min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+                  />
+                  <div className="flex flex-col sm:flex-row gap-2 min-w-0">
+                    <select
+                      value={addMemberId}
+                      onChange={(e) => setAddMemberId(e.target.value)}
+                      className="flex-1 min-w-0 w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+                    >
+                      <option value="">Select student or lecturer to add ({scopedAddCandidates.length})...</option>
+                      {scopedAddCandidates.map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.full_name} ({p.admission_number})
+                          {p.full_name} · {normalizeStrictProgrammeLevel(p.programme_level)}
+                          {p.is_lecturer ? ' (Lecturer)' : ''} ({formatDisplayAdmission(p.admission_number)})
                         </option>
                       ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={!addMemberId}
-                    onClick={() => void handleAddMember()}
-                    className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0B2348] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
-                  >
-                    <UserPlus className="w-3.5 h-3.5" /> Add
-                  </button>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!addMemberId}
+                      onClick={() => void handleAddMember()}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0B2348] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" /> {addAsGroupAdmin ? 'Add as Admin' : 'Add'}
+                    </button>
+                  </div>
+                  <label className="flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={addAsGroupAdmin}
+                      onChange={(e) => setAddAsGroupAdmin(e.target.checked)}
+                    />
+                    Make this person a Group Admin right away (can post announcements &amp; manage members)
+                  </label>
                 </div>
               </div>
             )}
@@ -864,8 +1122,9 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                         </p>
                         <p className="text-[11px] text-slate-500 font-mono truncate">
                           {formatDisplayAdmission(m.profile?.admission_number)} ·{' '}
+                          {normalizeStrictProgrammeLevel(m.profile?.programme_level)} ·{' '}
                           <span className={m.group_role === 'leader' ? 'text-[#087A45] font-semibold' : ''}>
-                            {m.group_role === 'leader' ? 'Group Leader' : 'Member'}
+                            {m.group_role === 'leader' ? 'Group Admin' : 'Member'}
                           </span>
                         </p>
                       </div>
@@ -875,9 +1134,9 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleToggleLeader(m)}
-                          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-medium hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                         >
-                          {m.group_role === 'leader' ? 'Revoke Leader' : 'Make Leader'}
+                          {m.group_role === 'leader' ? 'Remove Group Admin' : 'Make Group Admin'}
                         </button>
                         <button
                           type="button"
@@ -943,7 +1202,9 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
               className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto scroll-smooth-touch"
             >
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-[#0B2348] dark:text-white">Create Department Group</h3>
+              <h3 className="text-base font-bold text-[#0B2348] dark:text-white">
+                {isSuperAdmin ? 'Create Group / Combined Broadcast' : 'Create Department Group'}
+              </h3>
               <button type="button" onClick={() => setCreateOpen(false)} className="cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
@@ -971,6 +1232,56 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
               </div>
               <span className="text-[11px] text-slate-500">Group profile picture (optional)</span>
             </div>
+
+            {isSuperAdmin && (
+              <div className="rounded-xl bg-[#E6F4EC]/70 dark:bg-[#005C4B]/20 border border-emerald-200 dark:border-[#00A884]/30 p-3 space-y-2.5">
+                <p className="text-[11px] font-bold text-[#087A45] dark:text-[#00A884]">
+                  Target Department &amp; ND Scope (Super Admin)
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1">Department</label>
+                    <select
+                      value={newGroupDeptId}
+                      onChange={(e) => setNewGroupDeptId(e.target.value)}
+                      className="w-full min-h-[38px] px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+                    >
+                      <option value="all">All Departments (College-wide)</option>
+                      {departments.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name} ({d.code})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1">ND Level</label>
+                    <select
+                      value={newGroupLevel}
+                      onChange={(e) => {
+                        const v = e.target.value as 'ND 1' | 'ND 2' | 'All';
+                        setNewGroupLevel(v);
+                        if (v === 'All') setAutoEnrollScope(true);
+                      }}
+                      className="w-full min-h-[38px] px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+                    >
+                      <option value="All">ND 1 &amp; ND 2 Combined (All)</option>
+                      <option value="ND 1">ND 1 Only</option>
+                      <option value="ND 2">ND 2 Only</option>
+                    </select>
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoEnrollScope}
+                    onChange={(e) => setAutoEnrollScope(e.target.checked)}
+                  />
+                  <span>Auto-enroll all active ND 1 &amp; ND 2 students + lecturers in this scope</span>
+                </label>
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-semibold mb-1">Group Name *</label>
               <input
@@ -978,7 +1289,11 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                 required
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
-                placeholder="e.g. Computer Science ND2"
+                placeholder={
+                  isSuperAdmin && newGroupLevel === 'All'
+                    ? 'e.g. ZACAST General Announcements (ND 1 & ND 2)'
+                    : 'e.g. Computer Science ND 2'
+                }
                 className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
               />
             </div>
@@ -988,10 +1303,65 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                 rows={2}
                 value={newDesc}
                 onChange={(e) => setNewDesc(e.target.value)}
-                placeholder="Official class group for ND 2 Computer Science"
+                placeholder="Official announcements & class updates"
                 className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
               />
             </div>
+
+            {isSuperAdmin && (
+              <div className="space-y-2 border border-slate-200 dark:border-slate-800 rounded-xl p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-[#0B2348] dark:text-white">
+                    Assign Group Admins ({selectedAdminIds.length})
+                  </label>
+                  {selectedAdminIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedAdminIds([])}
+                      className="text-[11px] text-[#087A45] font-semibold cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  value={adminPickerSearch}
+                  onChange={(e) => setAdminPickerSearch(e.target.value)}
+                  placeholder="Search students or lecturers to make Group Admin..."
+                  className="w-full min-h-[34px] px-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+                />
+                <div className="max-h-32 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                  {createModalAdminCandidates.slice(0, 40).map((p) => {
+                    const checked = selectedAdminIds.includes(p.id);
+                    return (
+                      <label
+                        key={p.id}
+                        className="flex items-center justify-between gap-2 py-1.5 text-xs cursor-pointer"
+                      >
+                        <span className="truncate">
+                          {p.full_name}{' '}
+                          <span className="text-[10px] text-slate-500">
+                            ({normalizeStrictProgrammeLevel(p.programme_level)}
+                            {p.is_lecturer ? ' · Lecturer' : ''})
+                          </span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setSelectedAdminIds((prev) =>
+                              checked ? prev.filter((id) => id !== p.id) : [...prev, p.id]
+                            )
+                          }
+                        />
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <label className="flex items-center gap-2 text-xs cursor-pointer">
               <input
                 type="checkbox"
@@ -1006,7 +1376,7 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                 checked={newAnnouncementOnly}
                 onChange={(e) => setNewAnnouncementOnly(e.target.checked)}
               />
-              Announcement-only (only Group Leaders &amp; Admins can post)
+              Announcement-only (only Group Admins &amp; Admins can post)
             </label>
             <label className="flex items-center gap-2 text-xs cursor-pointer">
               <input
@@ -1026,9 +1396,10 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
               </button>
               <button
                 type="submit"
-                className="px-5 py-2.5 rounded-xl bg-[#087A45] text-white text-xs font-semibold cursor-pointer"
+                disabled={creatingGroup}
+                className="px-5 py-2.5 rounded-xl bg-[#087A45] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
               >
-                Create Group
+                {creatingGroup ? 'Creating...' : 'Create Group'}
               </button>
             </div>
               </motion.form>

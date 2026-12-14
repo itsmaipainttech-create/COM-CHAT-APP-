@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
-import type { AppRole, DepartmentRecord } from '../types/database';
+import type { AppRole, DepartmentRecord, Profile } from '../types/database';
 
 export const SUPABASE_URL =
   import.meta.env.VITE_SUPABASE_URL || 'https://oprqtnzmufyhibapolxr.supabase.co';
@@ -263,7 +263,12 @@ export async function superAdminDeleteUser(targetUserId: string): Promise<{
   return data;
 }
 
-export function buildLecturerShareLink(fullName: string, staffCode: string): string {
+export function buildLecturerShareLink(
+  fullName: string,
+  staffCode: string,
+  departmentId?: string | null,
+  programmeLevel?: string | null
+): string {
   const baseUrl =
     typeof window !== 'undefined'
       ? `${window.location.origin}${window.location.pathname}`
@@ -273,7 +278,111 @@ export function buildLecturerShareLink(fullName: string, staffCode: string): str
     name: fullName.trim(),
     code: staffCode.trim().toUpperCase(),
   });
+  if (departmentId && departmentId !== 'default-cs') {
+    params.set('dept', departmentId);
+  }
+  if (programmeLevel === 'ND 1' || programmeLevel === 'ND 2') {
+    params.set('level', programmeLevel);
+  }
   return `${baseUrl}?${params.toString()}`;
+}
+
+export function normalizeStrictProgrammeLevel(level?: string | null): 'ND 1' | 'ND 2' {
+  const clean = (level || '').trim().toUpperCase();
+  if (clean === 'ND 1' || clean === 'ND1') return 'ND 1';
+  return 'ND 2';
+}
+
+export function isSameDepartment(
+  aDeptId?: string | null,
+  aDeptName?: string | null,
+  bDeptId?: string | null,
+  bDeptName?: string | null
+): boolean {
+  const aValid = Boolean(aDeptId && aDeptId !== 'default-cs');
+  const bValid = Boolean(bDeptId && bDeptId !== 'default-cs');
+  if (aValid && bValid) {
+    return aDeptId === bDeptId;
+  }
+  const aName = (aDeptName || 'Computer Science').trim().toLowerCase();
+  const bName = (bDeptName || 'Computer Science').trim().toLowerCase();
+  return aName === bName;
+}
+
+export function isProfileInUserScope(
+  viewer: Pick<Profile, 'id' | 'department_id' | 'department' | 'programme_level'>,
+  peer: Pick<Profile, 'id' | 'department_id' | 'department' | 'programme_level'>,
+  globalRole: AppRole
+): boolean {
+  if (globalRole === 'super_admin' || peer.id === viewer.id) return true;
+  if (!isSameDepartment(viewer.department_id, viewer.department, peer.department_id, peer.department)) {
+    return false;
+  }
+  return normalizeStrictProgrammeLevel(viewer.programme_level) === normalizeStrictProgrammeLevel(peer.programme_level);
+}
+
+export function isEntityVisibleToUser(
+  viewer: Pick<Profile, 'department_id' | 'department' | 'programme_level'>,
+  globalRole: AppRole,
+  entity: { department_id?: string | null; programme_level?: string | null },
+  options?: { allowNullDeptBroadcast?: boolean }
+): boolean {
+  if (globalRole === 'super_admin') return true;
+  const viewerDeptId = viewer.department_id && viewer.department_id !== 'default-cs' ? viewer.department_id : null;
+  if (entity.department_id) {
+    if (viewerDeptId) {
+      if (entity.department_id !== viewerDeptId) return false;
+    } else if (viewer.department && viewer.department.toLowerCase() !== 'computer science') {
+      return false;
+    }
+  } else if (!options?.allowNullDeptBroadcast) {
+    if (viewer.department && viewer.department.toLowerCase() !== 'computer science') {
+      return false;
+    }
+  }
+
+  const rawLvl = (entity.programme_level || 'ND 2').trim();
+  if (rawLvl === 'All') return true;
+  return normalizeStrictProgrammeLevel(viewer.programme_level) === normalizeStrictProgrammeLevel(rawLvl);
+}
+
+export async function enrollScopeInGroup(params: {
+  groupId: string;
+  departmentId?: string | null;
+  programmeLevel: 'ND 1' | 'ND 2' | 'All';
+  adminUserIds?: string[];
+  autoAddMembers?: boolean;
+}): Promise<{ ok: boolean; enrolled_members?: number; assigned_admins?: number; error?: string }> {
+  const { data, error } = await supabase.rpc('enroll_scope_in_group', {
+    p_group_id: params.groupId,
+    p_department_id: params.departmentId && params.departmentId !== 'default-cs' ? params.departmentId : null,
+    p_programme_level: params.programmeLevel,
+    p_admin_user_ids: params.adminUserIds || [],
+    p_auto_add_members: params.autoAddMembers ?? true,
+  });
+  if (error) {
+    return {
+      ok: false,
+      error: error.message || 'Could not enroll group scope. Ensure SQL migration 006 is applied.',
+    };
+  }
+  return data;
+}
+
+export async function setGroupAdminRole(params: {
+  groupId: string;
+  userId: string;
+  isAdmin: boolean;
+}): Promise<{ ok: boolean; group_role?: 'leader' | 'member'; error?: string }> {
+  const { data, error } = await supabase.rpc('set_group_admin_role', {
+    p_group_id: params.groupId,
+    p_user_id: params.userId,
+    p_is_admin: params.isAdmin,
+  });
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+  return data;
 }
 
 export interface StoredDepartmentSelection {

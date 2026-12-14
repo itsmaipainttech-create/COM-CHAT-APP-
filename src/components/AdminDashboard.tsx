@@ -39,6 +39,9 @@ import {
   getDefaultZacastLogoUrl,
   getHighestRole,
   getRoleDisplayLabel,
+  isEntityVisibleToUser,
+  isProfileInUserScope,
+  normalizeStrictProgrammeLevel,
   resolveBrandLogoUrl,
   supabase,
   superAdminDeleteUser,
@@ -138,13 +141,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     isSuperAdmin ? 'all' : currentUser.department_id || 'all'
   );
   const [workspaceLevel, setWorkspaceLevel] = useState<'All' | 'ND 1' | 'ND 2'>(() =>
-    isSuperAdmin
-      ? 'All'
-      : currentUser.programme_level === 'ND 1'
-        ? 'ND 1'
-        : currentUser.programme_level === 'ND 2'
-          ? 'ND 2'
-          : 'All'
+    isSuperAdmin ? 'All' : normalizeStrictProgrammeLevel(currentUser.programme_level)
   );
 
   const [users, setUsers] = useState<UserWithRoles[]>([]);
@@ -177,12 +174,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [editDeptLogoUrl, setEditDeptLogoUrl] = useState<string | null>(null);
   const editDeptLogoInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Create Lecturer Invite state (Super Admin only)
+  // Create Lecturer Invite state (Super Admin only — strictly scoped to ND 1 or ND 2)
   const [newLecName, setNewLecName] = useState('');
   const [newLecCode, setNewLecCode] = useState(() => generateRandomStaffCode());
   const [newLecEmail, setNewLecEmail] = useState('');
   const [newLecDeptId, setNewLecDeptId] = useState<string>('default');
-  const [newLecLevel, setNewLecLevel] = useState<'ND 1' | 'ND 2' | 'All'>('ND 2');
+  const [newLecLevel, setNewLecLevel] = useState<'ND 1' | 'ND 2'>('ND 2');
+  const [lecturerLevelFilter, setLecturerLevelFilter] = useState<'All' | 'ND 1' | 'ND 2'>('All');
   const [newLecCourseInput, setNewLecCourseInput] = useState('');
   const [newLecCourses, setNewLecCourses] = useState<string[]>([]);
   const [creatingLecturer, setCreatingLecturer] = useState(false);
@@ -267,13 +265,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       roleMap.set(r.user_id, list);
     }
 
-    const combined: UserWithRoles[] = ((profileRows || []) as Profile[]).map((p) => ({
-      ...p,
-      roles: roleMap.get(p.id) || ['user'],
-    }));
+    const combined: UserWithRoles[] = ((profileRows || []) as Profile[])
+      .filter((p) => (isSuperAdmin ? true : isProfileInUserScope(currentUser, p, globalRole)))
+      .map((p) => ({
+        ...p,
+        roles: roleMap.get(p.id) || ['user'],
+      }));
+
+    const scopedReportRows = ((reportRows || []) as ReportRecord[]).filter((r) =>
+      isSuperAdmin
+        ? true
+        : isEntityVisibleToUser(currentUser, globalRole, r, { allowNullDeptBroadcast: false })
+    );
 
     setUsers(combined);
-    setReports((reportRows || []) as ReportRecord[]);
+    setReports(scopedReportRows);
     setAuditLogs((logs || []) as AuditLogRow[]);
     setRequireApproval(Boolean(settingRow?.setting_value?.require_admin_approval));
 
@@ -299,9 +305,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       pending: combined.filter((u) => u.account_status === 'pending').length,
       groups: activeGroupCount ?? 0,
       docs: docCount ?? 0,
-      openReports: (reportRows || []).filter((r) => r.report_status === 'open').length,
+      openReports: scopedReportRows.filter((r) => r.report_status === 'open').length,
     });
-  }, [isSuperAdmin]);
+  }, [currentUser, globalRole, isSuperAdmin]);
 
   useEffect(() => {
     void loadAdminData();
@@ -330,6 +336,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const scopedUsers = useMemo(() => {
     return users.filter((u) => {
+      if (!isSuperAdmin && !isProfileInUserScope(currentUser, u, globalRole)) {
+        return false;
+      }
       if (workspaceDeptId !== 'all') {
         const userDeptId = u.department_id;
         if (userDeptId && userDeptId !== workspaceDeptId) return false;
@@ -339,14 +348,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
       }
       if (workspaceLevel !== 'All') {
-        const lvl = (u.programme_level || 'ND 2').toLowerCase();
-        if (lvl !== workspaceLevel.toLowerCase() && !lvl.includes('all')) {
+        if (normalizeStrictProgrammeLevel(u.programme_level) !== workspaceLevel) {
           return false;
         }
       }
       return true;
     });
-  }, [activeWorkspaceDept, users, workspaceDeptId, workspaceLevel]);
+  }, [activeWorkspaceDept, currentUser, globalRole, isSuperAdmin, users, workspaceDeptId, workspaceLevel]);
 
   const showCsNd2RosterTab = useMemo(() => {
     const deptOk = workspaceDeptId === 'all' || activeWorkspaceDept?.name === 'Computer Science';
@@ -365,17 +373,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (workspaceDeptId !== 'all' && inv.department_id && inv.department_id !== workspaceDeptId) {
         return false;
       }
-      if (
-        workspaceLevel !== 'All' &&
-        inv.programme_level &&
-        inv.programme_level !== 'All' &&
-        inv.programme_level !== workspaceLevel
-      ) {
+      const invLvl = normalizeStrictProgrammeLevel(inv.programme_level);
+      if (workspaceLevel !== 'All' && invLvl !== workspaceLevel) {
+        return false;
+      }
+      if (lecturerLevelFilter !== 'All' && invLvl !== lecturerLevelFilter) {
         return false;
       }
       return true;
     });
-  }, [lecturerInvites, workspaceDeptId, workspaceLevel]);
+  }, [lecturerInvites, lecturerLevelFilter, workspaceDeptId, workspaceLevel]);
 
   const setAccountStatus = async (userId: string, status: AccountStatus) => {
     setErrorMsg(null);
@@ -644,9 +651,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const copyLecturerInviteMessage = async (inv: LecturerInvite) => {
-    const link = buildLecturerShareLink(inv.full_name, inv.staff_code);
+    const levelLabel = normalizeStrictProgrammeLevel(inv.programme_level);
+    const link = buildLecturerShareLink(inv.full_name, inv.staff_code, inv.department_id, levelLabel);
     const deptName = inv.department_id ? deptById.get(inv.department_id)?.name || 'Department' : 'Computer Science';
-    const levelLabel = inv.programme_level || 'ND 2';
     const shareText = `ZACAST STUDENT CONNECT — Lecturer Portal Access\nDepartment: ${deptName} (${levelLabel})\nName: ${inv.full_name}\nStaff Code: ${inv.staff_code}\nLogin Link: ${link}`;
     await navigator.clipboard?.writeText(shareText);
     setCopiedInviteId(inv.id);
@@ -655,9 +662,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const shareLecturerInvite = async (inv: LecturerInvite) => {
-    const link = buildLecturerShareLink(inv.full_name, inv.staff_code);
+    const levelLabel = normalizeStrictProgrammeLevel(inv.programme_level);
+    const link = buildLecturerShareLink(inv.full_name, inv.staff_code, inv.department_id, levelLabel);
     const deptName = inv.department_id ? deptById.get(inv.department_id)?.name || 'Department' : 'Computer Science';
-    const levelLabel = inv.programme_level || 'ND 2';
     const shareText = `ZACAST STUDENT CONNECT — Lecturer Portal Access\nDepartment: ${deptName} (${levelLabel})\nName: ${inv.full_name}\nStaff Code: ${inv.staff_code}\nLogin Link: ${link}`;
     if (navigator.share) {
       try {
@@ -714,7 +721,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setEditSerial(u.serial_number ? String(u.serial_number) : '');
     setEditPhone(u.phone_number || '');
     setEditDeptId(u.department_id || departments[0]?.id || '');
-    setEditLevel(u.programme_level || 'ND 2');
+    setEditLevel(normalizeStrictProgrammeLevel(u.programme_level));
     setEditAbout(u.about || '');
     setEditStatus(u.account_status);
     setEditVerified(Boolean(u.is_verified));
@@ -765,15 +772,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return;
     }
 
+    if (!isSuperAdmin && !isProfileInUserScope(currentUser, editingUser, globalRole)) {
+      setErrorMsg('You can only edit members within your own Department and ND level.');
+      return;
+    }
+
     setSavingEdit(true);
     try {
       const parsedSerial = editSerial.trim() ? Number.parseInt(editSerial.trim(), 10) : null;
-      const chosenDept = deptById.get(editDeptId);
+      const chosenDept = isSuperAdmin ? deptById.get(editDeptId) : undefined;
+      const effectiveEditLevel = isSuperAdmin
+        ? normalizeStrictProgrammeLevel(editLevel)
+        : normalizeStrictProgrammeLevel(currentUser.programme_level);
       const payload: Record<string, unknown> = {
         full_name: editFullName.trim(),
         admission_number: editAdmission.trim().toUpperCase(),
         phone_number: editPhone.trim(),
-        programme_level: editLevel,
+        programme_level: effectiveEditLevel,
         about: editAbout.trim(),
         account_status: editStatus,
         is_verified: editVerified,
@@ -1709,7 +1724,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <BookOpen className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> Create Lecturer Access Code
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-[#8696A0] mt-0.5">
-                  Each Lecturer code is scoped to its assigned Department and ND level (ND 1, ND 2, or All) so lecturers only enter their authorized portal.
+                  Every Lecturer belongs strictly to ONE Department and ONE ND level (ND 1 OR ND 2) so ND 1 and ND 2 lecturers stay separated.
                 </p>
               </div>
 
@@ -1732,12 +1747,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <label className="block text-xs font-semibold mb-1">ND Level *</label>
                   <select
                     value={newLecLevel}
-                    onChange={(e) => setNewLecLevel(e.target.value as 'ND 1' | 'ND 2' | 'All')}
+                    onChange={(e) => setNewLecLevel(e.target.value as 'ND 1' | 'ND 2')}
                     className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] text-xs sm:text-sm text-slate-900 dark:text-[#E9EDEF]"
                   >
-                    <option value="ND 1">ND 1</option>
-                    <option value="ND 2">ND 2</option>
-                    <option value="All">All Levels (ND 1 &amp; ND 2)</option>
+                    <option value="ND 1">ND 1 Lecturers</option>
+                    <option value="ND 2">ND 2 Lecturers</option>
                   </select>
                 </div>
               </div>
@@ -1845,9 +1859,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </form>
 
             <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-5 space-y-3">
-              <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">
-                Created Lecturer Access Codes ({scopedLecturerInvites.length})
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">
+                  Created Lecturer Access Codes ({scopedLecturerInvites.length})
+                </h3>
+                <div className="inline-flex rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] p-1">
+                  {(['All', 'ND 1', 'ND 2'] as const).map((lvl) => (
+                    <button
+                      key={lvl}
+                      type="button"
+                      onClick={() => setLecturerLevelFilter(lvl)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                        lecturerLevelFilter === lvl
+                          ? 'bg-[#00843D] text-white'
+                          : 'text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {lvl === 'All' ? 'All' : `${lvl} Lecturers`}
+                    </button>
+                  ))}
+                </div>
+              </div>
               {scopedLecturerInvites.length === 0 ? (
                 <p className="text-xs text-slate-500 dark:text-[#8696A0]">
                   No lecturer access codes match the current Department / ND workspace.
@@ -1857,7 +1889,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {scopedLecturerInvites.map((inv) => {
                     const invDeptName =
                       (inv.department_id && deptById.get(inv.department_id)?.name) || 'Computer Science';
-                    const invLevel = inv.programme_level || 'ND 2';
+                    const invLevel = normalizeStrictProgrammeLevel(inv.programme_level);
                     return (
                       <div
                         key={inv.id}
@@ -1930,7 +1962,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <Share2 className="w-3.5 h-3.5" /> Share to Lecturer
                           </button>
                           <a
-                            href={buildLecturerShareLink(inv.full_name, inv.staff_code)}
+                            href={buildLecturerShareLink(inv.full_name, inv.staff_code, inv.department_id, invLevel)}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="px-2.5 py-1.5 rounded-lg text-[11px] text-[#0B2348] dark:text-[#53BDEB] inline-flex items-center gap-1 hover:underline"
@@ -2432,15 +2464,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-semibold mb-1">Level</label>
-                <select
-                  value={editLevel}
-                  onChange={(e) => setEditLevel(e.target.value)}
-                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm"
-                >
-                  <option value="ND 2">ND 2</option>
-                  <option value="ND 1">ND 1</option>
-                  <option value="Staff / Lecturer">Staff / Lecturer</option>
-                </select>
+                {isSuperAdmin ? (
+                  <select
+                    value={editLevel}
+                    onChange={(e) => setEditLevel(e.target.value)}
+                    className="w-full min-h-[40px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-sm"
+                  >
+                    <option value="ND 2">ND 2</option>
+                    <option value="ND 1">ND 1</option>
+                  </select>
+                ) : (
+                  <div className="w-full min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-sm font-semibold text-slate-600 dark:text-slate-300 flex items-center">
+                    {normalizeStrictProgrammeLevel(currentUser.programme_level)}
+                  </div>
+                )}
               </div>
             </div>
 

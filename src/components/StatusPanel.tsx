@@ -20,7 +20,12 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { formatTimeShort, supabase } from '../lib/supabase';
+import {
+  formatTimeShort,
+  isEntityVisibleToUser,
+  normalizeStrictProgrammeLevel,
+  supabase,
+} from '../lib/supabase';
 import { extractSupabaseErrorMessage } from '../lib/validation';
 import {
   batchSignStorageUrls,
@@ -28,11 +33,12 @@ import {
   signSingleStorageUrl,
 } from '../lib/mediaSpeed';
 import { QUICK_REACTION_EMOJIS } from '../lib/emojiCatalog';
-import type { Profile, StatusPrivacy, StatusRecord } from '../types/database';
+import type { AppRole, Profile, StatusPrivacy, StatusRecord } from '../types/database';
 import { Avatar } from './Avatar';
 
 interface StatusPanelProps {
   currentUser: Profile;
+  globalRole?: AppRole;
   allProfiles: Profile[];
   onStatusesChanged?: (activeUserIds: string[]) => void;
 }
@@ -40,7 +46,7 @@ interface StatusPanelProps {
 const BG_SWATCHES = ['#00843D', '#005F2B', '#0B2348', '#7C2D12', '#4C1D95'];
 const MAX_STATUS_VIDEO_BYTES = 25 * 1024 * 1024;
 const MAX_STATUS_IMAGE_BYTES = 15 * 1024 * 1024;
-const STATUS_CACHE_PREFIX = 'zacast_cache_statuses_v1_';
+const STATUS_CACHE_PREFIX = 'zacast_cache_statuses_v2_';
 
 export function isStatusActive(status: Pick<StatusRecord, 'expires_at'>, nowMs = Date.now()): boolean {
   const expMs = new Date(status.expires_at).getTime();
@@ -64,12 +70,16 @@ function getPrivacyLabel(privacy: StatusPrivacy): string {
 
 export const StatusPanel: React.FC<StatusPanelProps> = ({
   currentUser,
+  globalRole = 'user',
   allProfiles,
   onStatusesChanged,
 }) => {
+  const myStrictLevel = normalizeStrictProgrammeLevel(currentUser.programme_level);
+  const statusCacheKey = `${STATUS_CACHE_PREFIX}${currentUser.id}_${currentUser.department_id || 'cs'}_${myStrictLevel}`;
+
   const [statuses, setStatuses] = useState<StatusRecord[]>(() => {
     try {
-      const raw = localStorage.getItem(`${STATUS_CACHE_PREFIX}${currentUser.id}`);
+      const raw = localStorage.getItem(statusCacheKey);
       if (!raw) return [];
       const parsed = JSON.parse(raw) as StatusRecord[];
       return parsed.filter((s) => isStatusActive(s));
@@ -173,18 +183,9 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
 
       const rows = ((statusRows || []) as StatusRecord[])
         .filter((r) => isStatusActive(r))
-        .filter((r) => {
-          const deptMatch = r.department_id
-            ? !currentUser.department_id || r.department_id === currentUser.department_id
-            : !currentUser.department || currentUser.department === 'Computer Science';
-          const myLvl = currentUser.programme_level || 'ND 2';
-          const rowLevel = r.programme_level || 'ND 2';
-          const levelMatch =
-            rowLevel === 'All' ||
-            myLvl.includes('All') ||
-            rowLevel === myLvl;
-          return deptMatch && levelMatch;
-        });
+        .filter((r) =>
+          isEntityVisibleToUser(currentUser, globalRole, r, { allowNullDeptBroadcast: false })
+        );
       const allIds = rows.map((r) => r.id);
       const ownIds = rows.filter((r) => r.user_id === currentUser.id).map((r) => r.id);
       const storagePaths = rows.map((r) => r.storage_path).filter((p): p is string => Boolean(p));
@@ -225,7 +226,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
       }));
       setStatuses(finalRows);
       try {
-        localStorage.setItem(`${STATUS_CACHE_PREFIX}${currentUser.id}`, JSON.stringify(finalRows));
+        localStorage.setItem(statusCacheKey, JSON.stringify(finalRows));
       } catch {
         // Ignore storage quota issues
       }
@@ -242,7 +243,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [currentUser.department_id, currentUser.id, currentUser.programme_level, onStatusesChanged, purgeOwnExpiredStatuses]);
+  }, [currentUser, globalRole, onStatusesChanged, purgeOwnExpiredStatuses, statusCacheKey]);
 
   useEffect(() => {
     void loadStatuses();
@@ -357,7 +358,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         ...(currentUser.department_id && currentUser.department_id !== 'default-cs'
           ? { department_id: currentUser.department_id }
           : {}),
-        programme_level: currentUser.programme_level || 'ND 2',
+        programme_level: myStrictLevel,
       };
 
       let insRes = await supabase

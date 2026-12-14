@@ -282,6 +282,8 @@ export interface NotificationRecord {
   body: string;
   entity_type: string | null;
   entity_id: string | null;
+  department_id?: string | null;
+  programme_level?: string | null;
   is_read: boolean;
   read_at: string | null;
   created_at: string;
@@ -294,6 +296,8 @@ export interface CallRecord {
   callee_id: string | null;
   call_type: CallType;
   call_status: CallStatus;
+  department_id?: string | null;
+  programme_level?: string | null;
   started_at: string | null;
   ended_at: string | null;
   created_at: string;
@@ -307,6 +311,8 @@ export interface ReportRecord {
   reported_user_id: string | null;
   message_id: string | null;
   group_id: string | null;
+  department_id?: string | null;
+  programme_level?: string | null;
   reason: string;
   details: string;
   report_status: 'open' | 'reviewing' | 'resolved' | 'dismissed';

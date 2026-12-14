@@ -12,8 +12,12 @@ import {
   getRoleDisplayLabel,
   isAllowedChatFile,
   isAllowedDocumentFile,
+  isEntityVisibleToUser,
+  isProfileInUserScope,
+  isSameDepartment,
   nameToFallbackAuthEmail,
   normalizeAdmissionNumber,
+  normalizeStrictProgrammeLevel,
   resolveBrandLogoUrl,
   saveDepartmentSelection,
   supabase,
@@ -847,5 +851,105 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       fireEvent.click(screen.getByRole('button', { name: /back to text chat/i }));
     });
   });
+
+  describe('Strict Department & ND Isolation + Super Admin Combined Groups', () => {
+    const csNd1Lecturer = {
+      id: 'lec-cs-nd1',
+      department_id: 'dept-cs',
+      department: 'Computer Science',
+      programme_level: 'ND 1',
+    };
+    const csNd2Lecturer = {
+      id: 'lec-cs-nd2',
+      department_id: 'dept-cs',
+      department: 'Computer Science',
+      programme_level: 'ND 2',
+    };
+    const csNd1Student = {
+      id: 'stu-cs-nd1',
+      department_id: 'dept-cs',
+      department: 'Computer Science',
+      programme_level: 'ND 1',
+    };
+    const csNd2Student = {
+      id: 'stu-cs-nd2',
+      department_id: 'dept-cs',
+      department: 'Computer Science',
+      programme_level: 'ND 2',
+    };
+    const sltNd1Student = {
+      id: 'stu-slt-nd1',
+      department_id: 'dept-slt',
+      department: 'Science Laboratory Technology',
+      programme_level: 'ND 1',
+    };
+
+    it('normalizes legacy All / Staff programme levels strictly to ND 1 or ND 2', () => {
+      expect(normalizeStrictProgrammeLevel('ND 1')).toBe('ND 1');
+      expect(normalizeStrictProgrammeLevel('nd1')).toBe('ND 1');
+      expect(normalizeStrictProgrammeLevel('ND 2')).toBe('ND 2');
+      expect(normalizeStrictProgrammeLevel('All')).toBe('ND 2');
+      expect(normalizeStrictProgrammeLevel('Lecturer · CS')).toBe('ND 2');
+      expect(normalizeStrictProgrammeLevel(null)).toBe('ND 2');
+    });
+
+    it('strictly separates profiles by Department and ND level including ND 1 vs ND 2 Lecturers', () => {
+      expect(isSameDepartment('dept-cs', 'Computer Science', 'dept-cs', 'Computer Science')).toBe(true);
+      expect(isSameDepartment('dept-cs', 'Computer Science', 'dept-slt', 'SLT')).toBe(false);
+
+      // ND 1 Lecturer sees ND 1 Student in CS, NOT ND 2 Student, NOT ND 2 Lecturer, NOT SLT ND 1
+      expect(isProfileInUserScope(csNd1Lecturer, csNd1Student, 'admin')).toBe(true);
+      expect(isProfileInUserScope(csNd1Lecturer, csNd2Student, 'admin')).toBe(false);
+      expect(isProfileInUserScope(csNd1Lecturer, csNd2Lecturer, 'admin')).toBe(false);
+      expect(isProfileInUserScope(csNd1Lecturer, sltNd1Student, 'admin')).toBe(false);
+
+      // Super Admin sees every department and ND level
+      expect(isProfileInUserScope(csNd1Lecturer, csNd2Student, 'super_admin')).toBe(true);
+      expect(isProfileInUserScope(csNd1Lecturer, sltNd1Student, 'super_admin')).toBe(true);
+    });
+
+    it('supports Super Admin combined ND 1 & ND 2 groups while isolating single-level entities & statuses', () => {
+      const combinedCsGroup = { department_id: 'dept-cs', programme_level: 'All' };
+      const combinedCollegeGroup = { department_id: null, programme_level: 'All' };
+      const nd1CsGroup = { department_id: 'dept-cs', programme_level: 'ND 1' };
+
+      // Combined CS group is visible to both CS ND 1 & CS ND 2, hidden from SLT ND 1
+      expect(isEntityVisibleToUser(csNd1Student, 'user', combinedCsGroup)).toBe(true);
+      expect(isEntityVisibleToUser(csNd2Student, 'user', combinedCsGroup)).toBe(true);
+      expect(isEntityVisibleToUser(sltNd1Student, 'user', combinedCsGroup)).toBe(false);
+
+      // College-wide Super Admin announcement group (department_id: null, programme_level: 'All')
+      expect(
+        isEntityVisibleToUser(csNd1Student, 'user', combinedCollegeGroup, { allowNullDeptBroadcast: true })
+      ).toBe(true);
+      expect(
+        isEntityVisibleToUser(sltNd1Student, 'user', combinedCollegeGroup, { allowNullDeptBroadcast: true })
+      ).toBe(true);
+
+      // Single-level ND 1 group is strictly hidden from ND 2
+      expect(isEntityVisibleToUser(csNd1Student, 'user', nd1CsGroup)).toBe(true);
+      expect(isEntityVisibleToUser(csNd2Student, 'user', nd1CsGroup)).toBe(false);
+
+      // Status without department_id stays isolated to CS only (not broadcast across departments)
+      const legacyNullDeptStatus = { department_id: null, programme_level: 'ND 1' };
+      expect(
+        isEntityVisibleToUser(csNd1Student, 'user', legacyNullDeptStatus, { allowNullDeptBroadcast: false })
+      ).toBe(true);
+      expect(
+        isEntityVisibleToUser(sltNd1Student, 'user', legacyNullDeptStatus, { allowNullDeptBroadcast: false })
+      ).toBe(false);
+    });
+
+    it('encodes department_id and ND level inside Lecturer share links', () => {
+      const link = buildLecturerShareLink('Mal. Bello Musa', 'LEC-409', 'dept-slt', 'ND 1');
+      const parsed = new URL(link);
+      expect(parsed.searchParams.get('portal')).toBe('lecturer');
+      expect(parsed.searchParams.get('name')).toBe('Mal. Bello Musa');
+      expect(parsed.searchParams.get('code')).toBe('LEC-409');
+      expect(parsed.searchParams.get('dept')).toBe('dept-slt');
+      expect(parsed.searchParams.get('level')).toBe('ND 1');
+    });
+  });
 });
+
 
