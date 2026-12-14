@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { motion } from 'motion/react';
 import { GraduationCap } from 'lucide-react';
+import { resolveBrandLogoUrl } from '../lib/supabase';
 
 interface SplashScreenProps {
   onComplete: () => void;
@@ -36,7 +37,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onComplete, logoUrl 
     return () => window.clearTimeout(timer);
   }, [onComplete]);
 
-  const resolvedLogo = logoUrl || `${import.meta.env.BASE_URL}zacast-logo.png`;
+  const resolvedLogo = resolveBrandLogoUrl(logoUrl);
 
   return (
     <motion.div

@@ -29,6 +29,7 @@ import {
   stopZacastSpeech,
   type AIVoicePreset,
 } from '../lib/aiVoiceClient';
+import { getDefaultZacastLogoUrl, resolveBrandLogoUrl } from '../lib/supabase';
 
 interface AIVoiceOverlayProps {
   history: AIChatMessage[];
@@ -161,10 +162,11 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
   onTurnComplete,
   onClose,
   brandTitle = 'ZACAST STUDENT CONNECT',
-  brandLogo = '/zacast-logo.png',
+  brandLogo,
   departmentName = 'Computer Science',
   programmeLevel = '',
 }) => {
+  const resolvedBrandLogo = resolveBrandLogoUrl(brandLogo);
   const [engineMode, setEngineMode] = useState<VoiceEngineMode>(() =>
     buildLiveWebSocketUrl(selectedVoice) ? 'live' : 'turn'
   );
@@ -663,8 +665,13 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
 
             <div className="w-10 h-10 rounded-full bg-white p-0.5 ring-2 ring-[#F2C91E]/85 shadow-sm shrink-0 flex items-center justify-center overflow-hidden">
               <img
-                src={brandLogo}
+                src={resolvedBrandLogo}
                 alt={brandTitle}
+                onError={(e) => {
+                  if (e.currentTarget.dataset.fallbackApplied === '1') return;
+                  e.currentTarget.dataset.fallbackApplied = '1';
+                  e.currentTarget.src = getDefaultZacastLogoUrl();
+                }}
                 className="w-full h-full object-contain rounded-full"
               />
             </div>

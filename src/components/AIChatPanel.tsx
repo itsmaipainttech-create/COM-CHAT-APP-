@@ -29,7 +29,7 @@ import {
 } from '../lib/aiVoiceClient';
 import { AIVoiceOverlay } from './AIVoiceOverlay';
 import { FormattedMessageText } from '../lib/textFormatter';
-import { formatTimeShort } from '../lib/supabase';
+import { formatTimeShort, getDefaultZacastLogoUrl, resolveBrandLogoUrl } from '../lib/supabase';
 import type { Profile } from '../types/database';
 
 interface AIChatPanelProps {
@@ -62,9 +62,10 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   onConsumePrefill,
   onBack,
   brandTitle = 'ZACAST STUDENT CONNECT',
-  brandLogo = '/zacast-logo.png',
+  brandLogo,
   departmentName = 'Computer Science',
 }) => {
+  const resolvedBrandLogo = resolveBrandLogoUrl(brandLogo);
   const programmeLevel = currentUser.programme_level || 'ND 2';
   const starterPrompts: Array<{
     label: string;
@@ -264,7 +265,16 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
           )}
           <div className="relative w-9 h-9 rounded-full zacast-ai-ring p-[2.5px] shrink-0 shadow-xs">
             <div className="w-full h-full rounded-full bg-white flex items-center justify-center overflow-hidden">
-              <img src={brandLogo} alt="ZACAST AI" className="w-full h-full object-contain" />
+              <img
+                src={resolvedBrandLogo}
+                alt="ZACAST AI"
+                onError={(e) => {
+                  if (e.currentTarget.dataset.fallbackApplied === '1') return;
+                  e.currentTarget.dataset.fallbackApplied = '1';
+                  e.currentTarget.src = getDefaultZacastLogoUrl();
+                }}
+                className="w-full h-full object-contain"
+              />
             </div>
           </div>
           <div className="min-w-0">
@@ -550,7 +560,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
           onTurnComplete={handleVoiceTurnComplete}
           onClose={() => setVoiceOpen(false)}
           brandTitle={brandTitle}
-          brandLogo={brandLogo}
+          brandLogo={resolvedBrandLogo}
           departmentName={departmentName}
           programmeLevel={programmeLevel}
         />

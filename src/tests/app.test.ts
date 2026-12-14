@@ -6,6 +6,7 @@ import {
   admissionToAuthEmail,
   buildLecturerShareLink,
   clearDepartmentSelection,
+  getDefaultZacastLogoUrl,
   getDepartmentSelection,
   getHighestRole,
   getRoleDisplayLabel,
@@ -13,6 +14,7 @@ import {
   isAllowedDocumentFile,
   nameToFallbackAuthEmail,
   normalizeAdmissionNumber,
+  resolveBrandLogoUrl,
   saveDepartmentSelection,
   validateRegistrationFields,
 } from '../lib/supabase';
@@ -692,6 +694,17 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       expect(getDepartmentSelection()?.programmeLevel).toBe('ND 1');
       clearDepartmentSelection();
       expect(getDepartmentSelection()).toBeNull();
+    });
+
+    it('resolves legacy, empty, and subpath department logo URLs safely', () => {
+      const expectedFallback = getDefaultZacastLogoUrl();
+      expect(resolveBrandLogoUrl(null)).toBe(expectedFallback);
+      expect(resolveBrandLogoUrl('/cs-logo.png')).toBe(expectedFallback);
+      expect(resolveBrandLogoUrl('/zacast-logo.png')).toBe(expectedFallback);
+      expect(resolveBrandLogoUrl('/assets/aistudio/missing.jpg')).toBe(expectedFallback);
+      expect(resolveBrandLogoUrl('https://cdn.example.com/dept-logo.png')).toBe(
+        'https://cdn.example.com/dept-logo.png'
+      );
     });
   });
 });

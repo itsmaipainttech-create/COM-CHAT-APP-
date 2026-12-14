@@ -286,6 +286,34 @@ export interface StoredDepartmentSelection {
 
 const DEPT_SELECTION_KEY = 'zacast-selected-department-level-v1';
 
+export function getDefaultZacastLogoUrl(): string {
+  const base = import.meta.env.BASE_URL || '/';
+  return `${base.endsWith('/') ? base : `${base}/`}zacast-logo.png`;
+}
+
+export function resolveBrandLogoUrl(logoUrl?: string | null): string {
+  const fallback = getDefaultZacastLogoUrl();
+  const trimmed = (logoUrl || '').trim();
+  if (!trimmed) return fallback;
+  if (
+    trimmed === '/zacast-logo.png' ||
+    trimmed === 'zacast-logo.png' ||
+    trimmed === '/cs-logo.png' ||
+    trimmed === 'cs-logo.png' ||
+    trimmed.startsWith('/assets/')
+  ) {
+    return fallback;
+  }
+  if (/^(https?:|data:|blob:)/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('/')) {
+    const base = import.meta.env.BASE_URL || '/';
+    return `${base.endsWith('/') ? base : `${base}/`}${trimmed.slice(1)}`;
+  }
+  return trimmed;
+}
+
 export const DEFAULT_CS_DEPARTMENT: DepartmentRecord = {
   id: 'default-cs',
   name: 'Computer Science',

@@ -29,8 +29,10 @@ import {
   clearDepartmentSelection,
   DEFAULT_CS_DEPARTMENT,
   fetchDepartments,
+  getDefaultZacastLogoUrl,
   getHighestRole,
   getRoleDisplayLabel,
+  resolveBrandLogoUrl,
   supabase,
 } from './lib/supabase';
 import { getAppLockConfig, isAppLockEnabled } from './lib/appLock';
@@ -156,7 +158,7 @@ export default function App() {
     return matched || DEFAULT_CS_DEPARTMENT;
   }, [departments, profile]);
 
-  const activeBrandLogo = activeDepartment.logo_url || `${import.meta.env.BASE_URL}zacast-logo.png`;
+  const activeBrandLogo = resolveBrandLogoUrl(activeDepartment.logo_url);
   const activeBrandTitle =
     activeDepartment.name === 'Computer Science'
       ? 'ZACAST STUDENT CONNECT'
@@ -898,22 +900,31 @@ export default function App() {
             </div>
           )}
 
-          {/* Top App Bar (Clean non-clipping header matching official ZACAST green branding) */}
+          {/* Top App Bar (Clean non-clipping, non-overlapping header matching official ZACAST green branding) */}
           <header
             className={`${
               hideMobileChrome ? 'hidden lg:flex' : 'flex'
-            } items-center justify-between gap-2 px-3 sm:px-4 h-14 w-full max-w-full bg-gradient-to-r from-[#007A33] to-[#00843D] dark:from-[#202C33] dark:to-[#202C33] text-white dark:text-[#E9EDEF] shrink-0 border-b border-white/15 dark:border-[#222D34]`}
+            } items-center justify-between gap-1.5 sm:gap-2 px-2.5 sm:px-4 min-h-14 py-1.5 w-full max-w-full bg-gradient-to-r from-[#007A33] to-[#00843D] dark:from-[#202C33] dark:to-[#202C33] text-white dark:text-[#E9EDEF] shrink-0 border-b border-white/15 dark:border-[#222D34]`}
           >
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <div className="w-8 h-8 rounded-lg bg-white p-0.5 flex items-center justify-center shrink-0 shadow-2xs">
-                <img src={activeBrandLogo} alt="Department Logo" className="w-full h-full object-contain" />
+            <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
+              <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-white p-0.5 flex items-center justify-center shrink-0 shadow-2xs overflow-hidden">
+                <img
+                  src={activeBrandLogo}
+                  alt="Department Logo"
+                  onError={(e) => {
+                    if (e.currentTarget.dataset.fallbackApplied === '1') return;
+                    e.currentTarget.dataset.fallbackApplied = '1';
+                    e.currentTarget.src = getDefaultZacastLogoUrl();
+                  }}
+                  className="w-full h-full object-contain"
+                />
               </div>
-              <div className="min-w-0 flex-1">
-                <span className="font-display text-[13.5px] sm:text-base font-black tracking-tight leading-tight block whitespace-nowrap">
+              <div className="min-w-0 flex-1 overflow-hidden">
+                <h1 className="font-display text-[12px] sm:text-[15px] md:text-base font-extrabold tracking-tight leading-[1.12] text-white break-words">
                   {activeBrandTitle}
-                </span>
+                </h1>
                 {profile && (
-                  <span className="text-[10px] font-medium text-emerald-100/90 leading-none block truncate">
+                  <span className="text-[10px] font-medium text-emerald-100/95 leading-tight block truncate mt-0.5">
                     {activeDepartment.name} · {profile.programme_level || 'ND 2'}
                   </span>
                 )}
@@ -933,11 +944,11 @@ export default function App() {
                 }}
                 aria-label="Students Directory"
                 title="Students Directory"
-                className={`min-h-[34px] px-2 sm:px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                className={`w-8 h-8 sm:w-auto sm:min-h-[34px] sm:px-2.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
                   activeTab === 'directory' ? 'bg-[#EAB308] text-[#052E16]' : 'bg-white/12 hover:bg-white/20 text-white'
                 }`}
               >
-                <GraduationCap className="w-4 h-4" />
+                <GraduationCap className="w-4 h-4 shrink-0" />
                 <span className="hidden md:inline">Students</span>
               </button>
 
@@ -979,11 +990,11 @@ export default function App() {
                   }}
                   aria-label="Admin Dashboard"
                   title="Admin Dashboard"
-                  className={`min-h-[34px] px-2 sm:px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  className={`w-8 h-8 sm:w-auto sm:min-h-[34px] sm:px-2.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
                     activeTab === 'admin' ? 'bg-[#EAB308] text-[#052E16]' : 'bg-white/12 hover:bg-white/20 text-white'
                   }`}
                 >
-                  <Shield className="w-4 h-4" />
+                  <Shield className="w-4 h-4 shrink-0" />
                   <span className="hidden sm:inline">Admin</span>
                 </button>
               )}
@@ -995,11 +1006,11 @@ export default function App() {
                   setSelectedConvId(null);
                 }}
                 aria-label="Notifications"
-                className="relative p-1.5 rounded-full hover:bg-white/10 min-w-[36px] min-h-[36px] flex items-center justify-center cursor-pointer"
+                className="relative w-8 h-8 sm:w-9 sm:h-9 rounded-full hover:bg-white/10 flex items-center justify-center cursor-pointer shrink-0"
               >
-                <Bell className="w-5 h-5" />
+                <Bell className="w-[18px] h-[18px] sm:w-5 sm:h-5" />
                 {totalUnreadNotifications > 0 && (
-                  <span className="absolute top-0.5 right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[#EAB308] text-[#052E16] text-[10px] font-extrabold flex items-center justify-center tabular-nums">
+                  <span className="absolute top-0 right-0 min-w-[15px] h-[15px] px-1 rounded-full bg-[#EAB308] text-[#052E16] text-[9px] font-extrabold flex items-center justify-center tabular-nums">
                     {totalUnreadNotifications}
                   </span>
                 )}
@@ -1012,7 +1023,7 @@ export default function App() {
                   setSelectedConvId(null);
                 }}
                 aria-label="Profile and Settings"
-                className="p-0.5 rounded-full hover:ring-2 hover:ring-[#EAB308] cursor-pointer"
+                className="p-0.5 rounded-full hover:ring-2 hover:ring-[#EAB308] cursor-pointer shrink-0"
               >
                 <Avatar
                   src={profile?.avatar_url}

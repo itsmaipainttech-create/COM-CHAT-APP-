@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { ArrowRight, CheckCircle2, Download, Share2, Smartphone } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
-import { getLatestAppRelease, supabase } from '../lib/supabase';
+import { getLatestAppRelease, resolveBrandLogoUrl, supabase } from '../lib/supabase';
 
 interface PWAInstallScreenProps {
   onContinue: () => void;
@@ -48,7 +48,7 @@ export const PWAInstallScreen: React.FC<PWAInstallScreenProps> = ({ onContinue, 
         <div className="bg-gradient-to-r from-[#007A33] to-[#087A45] px-6 pt-7 pb-6 text-white text-center relative">
           <div className="w-20 h-20 mx-auto rounded-2xl bg-white p-2 shadow-lg flex items-center justify-center">
             <img
-              src={logoUrl || `${import.meta.env.BASE_URL}zacast-logo.png`}
+              src={resolveBrandLogoUrl(logoUrl)}
               alt="ZACAST STUDENT CONNECT"
               className="w-full h-full object-contain"
             />

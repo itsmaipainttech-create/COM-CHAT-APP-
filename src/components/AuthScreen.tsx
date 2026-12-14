@@ -25,10 +25,12 @@ import {
   claimLecturerPortalInvite,
   DEFAULT_CS_DEPARTMENT,
   fetchDepartments,
+  getDefaultZacastLogoUrl,
   getDepartmentSelection,
   nameToFallbackAuthEmail,
   normalizeAdmissionNumber,
   resetLecturerPasswordByCode,
+  resolveBrandLogoUrl,
   resolveLoginIdentity,
   saveDepartmentSelection,
   supabase,
@@ -680,7 +682,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
     }
   };
 
-  const activeLogoSrc = selectedDept.logo_url || `${import.meta.env.BASE_URL}zacast-logo.png`;
+  const activeLogoSrc = resolveBrandLogoUrl(selectedDept.logo_url);
   const activeAppTitle =
     selectedDept.name === 'Computer Science'
       ? 'ZACAST STUDENT CONNECT'
@@ -811,8 +813,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
                     >
                       <div className="w-12 h-12 rounded-xl bg-white dark:bg-slate-800 border border-slate-100 dark:border-slate-700 p-1.5 flex items-center justify-center shrink-0">
                         <img
-                          src={dept.logo_url || `${import.meta.env.BASE_URL}zacast-logo.png`}
+                          src={resolveBrandLogoUrl(dept.logo_url)}
                           alt={dept.name}
+                          onError={(e) => {
+                            if (e.currentTarget.dataset.fallbackApplied === '1') return;
+                            e.currentTarget.dataset.fallbackApplied = '1';
+                            e.currentTarget.src = getDefaultZacastLogoUrl();
+                          }}
                           className="w-full h-full object-contain"
                         />
                       </div>

@@ -36,8 +36,10 @@ import {
   DEFAULT_CS_DEPARTMENT,
   buildLecturerShareLink,
   formatFileSize,
+  getDefaultZacastLogoUrl,
   getHighestRole,
   getRoleDisplayLabel,
+  resolveBrandLogoUrl,
   supabase,
   superAdminDeleteUser,
 } from '../lib/supabase';
@@ -996,7 +998,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           try {
             new Notification('ZACAST STUDENT CONNECT Test', {
               body: 'Notification alerts and sound chimes are active.',
-              icon: '/zacast-logo.png',
+              icon: getDefaultZacastLogoUrl(),
             });
           } catch {
             // Mobile WebView handles notifications natively
@@ -1175,8 +1177,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-[#E7F8ED] dark:bg-[#133827] flex items-center justify-center shrink-0 overflow-hidden p-1">
               <img
-                src={activeWorkspaceDept?.logo_url || '/zacast-logo.png'}
+                src={resolveBrandLogoUrl(activeWorkspaceDept?.logo_url)}
                 alt={activeWorkspaceDept?.name || 'All Departments'}
+                onError={(e) => {
+                  if (e.currentTarget.dataset.fallbackApplied === '1') return;
+                  e.currentTarget.dataset.fallbackApplied = '1';
+                  e.currentTarget.src = getDefaultZacastLogoUrl();
+                }}
                 className="w-full h-full object-contain"
               />
             </div>
@@ -1487,8 +1494,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="flex items-center gap-3">
                 <div className="w-16 h-16 rounded-2xl bg-[#E7F8ED] dark:bg-[#202C33] border border-emerald-200 flex items-center justify-center p-1.5 overflow-hidden shrink-0">
                   <img
-                    src={deptLogoUrl || '/zacast-logo.png'}
+                    src={resolveBrandLogoUrl(deptLogoUrl)}
                     alt="Department Logo Preview"
+                    onError={(e) => {
+                      if (e.currentTarget.dataset.fallbackApplied === '1') return;
+                      e.currentTarget.dataset.fallbackApplied = '1';
+                      e.currentTarget.src = getDefaultZacastLogoUrl();
+                    }}
                     className="w-full h-full object-contain"
                   />
                 </div>
@@ -1585,8 +1597,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <div className="flex items-center gap-3 min-w-0">
                           <div className="w-11 h-11 rounded-xl bg-white p-1 border border-slate-200 shrink-0 flex items-center justify-center overflow-hidden">
                             <img
-                              src={dept.logo_url || '/zacast-logo.png'}
+                              src={resolveBrandLogoUrl(dept.logo_url)}
                               alt={dept.name}
+                              onError={(e) => {
+                                if (e.currentTarget.dataset.fallbackApplied === '1') return;
+                                e.currentTarget.dataset.fallbackApplied = '1';
+                                e.currentTarget.src = getDefaultZacastLogoUrl();
+                              }}
                               className="w-full h-full object-contain"
                             />
                           </div>
@@ -2212,8 +2229,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="flex items-center gap-3">
               <div className="w-14 h-14 rounded-2xl bg-[#E7F8ED] border border-emerald-200 p-1.5 overflow-hidden shrink-0 flex items-center justify-center">
                 <img
-                  src={editDeptLogoUrl || '/zacast-logo.png'}
+                  src={resolveBrandLogoUrl(editDeptLogoUrl)}
                   alt="Department Logo"
+                  onError={(e) => {
+                    if (e.currentTarget.dataset.fallbackApplied === '1') return;
+                    e.currentTarget.dataset.fallbackApplied = '1';
+                    e.currentTarget.src = getDefaultZacastLogoUrl();
+                  }}
                   className="w-full h-full object-contain"
                 />
               </div>
