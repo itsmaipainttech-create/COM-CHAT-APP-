@@ -683,11 +683,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const toggleApprovalSetting = async () => {
     const next = !requireApproval;
-    const { error } = await supabase.from('app_settings').upsert({
-      setting_key: 'registration',
-      setting_value: { require_admin_approval: next, allow_new_registrations: true },
-      updated_by: currentUser.id,
-    });
+    const { error } = await supabase.from('app_settings').upsert(
+      {
+        setting_key: 'registration',
+        setting_value: { require_admin_approval: next, allow_new_registrations: true },
+        updated_by: currentUser.id,
+      },
+      { onConflict: 'setting_key' }
+    );
     if (error) {
       setErrorMsg(error.message);
       return;
@@ -897,14 +900,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     setSavingRoster(true);
     try {
-      const { error } = await supabase.from('student_roster').upsert({
-        serial_number: editingRoster.serial_number,
-        full_name: rosterFullName.trim().toUpperCase(),
-        admission_number: rosterAdm.trim(),
-        avatar_url: rosterAvatarUrl,
-        updated_by: currentUser.id,
-        updated_at: new Date().toISOString(),
-      });
+      const { error } = await supabase.from('student_roster').upsert(
+        {
+          serial_number: editingRoster.serial_number,
+          full_name: rosterFullName.trim().toUpperCase(),
+          admission_number: rosterAdm.trim(),
+          avatar_url: rosterAvatarUrl,
+          updated_by: currentUser.id,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'serial_number' }
+      );
       if (error) throw error;
       setFeedback(`Updated ND 2 Roster S/N #${editingRoster.serial_number} (${rosterFullName.trim()}).`);
       setEditingRoster(null);

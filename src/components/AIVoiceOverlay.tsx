@@ -27,6 +27,7 @@ import {
   sendAIVoiceTurn,
   speakWithBrowserTTS,
   stopZacastSpeech,
+  subscribeSpeechLevel,
   type AIVoiceGender,
   type AIVoicePreset,
 } from '../lib/aiVoiceClient';
@@ -81,6 +82,8 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
   const [aiCaption, setAiCaption] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [speechLevel, setSpeechLevel] = useState(0);
+  const [mentorLaughing, setMentorLaughing] = useState(true);
   const [waveTick, setWaveTick] = useState(0);
 
   // Refs prevent stale closures inside ScriptProcessor & WebSocket callbacks
@@ -136,6 +139,22 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
   useEffect(() => {
     mutedRef.current = muted;
   }, [muted]);
+
+  // Real-time outgoing speech amplitude subscription for mentor lip-sync
+  useEffect(() => {
+    return subscribeSpeechLevel((level) => {
+      if (mountedRef.current) setSpeechLevel(level);
+    });
+  }, []);
+
+  // Warm welcoming chuckle when opening voice chat or changing voice
+  useEffect(() => {
+    setMentorLaughing(true);
+    const id = window.setTimeout(() => {
+      if (mountedRef.current) setMentorLaughing(false);
+    }, 1500);
+    return () => window.clearTimeout(id);
+  }, [selectedVoice]);
 
   // Smooth waveform animation driver when listening, recording, or speaking
   useEffect(() => {
@@ -802,12 +821,14 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
           }}
           className="relative z-10 flex-1 flex flex-col items-center justify-center px-5 py-2 gap-3 min-h-0"
         >
-          {/* Photorealistic Human Mentor Avatar (automatically switches Female / Male by voice) */}
+          {/* Animated Live Talking Human Mentor Avatar (switches Female / Male by voice) */}
           <HumanAssistantAvatar
             gender={voiceGender}
             speaking={isSpeaking}
             listening={isListeningOrRecording}
             thinking={status === 'thinking'}
+            laughing={mentorLaughing}
+            speechLevel={speechLevel}
             audioLevel={audioLevel}
             waveTick={waveTick}
             size="hero"
@@ -863,7 +884,8 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
               let dynamicHeight = weight;
               if (isSpeaking) {
                 const wave = Math.abs(Math.sin((waveTick + idx * 1.4) * 0.55));
-                dynamicHeight = Math.min(1, weight * (0.55 + wave * 0.65));
+                const amp = Math.max(0.35, speechLevel);
+                dynamicHeight = Math.min(1, weight * (0.4 + wave * 0.72 * amp));
               } else if (isListeningOrRecording) {
                 const boost = Math.max(0.18, audioLevel * 0.9);
                 const ripple = Math.abs(Math.cos((waveTick + idx * 0.9) * 0.45));

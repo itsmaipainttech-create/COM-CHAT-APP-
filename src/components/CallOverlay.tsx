@@ -85,6 +85,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -105,6 +106,22 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     elapsedSecRef.current = elapsedSec;
   }, [elapsedSec]);
 
+  // Rebind local & remote media streams whenever toggling minimized <-> expanded view
+  useEffect(() => {
+    if (remoteAudioRef.current && remoteStreamRef.current && remoteAudioRef.current.srcObject !== remoteStreamRef.current) {
+      remoteAudioRef.current.srcObject = remoteStreamRef.current;
+      void remoteAudioRef.current.play().catch(() => {});
+    }
+    if (!minimized) {
+      if (remoteVideoRef.current && remoteStreamRef.current && remoteVideoRef.current.srcObject !== remoteStreamRef.current) {
+        remoteVideoRef.current.srcObject = remoteStreamRef.current;
+      }
+      if (localVideoRef.current && localStreamRef.current && localVideoRef.current.srcObject !== localStreamRef.current) {
+        localVideoRef.current.srcObject = localStreamRef.current;
+      }
+    }
+  }, [minimized]);
+
   const stopRinging = useCallback(() => {
     ringCtrlRef.current?.stop();
     ringCtrlRef.current = null;
@@ -114,6 +131,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     stopRinging();
     localStreamRef.current?.getTracks().forEach((t) => t.stop());
     localStreamRef.current = null;
+    remoteStreamRef.current = null;
     if (pcRef.current) {
       pcRef.current.onicecandidate = null;
       pcRef.current.ontrack = null;
@@ -292,6 +310,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       pc.ontrack = (ev) => {
         const remoteStream = ev.streams[0];
         if (!remoteStream) return;
+        remoteStreamRef.current = remoteStream;
         if (remoteVideoRef.current) {
           remoteVideoRef.current.srcObject = remoteStream;
         }
@@ -509,11 +528,12 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
 
-  // Minimized floating call banner
-  if (minimized) {
-    return (
-      <>
-        <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+  return (
+    <>
+      {/* Single persistent remote audio element so audio never drops when minimizing/expanding */}
+      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+
+      {minimized ? (
         <motion.div
           initial={{ y: -20, opacity: 0 }}
           animate={{ y: 0, opacity: 1 }}
@@ -563,37 +583,31 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             </button>
           </div>
         </motion.div>
-      </>
-    );
-  }
-
-  return (
-    <motion.div
-      initial={{ opacity: 0, scale: 0.98 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.98 }}
-      className="fixed inset-0 z-50 wa-call-doodle text-white flex flex-col justify-between p-4 sm:p-6 overflow-hidden"
-    >
-      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
-
-      {/* Video Streams */}
-      {session.callType === 'video' && (
-        <div className="absolute inset-0 pointer-events-none">
-          <video
-            ref={remoteVideoRef}
-            autoPlay
-            playsInline
-            className="w-full h-full object-cover bg-black/40"
-          />
-          <video
-            ref={localVideoRef}
-            autoPlay
-            muted
-            playsInline
-            className="absolute top-20 right-4 w-28 h-40 rounded-2xl object-cover border-2 border-white/30 bg-black shadow-xl"
-          />
-        </div>
-      )}
+      ) : (
+        <motion.div
+          initial={{ opacity: 0, scale: 0.98 }}
+          animate={{ opacity: 1, scale: 1 }}
+          exit={{ opacity: 0, scale: 0.98 }}
+          className="fixed inset-0 z-50 wa-call-doodle text-white flex flex-col justify-between p-4 sm:p-6 overflow-hidden"
+        >
+          {/* Video Streams */}
+          {session.callType === 'video' && (
+            <div className="absolute inset-0 pointer-events-none">
+              <video
+                ref={remoteVideoRef}
+                autoPlay
+                playsInline
+                className="w-full h-full object-cover bg-black/40"
+              />
+              <video
+                ref={localVideoRef}
+                autoPlay
+                muted
+                playsInline
+                className="absolute top-20 right-4 w-28 h-40 rounded-2xl object-cover border-2 border-white/30 bg-black shadow-xl"
+              />
+            </div>
+          )}
 
       {/* Top WhatsApp-style Header Row */}
       <div className="relative z-10 flex items-center justify-between gap-3 pt-safe">
@@ -787,5 +801,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         )}
       </div>
     </motion.div>
+      )}
+    </>
   );
 };

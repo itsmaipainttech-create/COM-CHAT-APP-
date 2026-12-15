@@ -35,6 +35,7 @@ import {
   playZacastSpeech,
   saveAIVoice,
   stopZacastSpeech,
+  subscribeSpeechLevel,
   type AIVoicePreset,
 } from '../lib/aiVoiceClient';
 import { AIVoiceOverlay } from './AIVoiceOverlay';
@@ -140,6 +141,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voicePreset, setVoicePreset] = useState<AIVoicePreset>(() => loadSavedAIVoice(currentUser.id));
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [speechLevel, setSpeechLevel] = useState(0);
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -148,6 +150,8 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
     setRememberedName(resolveEffectiveUserName(currentUser.full_name, currentUser.id));
     setVoicePreset(loadSavedAIVoice(currentUser.id));
   }, [currentUser.full_name, currentUser.id]);
+
+  useEffect(() => subscribeSpeechLevel(setSpeechLevel), []);
 
   useEffect(() => () => stopZacastSpeech(), []);
 
@@ -471,6 +475,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
             <HumanAssistantAvatar
               gender={getVoiceGender(voicePreset)}
               speaking={Boolean(speakingMsgId)}
+              speechLevel={speechLevel}
               size="compact"
             />
             <div className="space-y-1">

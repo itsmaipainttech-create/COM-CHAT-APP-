@@ -141,8 +141,34 @@ export function buildLiveWebSocketUrl(
   return `${wsProto}//${host}/api/ai/live?${params.toString()}`;
 }
 
+type SpeechLevelListener = (level: number) => void;
+const speechLevelListeners = new Set<SpeechLevelListener>();
+let currentSpeechLevel = 0;
+
+function emitSpeechLevel(level: number): void {
+  const clamped = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
+  currentSpeechLevel = clamped;
+  for (const listener of speechLevelListeners) {
+    try {
+      listener(clamped);
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function subscribeSpeechLevel(listener: SpeechLevelListener): () => void {
+  speechLevelListeners.add(listener);
+  listener(currentSpeechLevel);
+  return () => {
+    speechLevelListeners.delete(listener);
+  };
+}
+
 export class LiveAudioPlayer {
   private ctx: AudioContext | null = null;
+  private analyser: AnalyserNode | null = null;
+  private meterTimer: number | null = null;
   private nextStartTime = 0;
   private activeSources = new Set<AudioBufferSourceNode>();
 
@@ -154,12 +180,56 @@ export class LiveAudioPlayer {
     if (!AudioCtx) return null;
     if (!this.ctx || this.ctx.state === 'closed') {
       this.ctx = new AudioCtx({ sampleRate: 24000 });
+      this.analyser = null;
       this.nextStartTime = 0;
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume().catch(() => {});
     }
+    if (!this.analyser && typeof this.ctx.createAnalyser === 'function') {
+      try {
+        const analyser = this.ctx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.45;
+        analyser.connect(this.ctx.destination);
+        this.analyser = analyser;
+      } catch {
+        this.analyser = null;
+      }
+    }
     return this.ctx;
+  }
+
+  private startSpeechMeter(): void {
+    if (this.meterTimer !== null || typeof window === 'undefined') return;
+    const data = this.analyser ? new Uint8Array(this.analyser.fftSize) : null;
+    this.meterTimer = window.setInterval(() => {
+      if (this.activeSources.size === 0) {
+        this.stopSpeechMeter();
+        return;
+      }
+      if (this.analyser && data) {
+        this.analyser.getByteTimeDomainData(data);
+        let sumSq = 0;
+        for (let i = 0; i < data.length; i += 2) {
+          const norm = (data[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / Math.max(1, Math.floor(data.length / 2)));
+        emitSpeechLevel(Math.min(1, rms * 5.2));
+      } else {
+        const pulse = 0.35 + Math.abs(Math.sin(Date.now() * 0.015)) * 0.55;
+        emitSpeechLevel(pulse);
+      }
+    }, 55);
+  }
+
+  private stopSpeechMeter(): void {
+    if (this.meterTimer !== null) {
+      window.clearInterval(this.meterTimer);
+      this.meterTimer = null;
+    }
+    emitSpeechLevel(0);
   }
 
   enqueueBase64Pcm(base64: string, onQueueDrained?: () => void): void {
@@ -173,16 +243,22 @@ export class LiveAudioPlayer {
 
     const source = ctx.createBufferSource();
     source.buffer = buffer;
-    source.connect(ctx.destination);
+    if (this.analyser) {
+      source.connect(this.analyser);
+    } else {
+      source.connect(ctx.destination);
+    }
 
     const now = ctx.currentTime;
     const startAt = Math.max(now + 0.015, this.nextStartTime);
     this.nextStartTime = startAt + buffer.duration;
     this.activeSources.add(source);
+    this.startSpeechMeter();
 
     source.onended = () => {
       this.activeSources.delete(source);
       if (this.activeSources.size === 0) {
+        this.stopSpeechMeter();
         onQueueDrained?.();
       }
     };
@@ -199,10 +275,19 @@ export class LiveAudioPlayer {
     }
     this.activeSources.clear();
     this.nextStartTime = 0;
+    this.stopSpeechMeter();
   }
 
   close(): void {
     this.interrupt();
+    if (this.analyser) {
+      try {
+        this.analyser.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.analyser = null;
+    }
     if (this.ctx && this.ctx.state !== 'closed') {
       void this.ctx.close().catch(() => {});
     }
@@ -211,8 +296,22 @@ export class LiveAudioPlayer {
 }
 
 let activeAudioElement: HTMLAudioElement | null = null;
+let activePlaybackMeterCleanup: (() => void) | null = null;
+
+function clearActivePlaybackMeter(): void {
+  if (activePlaybackMeterCleanup) {
+    try {
+      activePlaybackMeterCleanup();
+    } catch {
+      // Ignore cleanup failure
+    }
+    activePlaybackMeterCleanup = null;
+  }
+  emitSpeechLevel(0);
+}
 
 export function stopZacastSpeech(): void {
+  clearActivePlaybackMeter();
   if (activeAudioElement) {
     try {
       activeAudioElement.pause();
@@ -244,15 +343,83 @@ export function playAudioBase64(audioBase64: string, mimeType = 'audio/wav'): Pr
     stopZacastSpeech();
     const audio = new Audio(`data:${mimeType};base64,${audioBase64}`);
     activeAudioElement = audio;
+
+    const startAudioMeter = () => {
+      if (typeof window === 'undefined') return;
+      let ctx: AudioContext | null = null;
+      let timerId: number | null = null;
+      let analyser: AnalyserNode | null = null;
+      let source: MediaElementAudioSourceNode | null = null;
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          ctx = new AudioCtx();
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => {});
+          }
+          if (typeof ctx.createMediaElementSource === 'function' && typeof ctx.createAnalyser === 'function') {
+            source = ctx.createMediaElementSource(audio);
+            analyser = ctx.createAnalyser();
+            analyser.fftSize = 256;
+            analyser.smoothingTimeConstant = 0.4;
+            source.connect(analyser);
+            analyser.connect(ctx.destination);
+          }
+        }
+      } catch {
+        analyser = null;
+      }
+
+      const data = analyser ? new Uint8Array(analyser.fftSize) : null;
+      timerId = window.setInterval(() => {
+        if (activeAudioElement !== audio || audio.paused || audio.ended) return;
+        if (analyser && data) {
+          analyser.getByteTimeDomainData(data);
+          let sumSq = 0;
+          for (let i = 0; i < data.length; i += 2) {
+            const norm = (data[i] - 128) / 128;
+            sumSq += norm * norm;
+          }
+          const rms = Math.sqrt(sumSq / Math.max(1, Math.floor(data.length / 2)));
+          emitSpeechLevel(Math.min(1, rms * 5.2));
+        } else {
+          const t = Date.now() * 0.014;
+          const level = 0.28 + Math.abs(Math.sin(t) * 0.5 + Math.sin(t * 2.1) * 0.25);
+          emitSpeechLevel(Math.min(1, level));
+        }
+      }, 55);
+
+      activePlaybackMeterCleanup = () => {
+        if (timerId !== null) window.clearInterval(timerId);
+        try {
+          source?.disconnect();
+          analyser?.disconnect();
+        } catch {
+          // Ignore
+        }
+        if (ctx && ctx.state !== 'closed') {
+          void ctx.close().catch(() => {});
+        }
+      };
+    };
+
+    audio.onplay = () => {
+      startAudioMeter();
+    };
     audio.onended = () => {
+      clearActivePlaybackMeter();
       if (activeAudioElement === audio) activeAudioElement = null;
       resolve();
     };
     audio.onerror = () => {
+      clearActivePlaybackMeter();
       if (activeAudioElement === audio) activeAudioElement = null;
       reject(new Error('Could not play audio reply.'));
     };
     void audio.play().catch((err) => {
+      clearActivePlaybackMeter();
       if (activeAudioElement === audio) activeAudioElement = null;
       reject(err);
     });
@@ -289,10 +456,33 @@ export function speakWithBrowserTTS(text: string, voiceName: AIVoicePreset = 'Ko
         }
       }
 
-      utterance.onend = () => resolve();
-      utterance.onerror = () => resolve();
+      let syllablePhase = 0;
+      let boundaryBoost = 0.65;
+      const timerId = window.setInterval(() => {
+        syllablePhase += 0.42;
+        boundaryBoost = Math.max(0.18, boundaryBoost * 0.84);
+        const cadence = Math.abs(Math.sin(syllablePhase) * 0.55 + Math.cos(syllablePhase * 1.8) * 0.3);
+        emitSpeechLevel(Math.min(1, Math.max(cadence, boundaryBoost)));
+      }, 65);
+
+      const finish = () => {
+        window.clearInterval(timerId);
+        clearActivePlaybackMeter();
+        resolve();
+      };
+
+      activePlaybackMeterCleanup = () => {
+        window.clearInterval(timerId);
+      };
+
+      utterance.onboundary = () => {
+        boundaryBoost = 0.92;
+      };
+      utterance.onend = finish;
+      utterance.onerror = finish;
       window.speechSynthesis.speak(utterance);
     } catch {
+      clearActivePlaybackMeter();
       resolve();
     }
   });

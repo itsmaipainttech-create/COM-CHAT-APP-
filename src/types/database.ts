@@ -220,6 +220,8 @@ export interface StatusRecord {
   viewed_by_me?: boolean;
   likes_count?: number;
   liked_by_me?: boolean;
+  my_reaction?: string | null;
+  reaction_counts?: Record<string, number>;
   signed_url?: string;
 }
 

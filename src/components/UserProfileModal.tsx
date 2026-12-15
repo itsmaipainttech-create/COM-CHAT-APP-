@@ -45,12 +45,11 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   const [reportOpen, setReportOpen] = useState(false);
   const [reportReason, setReportReason] = useState('Inappropriate behaviour or spam');
 
-  if (!profile) return null;
-
-  const isSelf = profile.id === currentUserId;
-  const displayAdm = formatDisplayAdmission(profile.admission_number);
+  const isSelf = profile ? profile.id === currentUserId : false;
+  const displayAdm = profile ? formatDisplayAdmission(profile.admission_number) : '';
 
   const handleToggleBlock = async () => {
+    if (!profile) return;
     setBusy(true);
     setFeedback(null);
     try {
@@ -63,10 +62,13 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
         if (error) throw error;
         setFeedback(`${profile.full_name} has been unblocked.`);
       } else {
-        const { error } = await supabase.from('blocked_users').upsert({
-          blocker_id: currentUserId,
-          blocked_id: profile.id,
-        });
+        const { error } = await supabase.from('blocked_users').upsert(
+          {
+            blocker_id: currentUserId,
+            blocked_id: profile.id,
+          },
+          { onConflict: 'blocker_id,blocked_id' }
+        );
         if (error) throw error;
         setFeedback(`${profile.full_name} has been blocked.`);
       }
@@ -80,6 +82,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
   const handleSubmitReport = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!profile) return;
     setBusy(true);
     setFeedback(null);
     try {
@@ -101,6 +104,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
   return (
     <AnimatePresence>
+      {profile && (
       <motion.div
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
@@ -377,6 +381,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
           </div>
         )}
       </motion.div>
+      )}
     </AnimatePresence>
   );
 };

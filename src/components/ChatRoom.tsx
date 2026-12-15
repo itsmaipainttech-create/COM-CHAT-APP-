@@ -187,9 +187,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [announcedBy, setAnnouncedBy] = useState(currentUser.full_name || '');
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
+  const typingTimeoutsRef = useRef<Map<string, number>>(new Map());
+  const flushingQueueRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
@@ -252,7 +255,32 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   useEffect(() => {
     return () => {
-      if (refreshConvTimerRef.current) window.clearTimeout(refreshConvTimerRef.current);
+      if (longPressTimerRef.current) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      if (recordTimerRef.current) {
+        window.clearInterval(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+      if (refreshConvTimerRef.current) {
+        window.clearTimeout(refreshConvTimerRef.current);
+        refreshConvTimerRef.current = null;
+      }
+      typingTimeoutsRef.current.forEach((timerId) => window.clearTimeout(timerId));
+      typingTimeoutsRef.current.clear();
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.onstop = null;
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // Ignore recorder stop errors during unmount
+        }
+      }
+      if (micStreamRef.current) {
+        micStreamRef.current.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
+      }
     };
   }, []);
 
@@ -491,27 +519,32 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   // Flush queued messages when back online
   const flushOfflineQueue = useCallback(async () => {
-    if (!isOnline) return;
-    const queued = loadQueuedMessages().filter((q) => q.conversationId === conversation.id);
-    for (const q of queued) {
-      updateQueuedMessageStatus(q.clientMsgId, 'sending');
-      const { error } = await supabase.from('messages').insert({
-        conversation_id: q.conversationId,
-        sender_id: q.senderId,
-        message_type: 'text',
-        body: q.body,
-        reply_to_message_id: q.replyToMessageId,
-        client_msg_id: q.clientMsgId,
-      });
-      if (!error || error.code === '23505') {
-        removeQueuedMessage(q.clientMsgId);
-      } else {
-        updateQueuedMessageStatus(q.clientMsgId, 'failed', error.message);
+    if (!isOnline || flushingQueueRef.current) return;
+    flushingQueueRef.current = true;
+    try {
+      const queued = loadQueuedMessages().filter((q) => q.conversationId === conversation.id);
+      for (const q of queued) {
+        updateQueuedMessageStatus(q.clientMsgId, 'sending');
+        const { error } = await supabase.from('messages').insert({
+          conversation_id: q.conversationId,
+          sender_id: q.senderId,
+          message_type: 'text',
+          body: q.body,
+          reply_to_message_id: q.replyToMessageId,
+          client_msg_id: q.clientMsgId,
+        });
+        if (!error || error.code === '23505') {
+          removeQueuedMessage(q.clientMsgId);
+        } else {
+          updateQueuedMessageStatus(q.clientMsgId, 'failed', error.message);
+        }
       }
-    }
-    if (queued.length > 0) {
-      void loadMessages();
-      onRefreshConversations();
+      if (queued.length > 0) {
+        void loadMessages();
+        onRefreshConversations();
+      }
+    } finally {
+      flushingQueueRef.current = false;
     }
   }, [conversation.id, isOnline, loadMessages, onRefreshConversations]);
 
@@ -520,7 +553,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   }, [loadMessages]);
 
   useEffect(() => {
-    if (!loading && messages.length > 0) {
+    if (!loading) {
       saveCachedChatMessages(
         conversation.id,
         messages.filter((m) => !m.local_status)
@@ -676,15 +709,22 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         const userId = payload.payload?.userId as string;
         if (!userId || userId === currentUser.id) return;
         setTypingUsers((prev) => (prev.includes(name) ? prev : [...prev, name]));
-        setTimeout(() => {
+        const prevTimer = typingTimeoutsRef.current.get(userId);
+        if (prevTimer) window.clearTimeout(prevTimer);
+        const timerId = window.setTimeout(() => {
           setTypingUsers((prev) => prev.filter((n) => n !== name));
+          typingTimeoutsRef.current.delete(userId);
         }, 2600);
+        typingTimeoutsRef.current.set(userId, timerId);
       })
       .subscribe();
 
     typingChannelRef.current = channel;
 
     return () => {
+      typingTimeoutsRef.current.forEach((timerId) => window.clearTimeout(timerId));
+      typingTimeoutsRef.current.clear();
+      setTypingUsers([]);
       void supabase.removeChannel(channel);
       typingChannelRef.current = null;
     };
@@ -1195,6 +1235,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       });
       if (uploadErr) throw uploadErr;
 
+      const expiresAt = disappearingSeconds
+        ? new Date(Date.now() + disappearingSeconds * 1000).toISOString()
+        : null;
+
       const { data: insertedMsg, error: msgErr } = await supabase
         .from('messages')
         .insert({
@@ -1203,6 +1247,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           message_type: msgType,
           body: msgType === 'voice' ? 'Voice message' : file.name,
           reply_to_message_id: currentReply?.id || null,
+          expires_at: expiresAt,
         })
         .select('*, sender:profiles!messages_sender_id_fkey(id, full_name, avatar_url, admission_number)')
         .single();
@@ -1252,6 +1297,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStreamRef.current = stream;
       const recorder = new MediaRecorder(stream);
       audioChunksRef.current = [];
       recorder.ondataavailable = (ev) => {
@@ -1259,6 +1305,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       };
       recorder.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
+        if (micStreamRef.current === stream) {
+          micStreamRef.current = null;
+        }
         const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
         if (blob.size > 0) {
           const voiceFile = new File([blob], `voice-${Date.now()}.webm`, { type: blob.type });
@@ -1494,7 +1543,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       messageIds.map((id) => ({
         message_id: id,
         user_id: currentUser.id,
-      }))
+      })),
+      { onConflict: 'message_id,user_id' }
     );
     if (error) {
       setErrorMsg(error.message);
@@ -1610,23 +1660,34 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const handleBlockUser = async () => {
     setShowChatMenu(false);
     if (!conversation.other_user) return;
-    await supabase.from('blocked_users').upsert({
-      blocker_id: currentUser.id,
-      blocked_id: conversation.other_user.id,
-    });
+    const { error } = await supabase.from('blocked_users').upsert(
+      {
+        blocker_id: currentUser.id,
+        blocked_id: conversation.other_user.id,
+      },
+      { onConflict: 'blocker_id,blocked_id' }
+    );
+    if (error) {
+      setErrorMsg(extractSupabaseErrorMessage(error, 'Could not block user.'));
+      return;
+    }
     setErrorMsg(`${conversation.other_user.full_name} has been blocked.`);
     onRefreshConversations();
   };
 
   const handleSubmitReport = async (e: React.FormEvent) => {
     e.preventDefault();
-    await supabase.from('reports').insert({
+    const { error } = await supabase.from('reports').insert({
       reporter_id: currentUser.id,
       reported_user_id: isGroup ? null : conversation.other_user?.id || null,
       group_id: isGroup ? conversation.group?.id || null : null,
       reason: reportReason,
       details: `Reported from conversation ${conversation.id}`,
     });
+    if (error) {
+      setErrorMsg(extractSupabaseErrorMessage(error, 'Could not submit report. Please try again.'));
+      return;
+    }
     setReportModalOpen(false);
     setErrorMsg('Report submitted to department administrators for review.');
   };
@@ -1716,6 +1777,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  setEditingMsg(null);
                   setReplyTo(singleSelectedMsg);
                   clearSelection();
                 }}
@@ -1802,6 +1864,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                         <button
                           type="button"
                           onClick={() => {
+                            setReplyTo(null);
                             setEditingMsg(singleSelectedMsg);
                             setComposerText(singleSelectedMsg.body || '');
                             clearSelection();
@@ -2301,10 +2364,26 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                               />
                             );
                           }
+                          if (!url) {
+                            return (
+                              <div
+                                key={att.id}
+                                className="flex items-center gap-2.5 p-2 rounded-xl bg-black/5 dark:bg-white/10 mb-1.5 opacity-70"
+                              >
+                                <FileText className="w-5 h-5 text-[#0B2348] dark:text-emerald-300 shrink-0" />
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-xs font-medium truncate">{att.file_name}</p>
+                                  <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                                    {formatFileSize(att.file_size_bytes)} · Unavailable offline
+                                  </p>
+                                </div>
+                              </div>
+                            );
+                          }
                           return (
                             <a
                               key={att.id}
-                              href={url || '#'}
+                              href={url}
                               target="_blank"
                               rel="noreferrer"
                               download={att.file_name}

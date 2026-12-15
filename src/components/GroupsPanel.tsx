@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Camera,
@@ -117,6 +117,13 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
   const [newAvatarPreview, setNewAvatarPreview] = useState<string | null>(null);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [joiningGroupId, setJoiningGroupId] = useState<string | null>(null);
+  const handledInitialGroupRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (newAvatarPreview) URL.revokeObjectURL(newAvatarPreview);
+    };
+  }, [newAvatarPreview]);
 
   const loadGroups = useCallback(async () => {
     setLoading(true);
@@ -154,9 +161,14 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
         // Ignore quota errors
       }
 
-      if (initialSelectedGroupId) {
+      if (initialSelectedGroupId && handledInitialGroupRef.current !== initialSelectedGroupId) {
         const match = enriched.find((g) => g.id === initialSelectedGroupId);
-        if (match) setSelectedGroup(match);
+        if (match) {
+          handledInitialGroupRef.current = initialSelectedGroupId;
+          setSelectedGroup(match);
+        }
+      } else if (!initialSelectedGroupId) {
+        handledInitialGroupRef.current = null;
       }
     } catch (err) {
       if (navigator.onLine) {
@@ -549,7 +561,11 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
 
   const handleRemoveMember = async (member: GroupMemberRow) => {
     if (!selectedGroup || !canManageSelected) return;
-    await supabase.from('group_members').delete().eq('id', member.id);
+    const { error } = await supabase.from('group_members').delete().eq('id', member.id);
+    if (error) {
+      setFeedback(extractSupabaseErrorMessage(error, 'Could not remove member.'));
+      return;
+    }
     if (selectedGroup.conversation_id) {
       await supabase
         .from('conversation_members')
@@ -563,26 +579,41 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
 
   const handleJoinRequestDecision = async (req: JoinRequestRow, approve: boolean) => {
     if (!selectedGroup || !canManageSelected) return;
-    await supabase
+    const { error: reqErr } = await supabase
       .from('group_join_requests')
       .update({ request_status: approve ? 'approved' : 'rejected', reviewed_by: currentUser.id })
       .eq('id', req.id);
+    if (reqErr) {
+      setFeedback(extractSupabaseErrorMessage(reqErr, 'Could not update join request.'));
+      return;
+    }
     if (approve) {
-      await supabase.from('group_members').upsert({
-        group_id: selectedGroup.id,
-        user_id: req.user_id,
-        group_role: 'member',
-        added_by: currentUser.id,
-      });
-      if (selectedGroup.conversation_id) {
-        await supabase.from('conversation_members').upsert({
-          conversation_id: selectedGroup.conversation_id,
+      const { error: gmErr } = await supabase.from('group_members').upsert(
+        {
+          group_id: selectedGroup.id,
           user_id: req.user_id,
-          member_role: 'member',
-        });
+          group_role: 'member',
+          added_by: currentUser.id,
+        },
+        { onConflict: 'group_id,user_id' }
+      );
+      if (gmErr) {
+        setFeedback(extractSupabaseErrorMessage(gmErr, 'Could not enroll user into group.'));
+        return;
+      }
+      if (selectedGroup.conversation_id) {
+        await supabase.from('conversation_members').upsert(
+          {
+            conversation_id: selectedGroup.conversation_id,
+            user_id: req.user_id,
+            member_role: 'member',
+          },
+          { onConflict: 'conversation_id,user_id' }
+        );
       }
     }
     await loadGroupDetails(selectedGroup);
+    onRefresh();
   };
 
   const handleLeaveGroup = async (group: GroupInfo) => {
@@ -1389,7 +1420,12 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setCreateOpen(false)}
+                onClick={() => {
+                  if (newAvatarPreview) URL.revokeObjectURL(newAvatarPreview);
+                  setNewAvatarPreview(null);
+                  setNewAvatarFile(null);
+                  setCreateOpen(false);
+                }}
                 className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 cursor-pointer"
               >
                 Cancel

@@ -201,7 +201,7 @@ export default function App() {
     };
   }, []);
 
-  // Native Android Capacitor initialization
+  // Native Android Capacitor initialization (SplashScreen once, StatusBar synced, clean backButton listener)
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     void (async () => {
@@ -211,6 +211,12 @@ export default function App() {
       } catch {
         // Not running in native shell
       }
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    void (async () => {
       try {
         const { StatusBar, Style } = await import('@capacitor/status-bar');
         await StatusBar.setBackgroundColor({ color: theme === 'dark' ? '#202C33' : '#00843D' });
@@ -218,16 +224,30 @@ export default function App() {
       } catch {
         // Ignore
       }
+    })();
+  }, [theme]);
+
+  const navStateRef = useRef({ activeTab, aiChatOpen, profileModalTarget, selectedConvId });
+  useEffect(() => {
+    navStateRef.current = { activeTab, aiChatOpen, profileModalTarget, selectedConvId };
+  }, [activeTab, aiChatOpen, profileModalTarget, selectedConvId]);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let removeBackListener: (() => void) | undefined;
+    let disposed = false;
+    void (async () => {
       try {
         const { App: CapApp } = await import('@capacitor/app');
-        await CapApp.addListener('backButton', ({ canGoBack }) => {
-          if (profileModalTarget) {
+        const listener = await CapApp.addListener('backButton', ({ canGoBack }) => {
+          const state = navStateRef.current;
+          if (state.profileModalTarget) {
             setProfileModalTarget(null);
-          } else if (selectedConvId) {
+          } else if (state.selectedConvId) {
             setSelectedConvId(null);
-          } else if (aiChatOpen) {
+          } else if (state.aiChatOpen) {
             setAiChatOpen(false);
-          } else if (activeTab !== 'chats') {
+          } else if (state.activeTab !== 'chats') {
             setActiveTab('chats');
           } else if (canGoBack) {
             window.history.back();
@@ -235,11 +255,20 @@ export default function App() {
             void CapApp.exitApp();
           }
         });
+        if (disposed) {
+          void listener.remove();
+        } else {
+          removeBackListener = () => void listener.remove();
+        }
       } catch {
         // Ignore
       }
     })();
-  }, [activeTab, aiChatOpen, profileModalTarget, selectedConvId, theme]);
+    return () => {
+      disposed = true;
+      removeBackListener?.();
+    };
+  }, []);
 
   // Auth listener & initial app-lock check
   useEffect(() => {
@@ -358,6 +387,7 @@ export default function App() {
       setDepartments(deptList);
 
       if (prof) {
+        profileRef.current = prof as Profile;
         setProfile(prof as Profile);
         try {
           localStorage.setItem(CACHED_PROFILE_KEY, JSON.stringify(prof));
@@ -548,7 +578,7 @@ export default function App() {
     setNotifications((data || []) as NotificationRecord[]);
   }, []);
 
-  // Load initial data when signed in (+ auto-claim any pre-account pending student messages)
+  // Load initial data when signed in (+ ensure profileRef is loaded before scoped queries)
   useEffect(() => {
     if (!authReady) return;
     if (!authUserId) {
@@ -556,16 +586,23 @@ export default function App() {
       return;
     }
     if (!isOnline) return;
-    void loadUserContext(authUserId);
-    void claimPendingStudentMessages().then((claimedCount) => {
-      if (claimedCount > 0) {
-        void loadConversations(authUserId);
-      }
-    });
-    void loadConversations(authUserId);
-    void loadNotifications(authUserId);
-    void loadActiveStatusUsers();
-    void loadBlockedUsers(authUserId);
+    let cancelled = false;
+    void (async () => {
+      await loadUserContext(authUserId);
+      if (cancelled) return;
+      void claimPendingStudentMessages().then((claimedCount) => {
+        if (!cancelled && claimedCount > 0) {
+          void loadConversations(authUserId);
+        }
+      });
+      void loadConversations(authUserId);
+      void loadNotifications(authUserId);
+      void loadActiveStatusUsers();
+      void loadBlockedUsers(authUserId);
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [authReady, authUserId, isOnline, loadActiveStatusUsers, loadBlockedUsers, loadConversations, loadNotifications, loadUserContext]);
 
   // Online presence heartbeat & Realtime subscriptions
@@ -675,7 +712,7 @@ export default function App() {
       void supabase.removeChannel(convChannel);
       void supabase.removeChannel(incomingCallsChannel);
     };
-  }, [authUserId, isOnline, loadActiveStatusUsers, loadConversations, loadNotifications]);
+  }, [authUserId, globalRole, isOnline, loadActiveStatusUsers, loadConversations, loadNotifications]);
 
   // Service worker deep-link listener
   useEffect(() => {
@@ -719,9 +756,13 @@ export default function App() {
       return;
     }
 
-    const { data: convId } = await supabase.rpc('get_or_create_direct_conversation', {
+    const { data: convId, error } = await supabase.rpc('get_or_create_direct_conversation', {
       p_other_user_id: target.id,
     });
+    if (error) {
+      console.error('Could not open direct chat:', error.message);
+      return;
+    }
     if (convId) {
       await loadConversations(profile.id);
       setActiveTab('chats');
@@ -752,7 +793,11 @@ export default function App() {
       .select('id')
       .single();
 
-    if (!error && data) {
+    if (error) {
+      console.error('Could not start call:', error.message);
+      return;
+    }
+    if (data) {
       setActiveCall({
         callId: data.id,
         direction: 'outgoing',
@@ -1220,7 +1265,7 @@ export default function App() {
                               conversations={conversations}
                               allProfiles={scopedProfiles}
                               departments={departments}
-                              notifications={notifications}
+                              notifications={scopedNotifications}
                               prefillPrompt={aiPrefillPrompt}
                               onConsumePrefill={() => setAiPrefillPrompt(null)}
                               onBack={() => setAiChatOpen(false)}
@@ -1268,6 +1313,7 @@ export default function App() {
                         globalRole={globalRole}
                         allProfiles={scopedProfiles}
                         onStatusesChanged={() => void loadActiveStatusUsers()}
+                        onReplySent={() => void loadConversations(profile.id)}
                       />
                     ) : activeTab === 'calls' ? (
                       <CallsPanel

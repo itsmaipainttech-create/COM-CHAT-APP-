@@ -53,6 +53,8 @@ import {
   float32ToInt16Base64,
   getVoiceGender,
   sendAIVoiceTurn,
+  stopZacastSpeech,
+  subscribeSpeechLevel,
 } from '../lib/aiVoiceClient';
 import {
   enqueueOutgoingMessage,
@@ -87,7 +89,13 @@ import {
   parsePollPayload,
 } from '../lib/pollCodec';
 import { EMOJI_CATEGORIES } from '../lib/emojiCatalog';
-import { formatStatusExpiryRemaining, isStatusActive } from '../components/StatusPanel';
+import {
+  encodeStatusTextStyle,
+  formatStatusExpiryRemaining,
+  groupStatusesByAuthor,
+  isStatusActive,
+  parseStatusTextStyle,
+} from '../components/StatusPanel';
 import {
   applyMarkdownFormat,
   extractMentionedIds,
@@ -101,6 +109,8 @@ import {
   VoiceMessagePlayer,
 } from '../components/VoiceMessagePlayer';
 import { AIChatPanel } from '../components/AIChatPanel';
+import { HumanAssistantAvatar } from '../components/HumanAssistantAvatar';
+import { CallOverlay } from '../components/CallOverlay';
 import { DirectoryPanel } from '../components/DirectoryPanel';
 import {
   ND2_STUDENTS_ROSTER,
@@ -983,25 +993,208 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
         })
       );
 
-      // Default voice (Puck -> Male Mentor) shows smiling male portrait
-      expect(screen.getByAltText('ZACAST AI Male Mentor Portrait')).toBeInTheDocument();
+      // Default voice (Puck -> Male Mentor) shows animated Male Mentor SVG
+      expect(screen.getByRole('img', { name: 'ZACAST AI Male Mentor Portrait' })).toBeInTheDocument();
 
       fireEvent.click(screen.getByRole('button', { name: /start zacast ai voice chat/i }));
       const voiceDialog = screen.getByRole('dialog', { name: /zacast ai voice chat/i });
-      expect(within(voiceDialog).getByAltText('ZACAST AI Male Mentor Portrait')).toBeInTheDocument();
+      expect(within(voiceDialog).getByRole('img', { name: 'ZACAST AI Male Mentor Portrait' })).toBeInTheDocument();
       expect(within(voiceDialog).getByText('Male Mentor')).toBeInTheDocument();
 
-      // Switch to Female voice via quick button -> switches immediately to smiling Female Mentor portrait
+      // Switch to Female voice via quick button -> switches immediately to animated Female Mentor
       fireEvent.click(within(voiceDialog).getByRole('button', { name: 'Female Voice' }));
-      expect(within(voiceDialog).getByAltText('ZACAST AI Female Mentor Portrait')).toBeInTheDocument();
+      expect(within(voiceDialog).getByRole('img', { name: 'ZACAST AI Female Mentor Portrait' })).toBeInTheDocument();
       expect(within(voiceDialog).getByText('Female Mentor')).toBeInTheDocument();
 
-      // Switch to Male voice via preset menu (Fenrir) -> switches back to Male Mentor portrait
+      // Switch to Male voice via preset menu (Fenrir) -> switches back to animated Male Mentor
       fireEvent.click(within(voiceDialog).getByRole('button', { name: /choose zacast ai voice/i }));
       fireEvent.click(within(voiceDialog).getByRole('button', { name: /Fenrir/i }));
-      expect(within(voiceDialog).getByAltText('ZACAST AI Male Mentor Portrait')).toBeInTheDocument();
+      expect(within(voiceDialog).getByRole('img', { name: 'ZACAST AI Male Mentor Portrait' })).toBeInTheDocument();
 
       fireEvent.click(within(voiceDialog).getByRole('button', { name: /back to text chat/i }));
+    });
+
+    it('animates talking mouth energy, tap-to-laugh expression, and speech level subscription', () => {
+      const levels: number[] = [];
+      const unsub = subscribeSpeechLevel((lvl) => levels.push(lvl));
+      stopZacastSpeech();
+      expect(levels.at(-1)).toBe(0);
+      unsub();
+
+      const { container, rerender } = render(
+        React.createElement(HumanAssistantAvatar, {
+          gender: 'female',
+          speaking: true,
+          speechLevel: 0.85,
+          waveTick: 3,
+        })
+      );
+
+      const wrapper = container.querySelector('[data-voice-gender="female"]') as HTMLElement;
+      expect(wrapper).toBeTruthy();
+      expect(wrapper.getAttribute('data-expression')).toBe('speaking');
+      expect(Number(wrapper.getAttribute('data-mouth-open'))).toBeGreaterThan(0.15);
+
+      // Tap mentor to trigger joyful laugh expression
+      fireEvent.click(screen.getByRole('button', { name: /interact with zacast ai female mentor portrait/i }));
+      expect(wrapper.getAttribute('data-expression')).toBe('laughing');
+
+      rerender(
+        React.createElement(HumanAssistantAvatar, {
+          gender: 'male',
+          listening: true,
+          speechLevel: 0,
+        })
+      );
+      const maleWrapper = container.querySelector('[data-voice-gender="male"]') as HTMLElement;
+      expect(maleWrapper).toBeTruthy();
+      expect(maleWrapper.getAttribute('data-expression')).toBe('laughing');
+    });
+  });
+
+  describe('Status Carousel Helpers & Persistent Call Audio', () => {
+    it('encodes and parses text status gradient + font presets cleanly', () => {
+      const encoded = encodeStatusTextStyle('linear-gradient(135deg, #007A33, #0F172A)', 'classic');
+      expect(parseStatusTextStyle(encoded)).toEqual({
+        background: 'linear-gradient(135deg, #007A33, #0F172A)',
+        fontId: 'classic',
+        fontClass: 'font-serif font-semibold tracking-normal',
+      });
+
+      // Legacy plain hex color continues to work seamlessly
+      expect(parseStatusTextStyle('#1E3A8A')).toEqual({
+        background: '#1E3A8A',
+        fontId: 'modern',
+        fontClass: 'font-sans font-bold tracking-tight',
+      });
+    });
+
+    it('groups active statuses by author, ordering stories ascending within each user and latest author first', () => {
+      const now = Date.now();
+      const baseUser = (id: string, name: string) => ({
+        id,
+        full_name: name,
+        admission_number: `ADM-${id}`,
+        serial_number: null,
+        phone_number: '08000000000',
+        avatar_url: null,
+        about: '',
+        department: 'Computer Science',
+        programme_level: 'ND 2',
+        is_verified: true,
+        account_status: 'active' as const,
+        is_online: true,
+        last_seen_at: null,
+        created_at: new Date(now - 5000).toISOString(),
+        updated_at: new Date(now - 5000).toISOString(),
+      });
+
+      const statuses = [
+        {
+          id: 's1',
+          user_id: 'a1',
+          status_type: 'text' as const,
+          text_content: 'Viewed story',
+          media_url: null,
+          storage_path: null,
+          privacy: 'everyone' as const,
+          background_color: '#007A33',
+          caption: null,
+          view_count: 1,
+          expires_at: new Date(now + 3600_000).toISOString(),
+          created_at: new Date(now - 4000).toISOString(),
+          profile: baseUser('a1', 'Viewed User'),
+          viewed_by_me: true,
+        },
+        {
+          id: 's2-older',
+          user_id: 'a2',
+          status_type: 'text' as const,
+          text_content: 'First story',
+          media_url: null,
+          storage_path: null,
+          privacy: 'everyone' as const,
+          background_color: '#1E3A8A',
+          caption: null,
+          view_count: 0,
+          expires_at: new Date(now + 3600_000).toISOString(),
+          created_at: new Date(now - 2000).toISOString(),
+          profile: baseUser('a2', 'Unread User'),
+          viewed_by_me: false,
+        },
+        {
+          id: 's2-newer',
+          user_id: 'a2',
+          status_type: 'text' as const,
+          text_content: 'Second story',
+          media_url: null,
+          storage_path: null,
+          privacy: 'everyone' as const,
+          background_color: '#1E3A8A',
+          caption: null,
+          view_count: 0,
+          expires_at: new Date(now + 3600_000).toISOString(),
+          created_at: new Date(now - 1000).toISOString(),
+          profile: baseUser('a2', 'Unread User'),
+          viewed_by_me: false,
+        },
+      ];
+
+      const groups = groupStatusesByAuthor(statuses);
+      expect(groups).toHaveLength(2);
+      expect(groups[0].userId).toBe('a2');
+      expect(groups[0].unviewedCount).toBe(2);
+      expect(groups[0].items.map((i) => i.id)).toEqual(['s2-older', 's2-newer']);
+      expect(groups[1].userId).toBe('a1');
+      expect(groups[1].unviewedCount).toBe(0);
+    });
+
+    it('keeps a single persistent remote audio element mounted when minimizing and expanding a call', () => {
+      const peer = {
+        id: 'peer-1',
+        full_name: 'Peer Student',
+        admission_number: '36299',
+        serial_number: 99,
+        phone_number: '08012345678',
+        avatar_url: null,
+        about: '',
+        department: 'Computer Science',
+        programme_level: 'ND 2',
+        is_verified: true,
+        account_status: 'active' as const,
+        is_online: true,
+        last_seen_at: null,
+        created_at: '2026-12-12T10:00:00Z',
+        updated_at: '2026-12-12T10:00:00Z',
+      };
+      const current = { ...peer, id: 'me-1', full_name: 'Current Student', admission_number: '36200' };
+
+      const { container } = render(
+        React.createElement(CallOverlay, {
+          session: {
+            callId: 'call-persist-1',
+            direction: 'incoming',
+            callType: 'voice',
+            peer,
+            conversationId: 'conv-1',
+          },
+          currentUser: current,
+          soundEnabled: false,
+          vibrationEnabled: false,
+          onClose: () => {},
+        })
+      );
+
+      const audioBefore = container.querySelector('audio');
+      expect(audioBefore).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Minimize call' }));
+      const audioMinimized = container.querySelector('audio');
+      expect(audioMinimized).toBe(audioBefore);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Expand call' }));
+      const audioExpanded = container.querySelector('audio');
+      expect(audioExpanded).toBe(audioBefore);
     });
   });
 

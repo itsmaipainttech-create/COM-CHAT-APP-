@@ -2,7 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   Camera,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Clock,
+  Download,
   Eye,
   Heart,
   Image as ImageIcon,
@@ -14,6 +19,7 @@ import {
   Send,
   Share2,
   Trash2,
+  Type,
   Video,
   Volume2,
   VolumeX,
@@ -41,11 +47,38 @@ interface StatusPanelProps {
   globalRole?: AppRole;
   allProfiles: Profile[];
   onStatusesChanged?: (activeUserIds: string[]) => void;
+  onReplySent?: () => void;
 }
 
-const BG_SWATCHES = ['#00843D', '#005F2B', '#0B2348', '#7C2D12', '#4C1D95'];
+export type StatusFontId = 'modern' | 'classic' | 'bold' | 'typewriter';
+
+export interface StatusFontPreset {
+  id: StatusFontId;
+  label: string;
+  className: string;
+}
+
+export const STATUS_FONT_PRESETS: StatusFontPreset[] = [
+  { id: 'modern', label: 'Modern', className: 'font-sans font-bold tracking-tight' },
+  { id: 'classic', label: 'Classic', className: 'font-serif font-semibold tracking-normal' },
+  { id: 'bold', label: 'Bold', className: 'font-display font-black tracking-tight uppercase' },
+  { id: 'typewriter', label: 'Mono', className: 'font-mono font-semibold tracking-wide' },
+];
+
+export const BG_SWATCHES: Array<{ id: string; value: string; label: string }> = [
+  { id: 'emerald', value: '#00843D', label: 'ZACAST Green' },
+  { id: 'forest', value: 'linear-gradient(135deg, #00843D 0%, #0B2348 100%)', label: 'Emerald Navy' },
+  { id: 'teal', value: 'linear-gradient(135deg, #0F766E 0%, #10B981 100%)', label: 'Teal Mint' },
+  { id: 'navy', value: '#0B2348', label: 'Midnight Navy' },
+  { id: 'sunset', value: 'linear-gradient(135deg, #9A3412 0%, #DC2626 100%)', label: 'Sunset Crimson' },
+  { id: 'royal', value: 'linear-gradient(135deg, #4C1D95 0%, #2563EB 100%)', label: 'Royal Violet' },
+  { id: 'gold', value: 'linear-gradient(135deg, #92400E 0%, #D97706 100%)', label: 'Warm Amber' },
+];
+
+const MAX_STATUS_TEXT_LENGTH = 350;
 const MAX_STATUS_VIDEO_BYTES = 25 * 1024 * 1024;
 const MAX_STATUS_IMAGE_BYTES = 15 * 1024 * 1024;
+const STORY_DURATION_MS = 5500;
 const STATUS_CACHE_PREFIX = 'zacast_cache_statuses_v2_';
 
 export function isStatusActive(status: Pick<StatusRecord, 'expires_at'>, nowMs = Date.now()): boolean {
@@ -62,6 +95,82 @@ export function formatStatusExpiryRemaining(expiresAt: string, nowMs = Date.now(
   return `${hours}h left`;
 }
 
+export function encodeStatusTextStyle(background: string, fontId: StatusFontId): string {
+  if (fontId === 'modern' && !background.includes('|')) {
+    return background;
+  }
+  return `${background}|font:${fontId}`;
+}
+
+export function parseStatusTextStyle(raw?: string | null): {
+  background: string;
+  fontId: StatusFontId;
+  fontClass: string;
+} {
+  const fallbackBg = '#00843D';
+  if (!raw) {
+    return {
+      background: fallbackBg,
+      fontId: 'modern',
+      fontClass: STATUS_FONT_PRESETS[0].className,
+    };
+  }
+  const markerIdx = raw.lastIndexOf('|font:');
+  if (markerIdx === -1) {
+    return {
+      background: raw || fallbackBg,
+      fontId: 'modern',
+      fontClass: STATUS_FONT_PRESETS[0].className,
+    };
+  }
+  const background = raw.slice(0, markerIdx).trim() || fallbackBg;
+  const fontRaw = raw.slice(markerIdx + 6).trim() as StatusFontId;
+  const matched = STATUS_FONT_PRESETS.find((f) => f.id === fontRaw) || STATUS_FONT_PRESETS[0];
+  return {
+    background,
+    fontId: matched.id,
+    fontClass: matched.className,
+  };
+}
+
+export interface StatusUserGroup {
+  userId: string;
+  profile?: Profile;
+  items: StatusRecord[];
+  unviewedCount: number;
+  latestCreatedAt: string;
+}
+
+export function groupStatusesByAuthor(items: StatusRecord[]): StatusUserGroup[] {
+  const map = new Map<string, StatusUserGroup>();
+  // Sort ascending inside each user's story reel so older stories play before newer ones
+  const sortedAsc = [...items].sort(
+    (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+  );
+  for (const st of sortedAsc) {
+    let group = map.get(st.user_id);
+    if (!group) {
+      group = {
+        userId: st.user_id,
+        profile: st.profile,
+        items: [],
+        unviewedCount: 0,
+        latestCreatedAt: st.created_at,
+      };
+      map.set(st.user_id, group);
+    }
+    if (!group.profile && st.profile) group.profile = st.profile;
+    group.items.push(st);
+    if (!st.viewed_by_me) group.unviewedCount += 1;
+    if (new Date(st.created_at).getTime() > new Date(group.latestCreatedAt).getTime()) {
+      group.latestCreatedAt = st.created_at;
+    }
+  }
+  return Array.from(map.values()).sort(
+    (a, b) => new Date(b.latestCreatedAt).getTime() - new Date(a.latestCreatedAt).getTime()
+  );
+}
+
 function getPrivacyLabel(privacy: StatusPrivacy): string {
   if (privacy === 'contacts') return 'My contacts';
   if (privacy === 'selected') return 'Selected';
@@ -73,6 +182,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
   globalRole = 'user',
   allProfiles,
   onStatusesChanged,
+  onReplySent,
 }) => {
   const myStrictLevel = normalizeStrictProgrammeLevel(currentUser.programme_level);
   const statusCacheKey = `${STATUS_CACHE_PREFIX}${currentUser.id}_${currentUser.department_id || 'cs'}_${myStrictLevel}`;
@@ -88,6 +198,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
     }
   });
   const [mutedIds, setMutedIds] = useState<Set<string>>(new Set());
+  const [mutedExpanded, setMutedExpanded] = useState(false);
   const [loading, setLoading] = useState(statuses.length === 0);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -99,7 +210,8 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
   const [createOpen, setCreateOpen] = useState(false);
   const [statusType, setStatusType] = useState<'text' | 'image' | 'video'>('text');
   const [textContent, setTextContent] = useState('');
-  const [bgColor, setBgColor] = useState(BG_SWATCHES[0]);
+  const [bgStyle, setBgStyle] = useState(BG_SWATCHES[0].value);
+  const [fontId, setFontId] = useState<StatusFontId>('modern');
   const [caption, setCaption] = useState('');
   const [privacy, setPrivacy] = useState<StatusPrivacy>('everyone');
   const [selectedAudience, setSelectedAudience] = useState<string[]>([]);
@@ -108,20 +220,37 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
   const [uploadProgressText, setUploadProgressText] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Viewer modal
-  const [activeViewer, setActiveViewer] = useState<StatusRecord | null>(null);
+  // Fullscreen Story Carousel Viewer
+  const [viewerReelIds, setViewerReelIds] = useState<string[]>([]);
+  const [viewerIndex, setViewerIndex] = useState(0);
+  const [storyProgress, setStoryProgress] = useState(0); // 0..100
+  const [storyPaused, setStoryPaused] = useState(false);
   const [videoMuted, setVideoMuted] = useState(false);
   const [videoPaused, setVideoPaused] = useState(false);
   const [viewerNotice, setViewerNotice] = useState<string | null>(null);
+  const [replyText, setReplyText] = useState('');
+  const [sendingReply, setSendingReply] = useState(false);
+  const [replyFocused, setReplyFocused] = useState(false);
   const [viewersList, setViewersList] = useState<
     Array<{ viewer_id: string; viewed_at: string; profile?: Profile }>
   >([]);
 
   const previewUrlsRef = useRef<string[]>([]);
   const viewerVideoRef = useRef<HTMLVideoElement | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const replyInputRef = useRef<HTMLInputElement | null>(null);
+
+  const showTimedViewerNotice = useCallback((msg: string, ms = 2200) => {
+    if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+    setViewerNotice(msg);
+    noticeTimerRef.current = window.setTimeout(() => {
+      setViewerNotice(null);
+    }, ms);
+  }, []);
 
   useEffect(() => {
     return () => {
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
       for (const u of previewUrlsRef.current) {
         URL.revokeObjectURL(u);
       }
@@ -162,7 +291,6 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
   const loadStatuses = useCallback(async () => {
     setLoading(true);
     try {
-      // Run expired cleanup in background so opening Status tab is instant
       void purgeOwnExpiredStatuses();
       const nowIso = new Date().toISOString();
       const [{ data: statusRows, error }, { data: myViews }, { data: muteRows }] = await Promise.all([
@@ -207,23 +335,32 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         viewCountMap.set(v.status_id, (viewCountMap.get(v.status_id) || 0) + 1);
       }
 
-      const likeCountMap = new Map<string, number>();
-      const likedByMeSet = new Set<string>();
+      const reactionCountsMap = new Map<string, Record<string, number>>();
+      const myReactionMap = new Map<string, string>();
       for (const rx of reactionsRes.data || []) {
-        if (rx.reaction === '❤️') {
-          likeCountMap.set(rx.status_id, (likeCountMap.get(rx.status_id) || 0) + 1);
-          if (rx.user_id === currentUser.id) likedByMeSet.add(rx.status_id);
+        const counts = reactionCountsMap.get(rx.status_id) || {};
+        counts[rx.reaction] = (counts[rx.reaction] || 0) + 1;
+        reactionCountsMap.set(rx.status_id, counts);
+        if (rx.user_id === currentUser.id) {
+          myReactionMap.set(rx.status_id, rx.reaction);
         }
       }
 
-      const finalRows = rows.map((r) => ({
-        ...r,
-        viewed_by_me: viewedSet.has(r.id),
-        views_count: viewCountMap.get(r.id) ?? 0,
-        likes_count: likeCountMap.get(r.id) ?? 0,
-        liked_by_me: likedByMeSet.has(r.id),
-        signed_url: r.storage_path ? urlMap[r.storage_path] : undefined,
-      }));
+      const finalRows: StatusRecord[] = rows.map((r) => {
+        const counts = reactionCountsMap.get(r.id) || {};
+        const myRx = myReactionMap.get(r.id) || null;
+        return {
+          ...r,
+          viewed_by_me: viewedSet.has(r.id),
+          views_count: viewCountMap.get(r.id) ?? 0,
+          likes_count: counts['❤️'] ?? 0,
+          liked_by_me: myRx === '❤️',
+          my_reaction: myRx,
+          reaction_counts: counts,
+          signed_url: r.storage_path ? urlMap[r.storage_path] : undefined,
+        };
+      });
+
       setStatuses(finalRows);
       try {
         localStorage.setItem(statusCacheKey, JSON.stringify(finalRows));
@@ -257,6 +394,20 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
     return () => clearInterval(timer);
   }, []);
 
+  const activeStatuses = useMemo(
+    () => statuses.filter((s) => isStatusActive(s, nowMs)),
+    [statuses, nowMs]
+  );
+
+  // Active status currently displayed in the carousel
+  const viewerReel = useMemo(() => {
+    if (viewerReelIds.length === 0) return [];
+    const byId = new Map(activeStatuses.map((s) => [s.id, s]));
+    return viewerReelIds.map((id) => byId.get(id)).filter((s): s is StatusRecord => Boolean(s));
+  }, [activeStatuses, viewerReelIds]);
+
+  const activeViewer = viewerReel[viewerIndex] || null;
+
   useEffect(() => {
     const hasNewlyExpiredOwn = statuses.some(
       (s) => s.user_id === currentUser.id && !isStatusActive(s, nowMs)
@@ -271,10 +422,165 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         return kept;
       });
     }
-    if (activeViewer && !isStatusActive(activeViewer, nowMs)) {
-      setActiveViewer(null);
+    if (viewerReelIds.length > 0 && viewerReel.length === 0) {
+      setViewerReelIds([]);
+      setViewerIndex(0);
+    } else if (viewerIndex >= viewerReel.length && viewerReel.length > 0) {
+      setViewerIndex(viewerReel.length - 1);
     }
-  }, [nowMs, statuses, activeViewer, currentUser.id, onStatusesChanged, purgeOwnExpiredStatuses]);
+  }, [
+    nowMs,
+    statuses,
+    viewerReelIds.length,
+    viewerReel.length,
+    viewerIndex,
+    currentUser.id,
+    onStatusesChanged,
+    purgeOwnExpiredStatuses,
+  ]);
+
+  const closeViewer = useCallback(() => {
+    setViewerReelIds([]);
+    setViewerIndex(0);
+    setStoryProgress(0);
+    setStoryPaused(false);
+    setReplyText('');
+    setReplyFocused(false);
+    setViewerNotice(null);
+  }, []);
+
+  const recordViewAndLoadViewers = useCallback(
+    async (st: StatusRecord) => {
+      if (st.user_id !== currentUser.id) {
+        if (!st.viewed_by_me) {
+          setStatuses((prev) =>
+            prev.map((x) => (x.id === st.id ? { ...x, viewed_by_me: true } : x))
+          );
+          await supabase
+            .from('status_views')
+            .upsert({ status_id: st.id, viewer_id: currentUser.id }, { onConflict: 'status_id,viewer_id' });
+        }
+        setViewersList([]);
+      } else {
+        const { data } = await supabase
+          .from('status_views')
+          .select('viewer_id, viewed_at, profile:profiles!status_views_viewer_id_fkey(*)')
+          .eq('status_id', st.id)
+          .order('viewed_at', { ascending: false });
+        const rows = (data || []) as unknown as Array<{
+          viewer_id: string;
+          viewed_at: string;
+          profile?: Profile;
+        }>;
+        setViewersList(rows);
+        setStatuses((prev) =>
+          prev.map((x) => (x.id === st.id ? { ...x, views_count: rows.length } : x))
+        );
+      }
+    },
+    [currentUser.id]
+  );
+
+  // Sync view & viewers whenever the active story item changes
+  useEffect(() => {
+    if (!activeViewer) return;
+    setVideoMuted(false);
+    setVideoPaused(false);
+    setStoryProgress(0);
+    setReplyText('');
+    void recordViewAndLoadViewers(activeViewer);
+  }, [activeViewer?.id, recordViewAndLoadViewers]);
+
+  const goToNextStory = useCallback(() => {
+    if (viewerIndex + 1 < viewerReel.length) {
+      setViewerIndex((i) => i + 1);
+      setStoryProgress(0);
+      return;
+    }
+    closeViewer();
+  }, [closeViewer, viewerIndex, viewerReel.length]);
+
+  const goToPrevStory = useCallback(() => {
+    if (viewerIndex > 0) {
+      setViewerIndex((i) => i - 1);
+      setStoryProgress(0);
+    } else {
+      setStoryProgress(0);
+    }
+  }, [viewerIndex]);
+
+  // Timed auto-advance for text & image stories (pauses when held, paused, typing a reply, or video playing)
+  useEffect(() => {
+    if (!activeViewer) return;
+    if (storyPaused || replyFocused || videoPaused) return;
+    if (activeViewer.status_type === 'video') return;
+
+    const tickMs = 80;
+    const step = (tickMs / STORY_DURATION_MS) * 100;
+    const id = window.setInterval(() => {
+      setStoryProgress((prev) => {
+        if (prev + step >= 100) {
+          goToNextStory();
+          return 0;
+        }
+        return prev + step;
+      });
+    }, tickMs);
+    return () => window.clearInterval(id);
+  }, [activeViewer, goToNextStory, replyFocused, storyPaused, videoPaused]);
+
+  // Keyboard navigation inside fullscreen viewer
+  useEffect(() => {
+    if (!activeViewer) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (replyFocused) {
+        if (e.key === 'Escape') {
+          replyInputRef.current?.blur();
+        }
+        return;
+      }
+      if (e.key === 'Escape') closeViewer();
+      else if (e.key === 'ArrowRight') goToNextStory();
+      else if (e.key === 'ArrowLeft') goToPrevStory();
+      else if (e.key === ' ') {
+        e.preventDefault();
+        setStoryPaused((p) => !p);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeViewer, closeViewer, goToNextStory, goToPrevStory, replyFocused]);
+
+  const openReelAt = (reel: StatusRecord[], startIndex = 0) => {
+    if (reel.length === 0) return;
+    const safeIdx = Math.max(0, Math.min(startIndex, reel.length - 1));
+    setViewerReelIds(reel.map((s) => s.id));
+    setViewerIndex(safeIdx);
+    setStoryProgress(0);
+    setStoryPaused(false);
+    setViewerNotice(null);
+  };
+
+  const openUserGroupViewer = (group: StatusUserGroup) => {
+    const firstUnviewedIdx = group.items.findIndex((s) => !s.viewed_by_me);
+    openReelAt(group.items, firstUnviewedIdx >= 0 ? firstUnviewedIdx : 0);
+  };
+
+  const openStatusViewer = (st: StatusRecord) => {
+    if (st.user_id === currentUser.id) {
+      const ownOrdered = [...myStatuses].sort(
+        (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+      );
+      const idx = ownOrdered.findIndex((s) => s.id === st.id);
+      openReelAt(ownOrdered.length > 0 ? ownOrdered : [st], Math.max(0, idx));
+      return;
+    }
+    const peerStatuses = activeStatuses
+      .filter((s) => s.user_id === st.user_id)
+      .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+    const idx = peerStatuses.findIndex((s) => s.id === st.id);
+    openReelAt(peerStatuses.length > 0 ? peerStatuses : [st], Math.max(0, idx));
+  };
 
   const openCreateWithType = (type: 'text' | 'image' | 'video') => {
     setStatusType(type);
@@ -346,11 +652,14 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
 
       setUploadProgressText('Finalizing status...');
       const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      const encodedTextStyle =
+        statusType === 'text' ? encodeStatusTextStyle(bgStyle, fontId) : null;
+
       const baseInsertPayload: Record<string, unknown> = {
         user_id: currentUser.id,
         status_type: statusType,
         text_content: statusType === 'text' ? textContent.trim() : null,
-        background_color: statusType === 'text' ? bgColor : null,
+        background_color: encodedTextStyle,
         storage_path: storagePath,
         caption: statusType !== 'text' ? caption.trim() || null : null,
         privacy,
@@ -387,7 +696,6 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         }
       }
 
-      // Optimistically insert into UI right away so publishing finishes instantaneously
       const optimisticRecord: StatusRecord = {
         ...(inserted as StatusRecord),
         profile: currentUser,
@@ -395,6 +703,8 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         viewed_by_me: false,
         likes_count: 0,
         liked_by_me: false,
+        my_reaction: null,
+        reaction_counts: {},
         signed_url: localPreviewUrl,
       };
       setStatuses((prev) => {
@@ -403,7 +713,6 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         return next;
       });
 
-      // Sign persistent URL in background
       if (storagePath) {
         void signSingleStorageUrl('status-media', storagePath, 3600).then((signed) => {
           if (!signed) return;
@@ -433,60 +742,112 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
     }
   };
 
-  const openStatusViewer = async (st: StatusRecord) => {
-    setVideoMuted(false);
-    setVideoPaused(false);
-    setViewerNotice(null);
-    setActiveViewer(st);
-    if (st.user_id !== currentUser.id) {
-      await supabase
-        .from('status_views')
-        .upsert({ status_id: st.id, viewer_id: currentUser.id }, { onConflict: 'status_id,viewer_id' });
-      setStatuses((prev) => prev.map((x) => (x.id === st.id ? { ...x, viewed_by_me: true } : x)));
-      setViewersList([]);
-    } else {
-      const { data } = await supabase
-        .from('status_views')
-        .select('viewer_id, viewed_at, profile:profiles!status_views_viewer_id_fkey(*)')
-        .eq('status_id', st.id)
-        .order('viewed_at', { ascending: false });
-      const rows = (data || []) as unknown as Array<{
-        viewer_id: string;
-        viewed_at: string;
-        profile?: Profile;
-      }>;
-      setViewersList(rows);
+  const applyLocalReaction = useCallback(
+    (statusId: string, emoji: string) => {
       setStatuses((prev) =>
-        prev.map((x) => (x.id === st.id ? { ...x, views_count: rows.length } : x))
+        prev.map((item) => {
+          if (item.id !== statusId) return item;
+          const prevRx = item.my_reaction || (item.liked_by_me ? '❤️' : null);
+          const nextCounts: Record<string, number> = { ...(item.reaction_counts || {}) };
+          if (prevRx && nextCounts[prevRx]) {
+            nextCounts[prevRx] = Math.max(0, nextCounts[prevRx] - 1);
+            if (nextCounts[prevRx] === 0) delete nextCounts[prevRx];
+          }
+          const isTogglingOff = prevRx === emoji;
+          const nextMyRx = isTogglingOff ? null : emoji;
+          if (nextMyRx) {
+            nextCounts[nextMyRx] = (nextCounts[nextMyRx] || 0) + 1;
+          }
+          return {
+            ...item,
+            my_reaction: nextMyRx,
+            reaction_counts: nextCounts,
+            liked_by_me: nextMyRx === '❤️',
+            likes_count: nextCounts['❤️'] ?? 0,
+          };
+        })
+      );
+    },
+    []
+  );
+
+  const handleReactStatus = async (st: StatusRecord, emoji: string) => {
+    const prevRx = st.my_reaction || (st.liked_by_me ? '❤️' : null);
+    const removing = prevRx === emoji;
+    applyLocalReaction(st.id, emoji);
+
+    try {
+      if (removing) {
+        const { error } = await supabase
+          .from('status_reactions')
+          .delete()
+          .eq('status_id', st.id)
+          .eq('user_id', currentUser.id);
+        if (error) throw error;
+        showTimedViewerNotice('Reaction removed', 1400);
+      } else {
+        const { error } = await supabase
+          .from('status_reactions')
+          .upsert(
+            { status_id: st.id, user_id: currentUser.id, reaction: emoji },
+            { onConflict: 'status_id,user_id' }
+          );
+        if (error) throw error;
+        showTimedViewerNotice(`Reacted ${emoji}`, 1600);
+      }
+    } catch (err) {
+      // Roll back optimistic toggle on server error
+      applyLocalReaction(st.id, emoji);
+      showTimedViewerNotice(
+        extractSupabaseErrorMessage(err, 'Could not save reaction.'),
+        2200
       );
     }
   };
 
-  const handleToggleLikeStatus = async (st: StatusRecord) => {
-    const currentlyLiked = Boolean(st.liked_by_me);
-    const nextLikesCount = Math.max(0, (st.likes_count || 0) + (currentlyLiked ? -1 : 1));
-    setActiveViewer((prev) =>
-      prev && prev.id === st.id ? { ...prev, liked_by_me: !currentlyLiked, likes_count: nextLikesCount } : prev
-    );
-    setStatuses((prev) =>
-      prev.map((item) =>
-        item.id === st.id ? { ...item, liked_by_me: !currentlyLiked, likes_count: nextLikesCount } : item
-      )
-    );
+  const handleSendStatusReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeViewer || activeViewer.user_id === currentUser.id) return;
+    const text = replyText.trim();
+    if (!text || sendingReply) return;
 
-    if (currentlyLiked) {
-      await supabase
-        .from('status_reactions')
-        .delete()
-        .eq('status_id', st.id)
-        .eq('user_id', currentUser.id);
-    } else {
-      await supabase
-        .from('status_reactions')
-        .upsert(
-          { status_id: st.id, user_id: currentUser.id, reaction: '❤️' },
-          { onConflict: 'status_id,user_id' }
-        );
+    setSendingReply(true);
+    try {
+      const { data: convId, error: rpcErr } = await supabase.rpc(
+        'get_or_create_direct_conversation',
+        { p_other_user_id: activeViewer.user_id }
+      );
+      if (rpcErr || !convId) throw rpcErr || new Error('Could not open direct chat.');
+
+      const snippetRaw =
+        activeViewer.status_type === 'text'
+          ? activeViewer.text_content || 'Text status'
+          : activeViewer.caption || `${activeViewer.status_type.toUpperCase()} status`;
+      const snippet = snippetRaw.trim().slice(0, 72);
+      const body = `Status reply ("${snippet}${snippetRaw.length > 72 ? '...' : ''}"):\n${text}`;
+
+      const { error: msgErr } = await supabase.from('messages').insert({
+        conversation_id: convId,
+        sender_id: currentUser.id,
+        message_type: 'text',
+        body,
+      });
+      if (msgErr) throw msgErr;
+
+      setReplyText('');
+      setReplyFocused(false);
+      replyInputRef.current?.blur();
+      showTimedViewerNotice(
+        `Reply sent to ${activeViewer.profile?.full_name?.split(' ')[0] || 'classmate'}!`
+      );
+      onReplySent?.();
+    } catch (err) {
+      showTimedViewerNotice(
+        extractSupabaseErrorMessage(err, 'Could not send status reply.'),
+        2600
+      );
+    } finally {
+      setSendingReply(false);
     }
   };
 
@@ -512,37 +873,63 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
     }
     try {
       await navigator.clipboard?.writeText(`${shareText}\n${shareUrl}`.trim());
-      setViewerNotice('Status link & text copied to share!');
-      setTimeout(() => setViewerNotice(null), 2400);
+      showTimedViewerNotice('Status link & text copied to share!');
     } catch {
-      setViewerNotice('Could not copy status link.');
+      showTimedViewerNotice('Could not copy status link.');
     }
   };
 
-  const handleReactStatus = async (st: StatusRecord, emoji: string) => {
-    if (emoji === '❤️') {
-      await handleToggleLikeStatus(st);
-      return;
-    }
-    await supabase
-      .from('status_reactions')
-      .upsert(
-        { status_id: st.id, user_id: currentUser.id, reaction: emoji },
-        { onConflict: 'status_id,user_id' }
-      );
-    setViewerNotice(`Sent ${emoji}`);
-    setTimeout(() => setViewerNotice(null), 1800);
+  const handleDownloadStatusMedia = (st: StatusRecord) => {
+    if (!st.signed_url) return;
+    const ext = st.status_type === 'video' ? 'mp4' : 'jpg';
+    const a = document.createElement('a');
+    a.href = st.signed_url;
+    a.download = `zacast-status-${st.id.slice(0, 8)}.${ext}`;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    showTimedViewerNotice('Downloading status media...');
   };
 
   const handleMuteUser = async (userId: string) => {
-    await supabase.from('status_mutes').upsert({ user_id: currentUser.id, muted_user_id: userId });
-    setActiveViewer(null);
+    const { error } = await supabase
+      .from('status_mutes')
+      .upsert(
+        { user_id: currentUser.id, muted_user_id: userId },
+        { onConflict: 'user_id,muted_user_id' }
+      );
+    if (error) {
+      showTimedViewerNotice(extractSupabaseErrorMessage(error, 'Could not mute user.'));
+      return;
+    }
+    closeViewer();
     setMutedIds((prev) => new Set(prev).add(userId));
+  };
+
+  const handleUnmuteUser = async (userId: string) => {
+    const { error } = await supabase
+      .from('status_mutes')
+      .delete()
+      .eq('user_id', currentUser.id)
+      .eq('muted_user_id', userId);
+    if (error) {
+      setErrorMsg(extractSupabaseErrorMessage(error, 'Could not unmute user.'));
+      return;
+    }
+    setMutedIds((prev) => {
+      const next = new Set(prev);
+      next.delete(userId);
+      return next;
+    });
   };
 
   const handleDeleteOwnStatus = async (st: StatusRecord) => {
     setMyStatusActionTarget(null);
-    if (activeViewer?.id === st.id) setActiveViewer(null);
+    if (activeViewer?.id === st.id) {
+      goToNextStory();
+    }
     setStatuses((prev) => prev.filter((item) => item.id !== st.id));
 
     if (st.storage_path) {
@@ -551,29 +938,41 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
     await supabase.from('statuses').delete().eq('id', st.id).eq('user_id', currentUser.id);
   };
 
-  const activeStatuses = useMemo(
-    () => statuses.filter((s) => isStatusActive(s, nowMs)),
-    [statuses, nowMs]
-  );
-
   const myStatuses = useMemo(
     () => activeStatuses.filter((s) => s.user_id === currentUser.id),
     [activeStatuses, currentUser.id]
   );
-  const recentOthers = useMemo(
+
+  const peerGroups = useMemo(
     () =>
-      activeStatuses.filter(
-        (s) => s.user_id !== currentUser.id && !mutedIds.has(s.user_id) && !s.viewed_by_me
+      groupStatusesByAuthor(
+        activeStatuses.filter((s) => s.user_id !== currentUser.id && !mutedIds.has(s.user_id))
       ),
     [activeStatuses, currentUser.id, mutedIds]
   );
-  const viewedOthers = useMemo(
-    () =>
-      activeStatuses.filter(
-        (s) => s.user_id !== currentUser.id && !mutedIds.has(s.user_id) && s.viewed_by_me
-      ),
-    [activeStatuses, currentUser.id, mutedIds]
+
+  const recentGroups = useMemo(
+    () => peerGroups.filter((g) => g.unviewedCount > 0),
+    [peerGroups]
   );
+
+  const viewedGroups = useMemo(
+    () => peerGroups.filter((g) => g.unviewedCount === 0),
+    [peerGroups]
+  );
+
+  const mutedUsersList = useMemo(() => {
+    const profileMap = new Map(allProfiles.map((p) => [p.id, p]));
+    return Array.from(mutedIds).map((uid) => {
+      const fromStatus = activeStatuses.find((s) => s.user_id === uid)?.profile;
+      const prof = fromStatus || profileMap.get(uid);
+      const count = activeStatuses.filter((s) => s.user_id === uid).length;
+      return { userId: uid, profile: prof, activeCount: count };
+    });
+  }, [activeStatuses, allProfiles, mutedIds]);
+
+  const activeCreatorFont =
+    STATUS_FONT_PRESETS.find((f) => f.id === fontId) || STATUS_FONT_PRESETS[0];
 
   return (
     <div className="relative h-full w-full max-w-full overflow-hidden flex flex-col bg-[#F4F6F8] dark:bg-[#0B141A]">
@@ -625,6 +1024,8 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                 <div className="divide-y divide-slate-200/80 dark:divide-slate-800 bg-white dark:bg-slate-900 sm:mt-4 sm:rounded-2xl sm:border sm:border-slate-200 dark:sm:border-slate-800 overflow-hidden">
                   {myStatuses.map((st) => {
                     const count = st.views_count ?? 0;
+                    const rxTotal = Object.values(st.reaction_counts || {}).reduce((acc, n) => acc + n, 0);
+                    const parsedText = parseStatusTextStyle(st.background_color);
                     return (
                       <div
                         key={st.id}
@@ -632,13 +1033,12 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                       >
                         <button
                           type="button"
-                          onClick={() => void openStatusViewer(st)}
+                          onClick={() => openStatusViewer(st)}
                           className="flex items-center gap-3.5 flex-1 min-w-0 text-left cursor-pointer"
                         >
-                          {/* Circular 48px status thumbnail */}
                           {st.status_type === 'text' ? (
                             <div
-                              style={{ backgroundColor: st.background_color || '#0B2348' }}
+                              style={{ background: parsedText.background }}
                               className="w-12 h-12 rounded-full flex items-center justify-center p-1.5 text-center text-[7px] leading-tight font-medium text-white shrink-0 overflow-hidden shadow-2xs"
                             >
                               <span className="line-clamp-3 break-words">{st.text_content}</span>
@@ -660,12 +1060,14 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                           )}
 
                           <div className="min-w-0 flex-1">
-                            <p className="text-sm font-bold text-[#0B2348] dark:text-white flex items-center gap-1.5">
+                            <p className="text-sm font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
                               <span className="tabular-nums">
                                 {count} {count === 1 ? 'view' : 'views'}
                               </span>
-                              {count > 0 && (
-                                <Heart className="w-3.5 h-3.5 text-[#087A45] fill-[#087A45] inline shrink-0" />
+                              {rxTotal > 0 && (
+                                <span className="text-xs font-semibold text-[#087A45] dark:text-emerald-400 tabular-nums">
+                                  · {rxTotal} {rxTotal === 1 ? 'reaction' : 'reactions'}
+                                </span>
                               )}
                             </p>
                             <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
@@ -696,7 +1098,6 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
             </div>
           </div>
 
-          {/* Dual WhatsApp-style FABs: Text Pencil + Photo/Video Camera */}
           <div className="absolute bottom-5 right-4 z-10 flex flex-col items-center gap-3">
             <button
               type="button"
@@ -720,20 +1121,30 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         </div>
       ) : (
         /* Main Status Updates View */
-        <div className="h-full overflow-y-auto scroll-smooth-touch p-4 sm:p-6">
+        <div className="relative h-full overflow-y-auto scroll-smooth-touch p-4 sm:p-6 pb-24">
           <div className="max-w-3xl mx-auto space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
                 <h2 className="text-lg font-bold text-[#0B2348] dark:text-white">Status Updates</h2>
-                <p className="text-xs text-slate-500">Updates are deleted automatically after 24 hours</p>
+                <p className="text-xs text-slate-500">Updates disappear automatically after 24 hours</p>
               </div>
-              <button
-                type="button"
-                onClick={() => openCreateWithType('text')}
-                className="min-h-[42px] px-4 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
-              >
-                <Plus className="w-4 h-4" /> Add Status
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => openCreateWithType('image')}
+                  aria-label="Add photo or video status"
+                  className="min-h-[42px] px-3.5 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] text-[#0B2348] dark:text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Camera className="w-4 h-4 text-[#087A45]" /> Media
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openCreateWithType('text')}
+                  className="min-h-[42px] px-4 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" /> Add Status
+                </button>
+              </div>
             </div>
 
             {errorMsg && (
@@ -771,82 +1182,162 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
               </button>
 
               {myStatuses.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowMyStatusView(true)}
-                  aria-label="Manage my statuses"
-                  className="p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 shrink-0 cursor-pointer"
-                >
-                  <MoreVertical className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-
-            {/* Recent Updates */}
-            <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800">
-                <h3 className="text-xs font-bold text-slate-600 dark:text-slate-300">Recent Updates</h3>
-              </div>
-              {loading ? (
-                <div className="p-6 text-center text-xs text-slate-500">Loading status updates...</div>
-              ) : recentOthers.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-500">No unseen updates right now.</div>
-              ) : (
-                <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {recentOthers.map((st) => (
-                    <button
-                      key={st.id}
-                      type="button"
-                      onClick={() => void openStatusViewer(st)}
-                      className="w-full px-4 py-3 flex items-center gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 text-left cursor-pointer"
-                    >
-                      <Avatar
-                        src={st.profile?.avatar_url}
-                        name={st.profile?.full_name || 'Student'}
-                        size="md"
-                        hasActiveStatus
-                        statusViewed={false}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">
-                          {st.profile?.full_name || 'Student'}
-                        </p>
-                        <p className="text-xs text-slate-500">
-                          {formatTimeShort(st.created_at)} · {formatStatusExpiryRemaining(st.expires_at, nowMs)}
-                        </p>
-                      </div>
-                    </button>
-                  ))}
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => openStatusViewer(myStatuses[myStatuses.length - 1])}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#E6F4EC] dark:bg-[#005C4B] text-[#087A45] dark:text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Play
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowMyStatusView(true)}
+                    aria-label="Manage my statuses"
+                    className="p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 shrink-0 cursor-pointer"
+                  >
+                    <MoreVertical className="w-4 h-4" />
+                  </button>
                 </div>
               )}
             </div>
 
-            {/* Viewed Updates */}
-            {viewedOthers.length > 0 && (
+            {/* Recent Updates (Grouped per Author) */}
+            <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                <h3 className="text-xs font-bold text-slate-600 dark:text-slate-300">Recent Updates</h3>
+                {recentGroups.length > 0 && (
+                  <span className="text-[11px] font-semibold text-[#087A45] dark:text-[#00A884] tabular-nums">
+                    {recentGroups.length} {recentGroups.length === 1 ? 'person' : 'people'}
+                  </span>
+                )}
+              </div>
+              {loading ? (
+                <div className="p-6 text-center text-xs text-slate-500">Loading status updates...</div>
+              ) : recentGroups.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500">No unseen updates right now.</div>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {recentGroups.map((group) => {
+                    const latest = group.items[group.items.length - 1];
+                    return (
+                      <button
+                        key={group.userId}
+                        type="button"
+                        onClick={() => openUserGroupViewer(group)}
+                        className="w-full px-4 py-3 flex items-center gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 text-left cursor-pointer"
+                      >
+                        <Avatar
+                          src={group.profile?.avatar_url}
+                          name={group.profile?.full_name || 'Student'}
+                          size="md"
+                          hasActiveStatus
+                          statusViewed={false}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">
+                              {group.profile?.full_name || 'Student'}
+                            </p>
+                            <span className="text-[11px] font-semibold text-[#087A45] dark:text-[#00A884] shrink-0 tabular-nums">
+                              {group.items.length > 1
+                                ? `${group.unviewedCount}/${group.items.length} new`
+                                : 'New'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-500">
+                            {formatTimeShort(latest.created_at)} · {formatStatusExpiryRemaining(latest.expires_at, nowMs)}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Viewed Updates (Grouped per Author) */}
+            {viewedGroups.length > 0 && (
               <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] overflow-hidden">
                 <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800">
                   <h3 className="text-xs font-bold text-slate-500">Viewed Updates</h3>
                 </div>
                 <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {viewedOthers.map((st) => (
-                    <button
-                      key={st.id}
-                      type="button"
-                      onClick={() => void openStatusViewer(st)}
-                      className="w-full px-4 py-3 flex items-center gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 text-left cursor-pointer"
-                    >
-                      <div className="p-0.5 rounded-full border-2 border-slate-300 dark:border-slate-600 shrink-0">
-                        <Avatar src={st.profile?.avatar_url} name={st.profile?.full_name || 'Student'} size="md" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm font-semibold text-slate-700 dark:text-slate-200 truncate">
-                          {st.profile?.full_name || 'Student'}
-                        </p>
-                        <p className="text-xs text-slate-500">{formatTimeShort(st.created_at)}</p>
-                      </div>
-                    </button>
-                  ))}
+                  {viewedGroups.map((group) => {
+                    const latest = group.items[group.items.length - 1];
+                    return (
+                      <button
+                        key={group.userId}
+                        type="button"
+                        onClick={() => openUserGroupViewer(group)}
+                        className="w-full px-4 py-3 flex items-center gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 text-left cursor-pointer"
+                      >
+                        <div className="p-0.5 rounded-full border-2 border-slate-300 dark:border-slate-600 shrink-0">
+                          <Avatar src={group.profile?.avatar_url} name={group.profile?.full_name || 'Student'} size="md" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-semibold text-slate-700 dark:text-slate-200 truncate">
+                            {group.profile?.full_name || 'Student'}
+                          </p>
+                          <p className="text-xs text-slate-500">
+                            {formatTimeShort(latest.created_at)}
+                            {group.items.length > 1 ? ` · ${group.items.length} updates` : ''}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
+              </div>
+            )}
+
+            {/* Muted Updates (Unmute Management) */}
+            {mutedUsersList.length > 0 && (
+              <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setMutedExpanded((v) => !v)}
+                  className="w-full px-4 py-3 flex items-center justify-between text-left cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                >
+                  <span className="text-xs font-bold text-slate-500">
+                    Muted Updates ({mutedUsersList.length})
+                  </span>
+                  {mutedExpanded ? (
+                    <ChevronUp className="w-4 h-4 text-slate-400" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-400" />
+                  )}
+                </button>
+                {mutedExpanded && (
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 border-t border-slate-100 dark:border-slate-800">
+                    {mutedUsersList.map((m) => (
+                      <div key={m.userId} className="px-4 py-3 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0 opacity-75">
+                          <Avatar
+                            src={m.profile?.avatar_url}
+                            name={m.profile?.full_name || 'Classmate'}
+                            size="sm"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-slate-700 dark:text-slate-200 truncate">
+                              {m.profile?.full_name || 'Classmate'}
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              {m.activeCount > 0 ? `${m.activeCount} active update(s)` : 'Muted'}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleUnmuteUser(m.userId)}
+                          className="min-h-[36px] px-3 rounded-xl bg-[#E6F4EC] dark:bg-[#005C4B] text-[#087A45] dark:text-white text-xs font-bold cursor-pointer shrink-0"
+                        >
+                          Unmute
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -875,7 +1366,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                 onClick={() => {
                   const target = myStatusActionTarget;
                   setMyStatusActionTarget(null);
-                  void openStatusViewer(target);
+                  openStatusViewer(target);
                 }}
                 className="w-full px-4 py-3 text-left text-sm font-medium text-[#0B2348] dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-3 cursor-pointer"
               >
@@ -920,7 +1411,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
             >
               <div className="flex items-center justify-between">
                 <h3 className="text-base font-bold text-[#0B2348] dark:text-white">Post Status Update</h3>
-                <button type="button" onClick={() => setCreateOpen(false)} className="cursor-pointer">
+                <button type="button" onClick={() => setCreateOpen(false)} aria-label="Close creator" className="cursor-pointer p-1">
                   <X className="w-4 h-4" />
                 </button>
               </div>
@@ -944,27 +1435,58 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
 
               {statusType === 'text' ? (
                 <>
-                  <textarea
-                    rows={4}
-                    value={textContent}
-                    onChange={(e) => setTextContent(e.target.value)}
-                    placeholder="Share an update with your classmates..."
-                    style={{ backgroundColor: bgColor }}
-                    className="w-full rounded-2xl p-4 text-white placeholder-white/70 text-base font-medium focus:outline-none"
-                  />
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs text-slate-500">Background:</span>
-                    {BG_SWATCHES.map((color) => (
-                      <button
-                        key={color}
-                        type="button"
-                        onClick={() => setBgColor(color)}
-                        style={{ backgroundColor: color }}
-                        className={`w-6 h-6 rounded-full cursor-pointer ${
-                          bgColor === color ? 'ring-2 ring-offset-2 ring-[#087A45]' : ''
-                        }`}
-                      />
-                    ))}
+                  <div className="relative">
+                    <textarea
+                      rows={4}
+                      maxLength={MAX_STATUS_TEXT_LENGTH}
+                      value={textContent}
+                      onChange={(e) => setTextContent(e.target.value)}
+                      placeholder="Share an update with your classmates..."
+                      style={{ background: bgStyle }}
+                      className={`w-full rounded-2xl p-4 pb-7 text-white placeholder-white/75 text-base text-center focus:outline-none ${activeCreatorFont.className}`}
+                    />
+                    <span className="absolute bottom-2 right-3 text-[10px] font-mono text-white/80 tabular-nums">
+                      {textContent.length}/{MAX_STATUS_TEXT_LENGTH}
+                    </span>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs text-slate-500 mr-1">Style:</span>
+                      {BG_SWATCHES.map((swatch) => (
+                        <button
+                          key={swatch.id}
+                          type="button"
+                          aria-label={swatch.label}
+                          title={swatch.label}
+                          onClick={() => setBgStyle(swatch.value)}
+                          style={{ background: swatch.value }}
+                          className={`w-7 h-7 rounded-full cursor-pointer border border-white/40 ${
+                            bgStyle === swatch.value ? 'ring-2 ring-offset-2 ring-[#087A45]' : ''
+                          }`}
+                        />
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs text-slate-500 inline-flex items-center gap-1 mr-1">
+                        <Type className="w-3.5 h-3.5" /> Font:
+                      </span>
+                      {STATUS_FONT_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => setFontId(preset.id)}
+                          className={`px-2.5 py-1 rounded-lg text-xs cursor-pointer transition-colors ${
+                            fontId === preset.id
+                              ? 'bg-[#087A45] text-white font-bold'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </>
               ) : (
@@ -1059,7 +1581,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         )}
       </AnimatePresence>
 
-      {/* True WhatsApp-Style Edge-to-Edge Fullscreen Status Viewer */}
+      {/* Fullscreen Story Carousel Status Viewer */}
       <AnimatePresence>
         {activeViewer && (
           <motion.div
@@ -1067,12 +1589,17 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.16 }}
+            role="dialog"
+            aria-label="Status story viewer"
             className="fixed inset-0 z-50 bg-black text-white overflow-hidden select-none"
           >
-            {/* Fullscreen Media / Text Layer */}
+            {/* Fullscreen Media / Text Layer (hold to pause, tap sides to prev/next) */}
             <div
               className="absolute inset-0 flex items-center justify-center bg-black"
-              onClick={() => {
+              onPointerDown={() => setStoryPaused(true)}
+              onPointerUp={() => setStoryPaused(false)}
+              onPointerCancel={() => setStoryPaused(false)}
+              onClick={(e) => {
                 if (activeViewer.status_type === 'video' && viewerVideoRef.current) {
                   if (viewerVideoRef.current.paused) {
                     void viewerVideoRef.current.play();
@@ -1081,16 +1608,26 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                     viewerVideoRef.current.pause();
                     setVideoPaused(true);
                   }
+                  return;
                 }
+                const rect = e.currentTarget.getBoundingClientRect();
+                const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+                if (relX < 0.28) goToPrevStory();
+                else if (relX > 0.72) goToNextStory();
               }}
             >
               {activeViewer.status_type === 'text' ? (
-                <div
-                  style={{ backgroundColor: activeViewer.background_color || '#00843D' }}
-                  className="w-full h-full flex items-center justify-center p-8 text-center text-2xl sm:text-3xl font-extrabold leading-relaxed tracking-tight"
-                >
-                  <p className="max-w-xl break-words drop-shadow-sm">{activeViewer.text_content}</p>
-                </div>
+                (() => {
+                  const parsed = parseStatusTextStyle(activeViewer.background_color);
+                  return (
+                    <div
+                      style={{ background: parsed.background }}
+                      className={`w-full h-full flex items-center justify-center p-8 text-center text-2xl sm:text-3xl leading-relaxed ${parsed.fontClass}`}
+                    >
+                      <p className="max-w-xl break-words drop-shadow-sm">{activeViewer.text_content}</p>
+                    </div>
+                  );
+                })()
               ) : activeViewer.status_type === 'image' && activeViewer.signed_url ? (
                 <img
                   src={activeViewer.signed_url}
@@ -1105,7 +1642,6 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                       viewerVideoRef.current = el;
                       if (el) {
                         el.play().catch(() => {
-                          // If mobile browser blocks unmuted autoplay, automatically play muted
                           el.muted = true;
                           setVideoMuted(true);
                           void el.play().catch(() => {});
@@ -1115,8 +1651,8 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                     src={activeViewer.signed_url}
                     autoPlay
                     playsInline
-                    loop
                     muted={videoMuted}
+                    onEnded={() => goToNextStory()}
                     className="w-full h-full object-contain"
                   />
                   {videoPaused && (
@@ -1132,18 +1668,58 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
               )}
             </div>
 
-            {/* Top WhatsApp-style Progress + Header Overlay */}
+            {/* Previous / Next Story Side Arrows */}
+            {viewerReel.length > 1 && (
+              <>
+                {viewerIndex > 0 && (
+                  <button
+                    type="button"
+                    onClick={goToPrevStory}
+                    aria-label="Previous status"
+                    className="hidden sm:flex absolute left-3 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full bg-black/45 hover:bg-black/70 items-center justify-center cursor-pointer"
+                  >
+                    <ChevronLeft className="w-5 h-5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={goToNextStory}
+                  aria-label="Next status"
+                  className="hidden sm:flex absolute right-3 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full bg-black/45 hover:bg-black/70 items-center justify-center cursor-pointer"
+                >
+                  <ChevronRight className="w-5 h-5" />
+                </button>
+              </>
+            )}
+
+            {/* Top WhatsApp-Style Segmented Progress Bars + Header Overlay */}
             <div className="absolute top-0 inset-x-0 z-20 pt-safe bg-gradient-to-b from-black/85 via-black/45 to-transparent">
-              <div className="px-3 pt-2">
-                <div className="w-full h-1 rounded-full bg-white/30 overflow-hidden">
-                  <div className="h-full w-full bg-white rounded-full" />
-                </div>
+              <div className="px-3 pt-2 flex items-center gap-1">
+                {viewerReel.map((seg, idx) => {
+                  const pct =
+                    idx < viewerIndex
+                      ? 100
+                      : idx > viewerIndex
+                        ? 0
+                        : activeViewer.status_type === 'video'
+                          ? 100
+                          : storyProgress;
+                  return (
+                    <div key={seg.id} className="flex-1 h-1 rounded-full bg-white/30 overflow-hidden">
+                      <div
+                        style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
+                        className="h-full bg-white rounded-full transition-[width] duration-75"
+                      />
+                    </div>
+                  );
+                })}
               </div>
+
               <div className="px-3 py-2.5 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <button
                     type="button"
-                    onClick={() => setActiveViewer(null)}
+                    onClick={closeViewer}
                     aria-label="Back"
                     className="p-1.5 rounded-full hover:bg-white/15 cursor-pointer shrink-0"
                   >
@@ -1161,11 +1737,21 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                     <p className="text-[11px] text-white/80 truncate">
                       {formatTimeShort(activeViewer.created_at)} ·{' '}
                       {formatStatusExpiryRemaining(activeViewer.expires_at, nowMs)}
+                      {viewerReel.length > 1 ? ` · ${viewerIndex + 1}/${viewerReel.length}` : ''}
                     </p>
                   </div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  {activeViewer.status_type === 'video' && (
+                  {activeViewer.status_type !== 'video' ? (
+                    <button
+                      type="button"
+                      onClick={() => setStoryPaused((p) => !p)}
+                      aria-label={storyPaused ? 'Resume story' : 'Pause story'}
+                      className="p-2 rounded-full hover:bg-white/15 cursor-pointer"
+                    >
+                      {storyPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                    </button>
+                  ) : (
                     <>
                       <button
                         type="button"
@@ -1193,6 +1779,16 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                         {videoMuted ? <VolumeX className="w-4 h-4 text-amber-300" /> : <Volume2 className="w-4 h-4" />}
                       </button>
                     </>
+                  )}
+                  {activeViewer.status_type !== 'text' && activeViewer.signed_url && (
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadStatusMedia(activeViewer)}
+                      aria-label="Download status media"
+                      className="p-2 rounded-full hover:bg-white/15 cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                    </button>
                   )}
                   <button
                     type="button"
@@ -1224,8 +1820,8 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
               </div>
             </div>
 
-            {/* Bottom Caption, Like, Share & Reactions Overlay */}
-            <div className="absolute bottom-0 inset-x-0 z-20 px-4 pb-6 pt-10 pb-safe bg-gradient-to-t from-black/90 via-black/55 to-transparent text-center space-y-3">
+            {/* Bottom Caption, Direct DM Reply, Like, Share & Multi-Emoji Reactions */}
+            <div className="absolute bottom-0 inset-x-0 z-20 px-4 pb-5 pt-10 pb-safe bg-gradient-to-t from-black/90 via-black/60 to-transparent text-center space-y-2.5">
               {viewerNotice && (
                 <div className="inline-block px-3.5 py-1 rounded-full bg-[#00843D] text-white text-xs font-bold shadow-md">
                   {viewerNotice}
@@ -1238,19 +1834,50 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                 </p>
               )}
 
-              {/* Primary Like & Share Action Row (Always available like WhatsApp) */}
+              {/* Direct DM Reply Box (for peer statuses) */}
+              {activeViewer.user_id !== currentUser.id && (
+                <form
+                  onSubmit={handleSendStatusReply}
+                  className="max-w-md mx-auto flex items-center gap-2"
+                >
+                  <input
+                    ref={replyInputRef}
+                    type="text"
+                    value={replyText}
+                    onFocus={() => setReplyFocused(true)}
+                    onBlur={() => setReplyFocused(false)}
+                    onChange={(e) => setReplyText(e.target.value)}
+                    placeholder={`Reply to ${activeViewer.profile?.full_name?.split(' ')[0] || 'classmate'}...`}
+                    className="flex-1 min-h-[40px] px-4 rounded-full bg-white/15 placeholder-white/70 text-white text-xs sm:text-sm border border-white/20 focus:outline-none focus:bg-white/20"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!replyText.trim() || sendingReply}
+                    aria-label="Send reply"
+                    className="w-10 h-10 rounded-full bg-[#087A45] hover:bg-[#066337] disabled:opacity-45 text-white flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <Send className="w-4 h-4" />
+                  </button>
+                </form>
+              )}
+
+              {/* Primary Like & Share Action Row */}
               <div className="flex items-center justify-center gap-3">
                 <button
                   type="button"
-                  onClick={() => void handleToggleLikeStatus(activeViewer)}
-                  className={`min-h-[42px] px-4 rounded-full font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-all active:scale-95 ${
-                    activeViewer.liked_by_me
+                  onClick={() => void handleReactStatus(activeViewer, '❤️')}
+                  className={`min-h-[40px] px-4 rounded-full font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-all active:scale-95 ${
+                    activeViewer.my_reaction === '❤️' || activeViewer.liked_by_me
                       ? 'bg-red-500 text-white shadow-lg'
                       : 'bg-white/15 hover:bg-white/25 text-white backdrop-blur-xs'
                   }`}
                 >
-                  <Heart className={`w-4 h-4 ${activeViewer.liked_by_me ? 'fill-white' : ''}`} />
-                  <span>{activeViewer.liked_by_me ? 'Liked' : 'Like'}</span>
+                  <Heart
+                    className={`w-4 h-4 ${
+                      activeViewer.my_reaction === '❤️' || activeViewer.liked_by_me ? 'fill-white' : ''
+                    }`}
+                  />
+                  <span>{activeViewer.my_reaction === '❤️' || activeViewer.liked_by_me ? 'Liked' : 'Like'}</span>
                   {(activeViewer.likes_count || 0) > 0 && (
                     <span className="ml-0.5 tabular-nums">({activeViewer.likes_count})</span>
                   )}
@@ -1259,7 +1886,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleShareStatus(activeViewer)}
-                  className="min-h-[42px] px-4 rounded-full bg-white/15 hover:bg-white/25 text-white font-bold text-xs inline-flex items-center gap-1.5 backdrop-blur-xs cursor-pointer active:scale-95"
+                  className="min-h-[40px] px-4 rounded-full bg-white/15 hover:bg-white/25 text-white font-bold text-xs inline-flex items-center gap-1.5 backdrop-blur-xs cursor-pointer active:scale-95"
                 >
                   <Share2 className="w-4 h-4" />
                   <span>Share</span>
@@ -1267,13 +1894,24 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
               </div>
 
               {activeViewer.user_id === currentUser.id ? (
-                <div className="max-w-md mx-auto bg-white/12 backdrop-blur-xs rounded-2xl p-3 text-left text-xs">
-                  <p className="font-semibold flex items-center justify-between gap-2 mb-2">
+                <div className="max-w-md mx-auto bg-white/12 backdrop-blur-xs rounded-2xl p-3 text-left text-xs space-y-2">
+                  <p className="font-semibold flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5">
                       <Eye className="w-3.5 h-3.5" /> Viewed by {viewersList.length}
                     </span>
-                    <span className="inline-flex items-center gap-1 text-red-300">
-                      <Heart className="w-3.5 h-3.5 fill-red-400 text-red-400" /> {activeViewer.likes_count || 0} likes
+                    <span className="inline-flex items-center gap-2 text-white/90 flex-wrap">
+                      {Object.entries(activeViewer.reaction_counts || {}).length === 0 ? (
+                        <span className="inline-flex items-center gap-1 text-red-300">
+                          <Heart className="w-3.5 h-3.5 fill-red-400 text-red-400" /> 0 reactions
+                        </span>
+                      ) : (
+                        Object.entries(activeViewer.reaction_counts || {}).map(([em, cnt]) => (
+                          <span key={em} className="inline-flex items-center gap-0.5 font-semibold">
+                            <span>{em}</span>
+                            <span className="tabular-nums">{cnt}</span>
+                          </span>
+                        ))
+                      )}
                     </span>
                   </p>
                   {viewersList.length > 0 && (
@@ -1289,16 +1927,26 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                 </div>
               ) : (
                 <div className="flex flex-wrap justify-center gap-2">
-                  {QUICK_REACTION_EMOJIS.filter((e) => e !== '❤️').map((em) => (
-                    <button
-                      key={em}
-                      type="button"
-                      onClick={() => void handleReactStatus(activeViewer, em)}
-                      className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-lg cursor-pointer active:scale-110 transition-transform"
-                    >
-                      {em}
-                    </button>
-                  ))}
+                  {QUICK_REACTION_EMOJIS.filter((e) => e !== '❤️').map((em) => {
+                    const isSelected = activeViewer.my_reaction === em;
+                    const count = activeViewer.reaction_counts?.[em] || 0;
+                    return (
+                      <button
+                        key={em}
+                        type="button"
+                        onClick={() => void handleReactStatus(activeViewer, em)}
+                        aria-pressed={isSelected}
+                        className={`min-w-[40px] h-10 px-2.5 rounded-full text-base inline-flex items-center justify-center gap-1 cursor-pointer active:scale-110 transition-transform ${
+                          isSelected
+                            ? 'bg-[#087A45] ring-2 ring-white text-white shadow-md'
+                            : 'bg-white/15 hover:bg-white/25 text-white'
+                        }`}
+                      >
+                        <span>{em}</span>
+                        {count > 0 && <span className="text-[11px] font-bold tabular-nums">{count}</span>}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
