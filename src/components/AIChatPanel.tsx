@@ -30,11 +30,15 @@ import {
   saveRememberedUserName,
 } from '../lib/aiAppContext';
 import {
+  getVoiceGender,
+  loadSavedAIVoice,
   playZacastSpeech,
+  saveAIVoice,
   stopZacastSpeech,
   type AIVoicePreset,
 } from '../lib/aiVoiceClient';
 import { AIVoiceOverlay } from './AIVoiceOverlay';
+import { HumanAssistantAvatar } from './HumanAssistantAvatar';
 import { FormattedMessageText } from '../lib/textFormatter';
 import { formatTimeShort, getDefaultZacastLogoUrl, resolveBrandLogoUrl } from '../lib/supabase';
 import type {
@@ -134,7 +138,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   const [thinking, setThinking] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [voiceOpen, setVoiceOpen] = useState(false);
-  const [voicePreset, setVoicePreset] = useState<AIVoicePreset>('Kore');
+  const [voicePreset, setVoicePreset] = useState<AIVoicePreset>(() => loadSavedAIVoice(currentUser.id));
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -142,6 +146,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   useEffect(() => {
     setMessages(loadAIChatHistory(currentUser.id));
     setRememberedName(resolveEffectiveUserName(currentUser.full_name, currentUser.id));
+    setVoicePreset(loadSavedAIVoice(currentUser.id));
   }, [currentUser.full_name, currentUser.id]);
 
   useEffect(() => () => stopZacastSpeech(), []);
@@ -463,11 +468,11 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         <div className="relative z-10 h-full overflow-y-auto scroll-smooth-touch px-3 sm:px-5 py-4 space-y-3">
         {messages.length === 0 ? (
           <div className="max-w-lg mx-auto py-8 text-center space-y-5">
-            <div className="w-16 h-16 mx-auto rounded-full zacast-ai-ring p-[3px] shadow-md">
-              <div className="w-full h-full rounded-full bg-white dark:bg-slate-900 flex items-center justify-center">
-                <Sparkles className="w-7 h-7 text-[#087A45]" />
-              </div>
-            </div>
+            <HumanAssistantAvatar
+              gender={getVoiceGender(voicePreset)}
+              speaking={Boolean(speakingMsgId)}
+              size="compact"
+            />
             <div className="space-y-1">
               <h3 className="font-display text-lg font-extrabold text-[#006B2E] dark:text-white">
                 Sannu, {displayFirstName}!
@@ -675,7 +680,10 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         <AIVoiceOverlay
           history={messages}
           selectedVoice={voicePreset}
-          onChangeVoice={setVoicePreset}
+          onChangeVoice={(nextVoice) => {
+            setVoicePreset(nextVoice);
+            saveAIVoice(currentUser.id, nextVoice);
+          }}
           onTurnComplete={handleVoiceTurnComplete}
           onClose={() => setVoiceOpen(false)}
           brandTitle={brandTitle}

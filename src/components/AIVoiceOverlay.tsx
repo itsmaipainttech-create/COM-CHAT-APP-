@@ -13,7 +13,6 @@ import {
   Square,
   Volume2,
 } from 'lucide-react';
-import { motion } from 'motion/react';
 import type { AIChatMessage } from '../lib/aiAssistant';
 import {
   AI_VOICE_PRESETS,
@@ -22,13 +21,16 @@ import {
   buildLiveWebSocketUrl,
   downsampleTo16kHz,
   float32ToInt16Base64,
+  getVoiceGender,
   playAudioBase64,
   playZacastSpeech,
   sendAIVoiceTurn,
   speakWithBrowserTTS,
   stopZacastSpeech,
+  type AIVoiceGender,
   type AIVoicePreset,
 } from '../lib/aiVoiceClient';
+import { HumanAssistantAvatar } from './HumanAssistantAvatar';
 import { getDefaultZacastLogoUrl, resolveBrandLogoUrl } from '../lib/supabase';
 
 interface AIVoiceOverlayProps {
@@ -52,110 +54,6 @@ const WAVEFORM_BASE_WEIGHTS = [
   0.22, 0.34, 0.56, 0.36, 0.72, 0.58, 0.38, 0.88, 0.66, 0.44, 0.52,
   0.94, 0.62, 0.42, 0.78, 0.58, 0.36, 0.72, 0.48, 0.62, 0.34, 0.24,
 ];
-
-const RobotAssistantGraphic: React.FC<{ active: boolean; speaking: boolean }> = ({ active, speaking }) => (
-  <svg
-    viewBox="0 0 140 140"
-    className="w-full h-full select-none"
-    aria-hidden="true"
-  >
-    <defs>
-      <linearGradient id="robotBgGrad" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stopColor="#07A84D" />
-        <stop offset="100%" stopColor="#005D24" />
-      </linearGradient>
-      <linearGradient id="robotWhiteBody" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0%" stopColor="#FFFFFF" />
-        <stop offset="100%" stopColor="#E6F2EA" />
-      </linearGradient>
-      <linearGradient id="robotHeadphone" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stopColor="#35E06C" />
-        <stop offset="100%" stopColor="#008936" />
-      </linearGradient>
-    </defs>
-
-    <circle cx="70" cy="70" r="68" fill="url(#robotBgGrad)" />
-
-    {/* Antenna */}
-    <rect x="68" y="18" width="4" height="12" rx="2" fill="#D9EFE0" />
-    <circle cx="70" cy="17" r="5" fill="#46EC7D" />
-
-    {/* Headphone band */}
-    <path
-      d="M 30 67 C 30 34, 110 34, 110 67"
-      fill="none"
-      stroke="#FFFFFF"
-      strokeWidth="6"
-      strokeLinecap="round"
-    />
-
-    {/* Shoulders / torso */}
-    <path
-      d="M 41 124 C 42 103, 53 96, 70 96 C 87 96, 98 103, 99 124 Z"
-      fill="url(#robotWhiteBody)"
-    />
-    {/* Green shoulder accent */}
-    <path
-      d="M 47 124 C 48 117, 57 114, 70 114 C 83 114, 92 117, 93 124 Z"
-      fill="#0FA94E"
-      opacity="0.9"
-    />
-    {/* Chest power indicator */}
-    <circle cx="70" cy="107" r="4.5" fill={speaking || active ? '#28E066' : '#0EA24B'} />
-
-    {/* Neck */}
-    <rect x="61" y="88" width="18" height="11" rx="4" fill="#9BB5A6" />
-
-    {/* Head outer white shell */}
-    <rect x="33" y="34" width="74" height="58" rx="28" fill="url(#robotWhiteBody)" />
-
-    {/* Left & right green headphone earcups */}
-    <rect x="23" y="49" width="14" height="29" rx="7" fill="url(#robotHeadphone)" />
-    <rect x="103" y="49" width="14" height="29" rx="7" fill="url(#robotHeadphone)" />
-    <rect x="20" y="57" width="4" height="13" rx="2" fill="#9FF5BA" />
-    <rect x="116" y="57" width="4" height="13" rx="2" fill="#9FF5BA" />
-
-    {/* Mic boom arm */}
-    <path
-      d="M 108 75 C 108 91, 95 95, 83 94"
-      fill="none"
-      stroke="#E6F4EB"
-      strokeWidth="2.8"
-      strokeLinecap="round"
-    />
-    <ellipse cx="81" cy="94" rx="4" ry="2.5" fill="#18B852" />
-
-    {/* Dark glossy face visor */}
-    <rect x="43" y="45" width="54" height="32" rx="14" fill="#0D1924" />
-
-    {/* Glowing cyan-emerald eyes */}
-    <ellipse
-      cx="57"
-      cy="60"
-      rx="6"
-      ry={speaking ? 6.5 : 5}
-      fill="#4CF2FF"
-    />
-    <ellipse
-      cx="83"
-      cy="60"
-      rx="6"
-      ry={speaking ? 6.5 : 5}
-      fill="#4CF2FF"
-    />
-    <circle cx="55.5" cy="58.5" r="1.8" fill="#FFFFFF" opacity="0.85" />
-    <circle cx="81.5" cy="58.5" r="1.8" fill="#FFFFFF" opacity="0.85" />
-
-    {/* Friendly smile */}
-    <path
-      d="M 63 82 Q 70 87 77 82"
-      fill="none"
-      stroke="#15803D"
-      strokeWidth="2.6"
-      strokeLinecap="round"
-    />
-  </svg>
-);
 
 export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
   history,
@@ -202,6 +100,12 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const turnMeterCleanupRef = useRef<(() => void) | null>(null);
+  const lastFemaleVoiceRef = useRef<AIVoicePreset>(
+    getVoiceGender(selectedVoice) === 'female' ? selectedVoice : 'Kore'
+  );
+  const lastMaleVoiceRef = useRef<AIVoicePreset>(
+    getVoiceGender(selectedVoice) === 'male' ? selectedVoice : 'Puck'
+  );
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -214,6 +118,11 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
 
   useEffect(() => {
     voiceRef.current = selectedVoice;
+    if (getVoiceGender(selectedVoice) === 'female') {
+      lastFemaleVoiceRef.current = selectedVoice;
+    } else {
+      lastMaleVoiceRef.current = selectedVoice;
+    }
   }, [selectedVoice]);
 
   useEffect(() => {
@@ -739,6 +648,13 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
     }
   };
 
+  const handleSwitchGender = (targetGender: AIVoiceGender) => {
+    if (getVoiceGender(selectedVoice) === targetGender) return;
+    const nextVoice =
+      targetGender === 'female' ? lastFemaleVoiceRef.current : lastMaleVoiceRef.current;
+    void handleSelectVoice(nextVoice);
+  };
+
   const handleClose = () => {
     commitTurnIfPresent();
     stopLiveResources();
@@ -747,6 +663,7 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
     onClose();
   };
 
+  const voiceGender = getVoiceGender(selectedVoice);
   const statusText =
     status === 'connecting'
       ? 'Connecting to ZACAST Voice...'
@@ -883,53 +800,64 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
           onClick={() => {
             if (menuOpen) setMenuOpen(false);
           }}
-          className="relative z-10 flex-1 flex flex-col items-center justify-center px-5 py-2 gap-3.5 min-h-0"
+          className="relative z-10 flex-1 flex flex-col items-center justify-center px-5 py-2 gap-3 min-h-0"
         >
-          {/* Robot Halo Emblem */}
-          <div className="relative flex items-center justify-center">
-            <motion.div
-              animate={{
-                scale: isSpeaking ? [1, 1.15, 1] : isListeningOrRecording ? [1, 1.09, 1] : 1,
-                opacity: isSpeaking ? [0.45, 0.85, 0.45] : isListeningOrRecording ? [0.3, 0.55, 0.3] : 0.25,
-              }}
-              transition={{ duration: isSpeaking ? 1.1 : 1.9, repeat: Infinity, ease: 'easeInOut' }}
-              className="absolute w-44 h-44 sm:w-48 sm:h-48 rounded-full bg-[#3CE877]/35 blur-xl pointer-events-none"
-            />
-            <motion.div
-              animate={{
-                scale: isSpeaking ? 1.05 : isListeningOrRecording ? 1 + Math.min(0.08, audioLevel * 0.14) : 1,
-              }}
-              transition={{ type: 'spring', stiffness: 200, damping: 18 }}
-              className="relative w-36 h-36 sm:w-40 sm:h-40 rounded-full p-[4px] bg-gradient-to-tr from-[#00A859] via-[#E8C41E] to-[#29D66A] shadow-[0_8px_28px_rgba(0,132,61,0.28)]"
-            >
-              <div className="w-full h-full rounded-full border-[3px] border-white overflow-hidden bg-[#007D38]">
-                <RobotAssistantGraphic active={isListeningOrRecording} speaking={isSpeaking} />
-              </div>
-            </motion.div>
-          </div>
+          {/* Photorealistic Human Mentor Avatar (automatically switches Female / Male by voice) */}
+          <HumanAssistantAvatar
+            gender={voiceGender}
+            speaking={isSpeaking}
+            listening={isListeningOrRecording}
+            thinking={status === 'thinking'}
+            audioLevel={audioLevel}
+            waveTick={waveTick}
+            size="hero"
+          />
 
-          {/* Bold Brand Heading */}
-          <div className="text-center">
-            <h2 className="font-display text-[22px] sm:text-[25px] font-extrabold uppercase tracking-tight leading-[1.08] text-[#006B2E]">
+          {/* Bold Brand Heading + Clean Unboxed Role Metadata */}
+          <div className="text-center space-y-1">
+            <h2 className="font-display text-[21px] sm:text-[24px] font-extrabold uppercase tracking-tight leading-[1.08] text-[#006B2E]">
               {brandTitle}
             </h2>
+            <p className="text-xs sm:text-[13px] font-semibold text-[#0B5A2C] flex items-center justify-center gap-1.5">
+              <span>AI Voice Assistant</span>
+              <span aria-hidden="true">·</span>
+              <span>{voiceGender === 'female' ? 'Female Mentor' : 'Male Mentor'}</span>
+            </p>
           </div>
 
-          {/* Mint AI Voice Assistant Pill */}
-          <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#C6F3D4] border border-[#A2E8BA] shadow-2xs">
-            <span
-              className={`w-3 h-3 rounded-full ${
-                status === 'thinking'
-                  ? 'bg-amber-500 animate-ping'
-                  : 'bg-[#00993E]'
+          {/* Interactive Male / Female Voice Switcher */}
+          <div
+            role="group"
+            aria-label="Switch assistant voice gender"
+            className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#CBEFD7] border border-[#A5DFB9]"
+          >
+            <button
+              type="button"
+              onClick={() => handleSwitchGender('male')}
+              aria-pressed={voiceGender === 'male'}
+              className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                voiceGender === 'male'
+                  ? 'bg-[#007B32] text-white shadow-xs'
+                  : 'text-[#064E23] hover:bg-white/60'
               }`}
-            />
-            <span className="text-xs sm:text-sm font-bold text-[#054F24]">
-              AI Voice Assistant
-            </span>
+            >
+              Male Voice
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSwitchGender('female')}
+              aria-pressed={voiceGender === 'female'}
+              className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                voiceGender === 'female'
+                  ? 'bg-[#007B32] text-white shadow-xs'
+                  : 'text-[#064E23] hover:bg-white/60'
+              }`}
+            >
+              Female Voice
+            </button>
           </div>
 
-          {/* Crisp Mint Waveform Pill Container */}
+          {/* Crisp Mint Waveform Container */}
           <div className="w-full max-w-[310px] rounded-full bg-[#DDF8E5] border border-[#BFEFD0] px-5 py-3.5 flex items-center justify-center gap-[3.5px] shadow-2xs">
             {WAVEFORM_BASE_WEIGHTS.map((weight, idx) => {
               let dynamicHeight = weight;

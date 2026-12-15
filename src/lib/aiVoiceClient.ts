@@ -3,14 +3,49 @@ import { supabase } from './supabase';
 import type { AIChatMessage } from './aiAssistant';
 
 export type AIVoicePreset = 'Kore' | 'Zephyr' | 'Puck' | 'Fenrir' | 'Charon';
+export type AIVoiceGender = 'female' | 'male';
 
-export const AI_VOICE_PRESETS: Array<{ id: AIVoicePreset; label: string; tone: string }> = [
-  { id: 'Kore', label: 'Kore', tone: 'Warm & Clear' },
-  { id: 'Zephyr', label: 'Zephyr', tone: 'Bright & Friendly' },
-  { id: 'Puck', label: 'Puck', tone: 'Energetic' },
-  { id: 'Fenrir', label: 'Fenrir', tone: 'Deep & Calm' },
-  { id: 'Charon', label: 'Charon', tone: 'Steady' },
+export const AI_VOICE_PRESETS: Array<{
+  id: AIVoicePreset;
+  label: string;
+  gender: AIVoiceGender;
+  tone: string;
+}> = [
+  { id: 'Kore', label: 'Kore', gender: 'female', tone: 'Female · Warm & Clear' },
+  { id: 'Zephyr', label: 'Zephyr', gender: 'female', tone: 'Female · Bright & Friendly' },
+  { id: 'Puck', label: 'Puck', gender: 'male', tone: 'Male · Energetic' },
+  { id: 'Fenrir', label: 'Fenrir', gender: 'male', tone: 'Male · Deep & Calm' },
+  { id: 'Charon', label: 'Charon', gender: 'male', tone: 'Male · Steady' },
 ];
+
+export function getVoiceGender(voice: AIVoicePreset): AIVoiceGender {
+  const match = AI_VOICE_PRESETS.find((preset) => preset.id === voice);
+  return match?.gender ?? 'male';
+}
+
+const AI_VOICE_STORAGE_PREFIX = 'zacast_ai_voice_v1_';
+
+export function loadSavedAIVoice(userId?: string): AIVoicePreset {
+  if (typeof window === 'undefined' || !userId) return 'Puck';
+  try {
+    const raw = window.localStorage.getItem(`${AI_VOICE_STORAGE_PREFIX}${userId}`);
+    if (raw && AI_VOICE_PRESETS.some((preset) => preset.id === raw)) {
+      return raw as AIVoicePreset;
+    }
+  } catch {
+    // Ignore storage read failure
+  }
+  return 'Puck';
+}
+
+export function saveAIVoice(userId: string | undefined, voice: AIVoicePreset): void {
+  if (typeof window === 'undefined' || !userId) return;
+  try {
+    window.localStorage.setItem(`${AI_VOICE_STORAGE_PREFIX}${userId}`, voice);
+  } catch {
+    // Ignore storage write failure
+  }
+}
 
 const HOSTED_AI_ENDPOINT = (import.meta.env.VITE_AI_API_URL || '').trim();
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import React from 'react';
 import {
   DEFAULT_CS_DEPARTMENT,
@@ -51,6 +51,7 @@ import {
   decodeInt16Base64ToFloat32,
   downsampleTo16kHz,
   float32ToInt16Base64,
+  getVoiceGender,
   sendAIVoiceTurn,
 } from '../lib/aiVoiceClient';
 import {
@@ -950,6 +951,57 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
         expect(screen.getByText(preset.label)).toBeInTheDocument();
       }
       fireEvent.click(screen.getByRole('button', { name: /back to text chat/i }));
+    });
+
+    it('switches human mentor portrait seamlessly between Male and Female when voice changes', () => {
+      expect(getVoiceGender('Kore')).toBe('female');
+      expect(getVoiceGender('Zephyr')).toBe('female');
+      expect(getVoiceGender('Puck')).toBe('male');
+      expect(getVoiceGender('Fenrir')).toBe('male');
+      expect(getVoiceGender('Charon')).toBe('male');
+
+      Element.prototype.scrollIntoView = vi.fn();
+      render(
+        React.createElement(AIChatPanel, {
+          currentUser: {
+            id: 'u-human-avatar-1',
+            full_name: 'Usman Abubakar',
+            admission_number: '36201',
+            serial_number: 41,
+            phone_number: '09133584293',
+            avatar_url: null,
+            about: '',
+            department: 'Computer Science',
+            programme_level: 'ND 2',
+            is_verified: true,
+            account_status: 'active',
+            is_online: true,
+            last_seen_at: null,
+            created_at: '2026-12-12T10:00:00Z',
+            updated_at: '2026-12-12T10:00:00Z',
+          },
+        })
+      );
+
+      // Default voice (Puck -> Male Mentor) shows smiling male portrait
+      expect(screen.getByAltText('ZACAST AI Male Mentor Portrait')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /start zacast ai voice chat/i }));
+      const voiceDialog = screen.getByRole('dialog', { name: /zacast ai voice chat/i });
+      expect(within(voiceDialog).getByAltText('ZACAST AI Male Mentor Portrait')).toBeInTheDocument();
+      expect(within(voiceDialog).getByText('Male Mentor')).toBeInTheDocument();
+
+      // Switch to Female voice via quick button -> switches immediately to smiling Female Mentor portrait
+      fireEvent.click(within(voiceDialog).getByRole('button', { name: 'Female Voice' }));
+      expect(within(voiceDialog).getByAltText('ZACAST AI Female Mentor Portrait')).toBeInTheDocument();
+      expect(within(voiceDialog).getByText('Female Mentor')).toBeInTheDocument();
+
+      // Switch to Male voice via preset menu (Fenrir) -> switches back to Male Mentor portrait
+      fireEvent.click(within(voiceDialog).getByRole('button', { name: /choose zacast ai voice/i }));
+      fireEvent.click(within(voiceDialog).getByRole('button', { name: /Fenrir/i }));
+      expect(within(voiceDialog).getByAltText('ZACAST AI Male Mentor Portrait')).toBeInTheDocument();
+
+      fireEvent.click(within(voiceDialog).getByRole('button', { name: /back to text chat/i }));
     });
   });
 
