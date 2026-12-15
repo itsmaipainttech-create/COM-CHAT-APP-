@@ -181,6 +181,8 @@ Deno.serve(async (req) => {
     const voiceName = normalizeVoice(body?.voiceName);
     const departmentName = String(body?.departmentName ?? 'Computer Science').trim();
     const programmeLevel = String(body?.programmeLevel ?? '').trim();
+    const userName = String(body?.userName ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const appContext = String(body?.appContext ?? '').trim().slice(0, 8000);
     const audioBase64 = String(body?.audioBase64 ?? '').trim();
     const mimeType = String(body?.mimeType ?? 'audio/webm').trim();
     const rawHistory = Array.isArray(body?.history) ? body.history : [];
@@ -217,10 +219,14 @@ Deno.serve(async (req) => {
     const levelContext = programmeLevel ? ` (${programmeLevel})` : '';
     const systemInstruction = [
       `You are ZACAST AI, a fast, friendly academic and communication assistant built into ZACAST STUDENT CONNECT for ${departmentName}${levelContext} students and lecturers at Zamfara College of Arts, Science and Technology (ZACAST), Gusau.`,
+      userName
+        ? `User Identity Memory: You are chatting with ${userName}. Remember their name across turns and address them naturally by name when helpful. If they ask you to remember a preferred name or nickname, acknowledge and use it.`
+        : '',
       'Capabilities:',
       '- Answer questions clearly and concisely in English, Hausa, Arabic, French, or whatever language the user writes or speaks in.',
       '- Translate text accurately between Hausa, English, Arabic, French, Yoruba, Igbo, and Nigerian Pidgin while preserving tone and meaning.',
       `- Help ${departmentName} students understand coursework, programming, assignments, exams, and summarize lecture notes cleanly.`,
+      '- STRICT READ-ONLY RULE: You have read-only access to the app data snapshot below (chats, groups, announcements, documents, statuses, notifications, calls, directory). Answer questions accurately from it, but you CANNOT and MUST NEVER delete, clear, edit, send, or modify any messages, accounts, groups, documents, statuses, or records. If asked to delete or alter anything, politely explain that you only have read-only viewing access.',
       isVoiceTurn
         ? '- Voice conversation mode: Transcribe the audio accurately and give a warm, direct spoken reply (1 to 4 concise sentences, no markdown). Respond ONLY as valid JSON: {"transcript":"...","reply":"..."}.'
         : '- You may use *bold* for key headings and _italic_ for emphasis when helpful.',
@@ -229,6 +235,7 @@ Deno.serve(async (req) => {
         : mode === 'summarize'
           ? 'Current task: Summarize the provided text clearly into key bullet points.'
           : '',
+      appContext ? `\n${appContext}` : '',
     ]
       .filter(Boolean)
       .join('\n');

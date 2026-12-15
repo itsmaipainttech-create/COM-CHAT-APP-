@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   AudioLines,
   Check,
+  ChevronDown,
   Copy,
   Languages,
   RefreshCw,
@@ -23,6 +24,12 @@ import {
   type AITargetLanguage,
 } from '../lib/aiAssistant';
 import {
+  buildReadOnlyAppContext,
+  extractPreferredNameFromMessage,
+  resolveEffectiveUserName,
+  saveRememberedUserName,
+} from '../lib/aiAppContext';
+import {
   playZacastSpeech,
   stopZacastSpeech,
   type AIVoicePreset,
@@ -30,10 +37,21 @@ import {
 import { AIVoiceOverlay } from './AIVoiceOverlay';
 import { FormattedMessageText } from '../lib/textFormatter';
 import { formatTimeShort, getDefaultZacastLogoUrl, resolveBrandLogoUrl } from '../lib/supabase';
-import type { Profile } from '../types/database';
+import type {
+  AppRole,
+  ConversationSummary,
+  DepartmentRecord,
+  NotificationRecord,
+  Profile,
+} from '../types/database';
 
 interface AIChatPanelProps {
   currentUser: Profile;
+  globalRole?: AppRole;
+  conversations?: ConversationSummary[];
+  allProfiles?: Profile[];
+  departments?: DepartmentRecord[];
+  notifications?: NotificationRecord[];
   prefillPrompt?: string | null;
   onConsumePrefill?: () => void;
   onBack?: () => void;
@@ -45,19 +63,26 @@ interface AIChatPanelProps {
 const QUICK_MODES: Array<{
   id: string;
   label: string;
+  shortLabel: string;
+  hint: string;
   mode: AIMode;
   lang: AITargetLanguage;
 }> = [
-  { id: 'ask', label: 'Ask Anything', mode: 'chat', lang: 'Auto' },
-  { id: 'hausa', label: 'To Hausa', mode: 'translate', lang: 'Hausa' },
-  { id: 'english', label: 'To English', mode: 'translate', lang: 'English' },
-  { id: 'arabic', label: 'To Arabic', mode: 'translate', lang: 'Arabic' },
-  { id: 'french', label: 'To French', mode: 'translate', lang: 'French' },
-  { id: 'summarize', label: 'Summarize', mode: 'summarize', lang: 'Auto' },
+  { id: 'ask', label: 'Ask Anything', shortLabel: 'Ask', hint: 'General Q&A & app lookup', mode: 'chat', lang: 'Auto' },
+  { id: 'hausa', label: 'To Hausa', shortLabel: 'Hausa', hint: 'Translate to Hausa', mode: 'translate', lang: 'Hausa' },
+  { id: 'english', label: 'To English', shortLabel: 'English', hint: 'Translate to English', mode: 'translate', lang: 'English' },
+  { id: 'arabic', label: 'To Arabic', shortLabel: 'Arabic', hint: 'Translate to Arabic', mode: 'translate', lang: 'Arabic' },
+  { id: 'french', label: 'To French', shortLabel: 'French', hint: 'Translate to French', mode: 'translate', lang: 'French' },
+  { id: 'summarize', label: 'Summarize', shortLabel: 'Summary', hint: 'Bullet-point summary', mode: 'summarize', lang: 'Auto' },
 ];
 
 export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   currentUser,
+  globalRole = 'user',
+  conversations = [],
+  allProfiles = [],
+  departments = [],
+  notifications = [],
   prefillPrompt,
   onConsumePrefill,
   onBack,
@@ -86,9 +111,9 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
       lang: 'Auto',
     },
     {
-      label: 'Summarize Notes',
-      prompt: 'Summarize this text into short bullet points: ',
-      mode: 'summarize',
+      label: 'Check App Updates',
+      prompt: 'Summarize my latest unread chats, groups, documents, and notices in the app.',
+      mode: 'chat',
       lang: 'Auto',
     },
     {
@@ -99,9 +124,13 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
     },
   ];
   const [messages, setMessages] = useState<AIChatMessage[]>(() => loadAIChatHistory(currentUser.id));
+  const [rememberedName, setRememberedName] = useState<string>(() =>
+    resolveEffectiveUserName(currentUser.full_name, currentUser.id)
+  );
   const [draft, setDraft] = useState('');
   const [mode, setMode] = useState<AIMode>('chat');
   const [targetLang, setTargetLang] = useState<AITargetLanguage>('Auto');
+  const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [thinking, setThinking] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [voiceOpen, setVoiceOpen] = useState(false);
@@ -112,7 +141,8 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
 
   useEffect(() => {
     setMessages(loadAIChatHistory(currentUser.id));
-  }, [currentUser.id]);
+    setRememberedName(resolveEffectiveUserName(currentUser.full_name, currentUser.id));
+  }, [currentUser.full_name, currentUser.id]);
 
   useEffect(() => () => stopZacastSpeech(), []);
 
@@ -134,9 +164,36 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
     });
   }, [prefillPrompt, onConsumePrefill]);
 
+  const buildScopedReadOnlyContext = useCallback(
+    async (queryText = '', nextName?: string) => {
+      return buildReadOnlyAppContext({
+        currentUser,
+        globalRole,
+        rememberedName: nextName || rememberedName,
+        conversations,
+        allProfiles,
+        departments,
+        notifications,
+        query: queryText,
+      });
+    },
+    [allProfiles, conversations, currentUser, departments, globalRole, notifications, rememberedName]
+  );
+
   const sendMessage = async (overrideText?: string, overrideMode?: AIMode, overrideLang?: AITargetLanguage) => {
     const text = (overrideText ?? draft).trim();
     if (!text || thinking) return;
+    setLangMenuOpen(false);
+
+    const detectedName = extractPreferredNameFromMessage(text);
+    let effectiveUserName = rememberedName;
+    if (detectedName) {
+      const saved = saveRememberedUserName(currentUser.id, detectedName);
+      if (saved) {
+        effectiveUserName = saved;
+        setRememberedName(saved);
+      }
+    }
 
     const activeMode = overrideMode ?? mode;
     const activeLang = overrideLang ?? targetLang;
@@ -159,6 +216,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
     setThinking(true);
 
     try {
+      const appContext = await buildScopedReadOnlyContext(text, effectiveUserName);
       const reply = await askZacastAI({
         message: text,
         history: messages,
@@ -166,6 +224,8 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         targetLanguage: activeLang,
         departmentName,
         programmeLevel,
+        userName: effectiveUserName,
+        appContext,
       });
       setMessages((prev) => [
         ...prev,
@@ -227,6 +287,11 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   };
 
   const handleVoiceTurnComplete = (userText: string, aiText: string) => {
+    const detectedName = extractPreferredNameFromMessage(userText);
+    if (detectedName) {
+      const saved = saveRememberedUserName(currentUser.id, detectedName);
+      if (saved) setRememberedName(saved);
+    }
     const now = new Date().toISOString();
     setMessages((prev) => [
       ...prev,
@@ -245,14 +310,15 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
     ]);
   };
 
-  const activeModeKey =
-    QUICK_MODES.find((q) => q.mode === mode && q.lang === targetLang)?.id || 'ask';
+  const activeModeItem =
+    QUICK_MODES.find((q) => q.mode === mode && q.lang === targetLang) || QUICK_MODES[0];
+  const displayFirstName = rememberedName.split(' ')[0] || currentUser.full_name.split(' ')[0];
 
   return (
     <div className="flex flex-col h-full w-full max-w-full overflow-hidden bg-[#EFEAE2] dark:bg-[#0B141A]">
       {/* Header */}
-      <div className="h-14 px-2.5 sm:px-4 w-full max-w-full bg-[#007B32] text-white flex items-center justify-between gap-2 shrink-0 border-b border-white/10">
-        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+      <div className="relative z-30 h-14 px-2 sm:px-4 w-full max-w-full bg-[#007B32] text-white flex items-center justify-between gap-1.5 sm:gap-2 shrink-0 border-b border-white/10">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           {onBack && (
             <button
               type="button"
@@ -280,15 +346,74 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
           <div className="min-w-0">
             <p className="font-display text-sm font-extrabold truncate leading-tight">ZACAST AI</p>
             <p className="text-[11px] text-white/85 truncate">
-              Ask anything · Translate · {departmentName} {programmeLevel}
+              Hi {displayFirstName} · {activeModeItem.label} · {departmentName}
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* Single Language & Mode Dropdown Button (matching Voices menu) */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => setLangMenuOpen((prev) => !prev)}
+              aria-label="Choose AI language and mode"
+              aria-expanded={langMenuOpen}
+              title="Select Language & AI Mode"
+              className="min-h-[36px] px-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+            >
+              <Languages className="w-3.5 h-3.5 shrink-0" />
+              <span className="max-w-[76px] truncate">{activeModeItem.shortLabel}</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 shrink-0 transition-transform ${
+                  langMenuOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {langMenuOpen && (
+              <div className="absolute right-0 mt-2 w-60 rounded-2xl bg-white dark:bg-[#233138] text-slate-900 dark:text-slate-100 shadow-2xl border border-emerald-100 dark:border-slate-700 py-1.5 z-50">
+                <div className="px-3.5 py-1.5 border-b border-slate-100 dark:border-slate-700 flex items-center gap-1.5">
+                  <Languages className="w-3.5 h-3.5 text-[#00843D] dark:text-emerald-400" />
+                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#006B2E] dark:text-emerald-300">
+                    Select Language & Mode (6)
+                  </span>
+                </div>
+                {QUICK_MODES.map((item) => {
+                  const active = activeModeItem.id === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setMode(item.mode);
+                        setTargetLang(item.lang);
+                        setLangMenuOpen(false);
+                      }}
+                      className={`w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-2 text-xs hover:bg-emerald-50 dark:hover:bg-slate-700/60 cursor-pointer ${
+                        active
+                          ? 'bg-emerald-50/80 dark:bg-emerald-950/40 text-[#007A33] dark:text-emerald-300 font-bold'
+                          : 'text-slate-700 dark:text-slate-200 font-medium'
+                      }`}
+                    >
+                      <div>
+                        <p className="leading-tight">{item.label}</p>
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400">{item.hint}</p>
+                      </div>
+                      {active && (
+                        <Check className="w-4 h-4 text-[#00843D] dark:text-emerald-400 shrink-0" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={() => {
+              setLangMenuOpen(false);
               stopZacastSpeech();
               setSpeakingMsgId(null);
               setVoiceOpen(true);
@@ -316,33 +441,13 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         </div>
       </div>
 
-      {/* Mode & Translation Target Bar */}
-      <div className="px-2.5 py-2 bg-white/95 dark:bg-slate-900/95 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
-        <Languages className="w-4 h-4 text-[#087A45] shrink-0 ml-1" />
-        {QUICK_MODES.map((item) => {
-          const active = activeModeKey === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                setMode(item.mode);
-                setTargetLang(item.lang);
-              }}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                active
-                  ? 'bg-[#087A45] text-white'
-                  : 'bg-[#F4F6F8] dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              {item.label}
-            </button>
-          );
-        })}
-      </div>
-
       {/* Messages with centered ZACAST logo watermark */}
-      <div className="relative flex-1 min-h-0 overflow-hidden">
+      <div
+        onClick={() => {
+          if (langMenuOpen) setLangMenuOpen(false);
+        }}
+        className="relative flex-1 min-h-0 overflow-hidden"
+      >
         <div className="pointer-events-none select-none absolute inset-0 flex flex-col items-center justify-center z-0 gap-1.5">
           <img
             src={getDefaultZacastLogoUrl()}
@@ -365,10 +470,10 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
             </div>
             <div className="space-y-1">
               <h3 className="font-display text-lg font-extrabold text-[#006B2E] dark:text-white">
-                Sannu, {currentUser.full_name.split(' ')[0]}!
+                Sannu, {displayFirstName}!
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
-                Ask ZACAST AI anything, get {programmeLevel} {departmentName} study explanations, summarize class notes, or translate messages into Hausa, English, Arabic, or French.
+                Ask ZACAST AI anything about your {programmeLevel} {departmentName} chats, groups, documents, or studies — or use the language menu above to translate anytime.
               </p>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-left">
@@ -534,7 +639,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
             placeholder={
               mode === 'translate' && targetLang !== 'Auto'
                 ? `Type text to translate to ${targetLang}...`
-                : 'Ask ZACAST AI or paste text to translate...'
+                : `Ask ZACAST AI anything, ${displayFirstName}...`
             }
             className="w-full min-w-0 max-h-[120px] overflow-y-auto resize-none bg-transparent text-sm leading-5 text-slate-900 dark:text-white focus:outline-none whitespace-pre-wrap break-words py-0.5"
           />
@@ -577,6 +682,8 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
           brandLogo={resolvedBrandLogo}
           departmentName={departmentName}
           programmeLevel={programmeLevel}
+          userName={rememberedName}
+          getAppContext={() => buildScopedReadOnlyContext('', rememberedName)}
         />
       )}
     </div>

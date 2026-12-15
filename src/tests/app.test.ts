@@ -40,6 +40,13 @@ import {
 } from '../lib/fontPreferences';
 import { askZacastAI } from '../lib/aiAssistant';
 import {
+  buildReadOnlyAppContext,
+  clearRememberedUserName,
+  extractPreferredNameFromMessage,
+  resolveEffectiveUserName,
+  saveRememberedUserName,
+} from '../lib/aiAppContext';
+import {
   AI_VOICE_PRESETS,
   decodeInt16Base64ToFloat32,
   downsampleTo16kHz,
@@ -483,7 +490,7 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
   });
 
   describe('ZACAST AI Assistant Panel', () => {
-    it('renders ZACAST AI header, quick translation pills, and starter prompts', () => {
+    it('renders ZACAST AI header, single Language & Mode dropdown button, and starter prompts', () => {
       Element.prototype.scrollIntoView = vi.fn();
       render(
         React.createElement(AIChatPanel, {
@@ -508,9 +515,103 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       );
 
       expect(screen.getByText('ZACAST AI')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'To Hausa' })).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'To English' })).toBeInTheDocument();
+      const langMenuBtn = screen.getByRole('button', { name: /choose ai language and mode/i });
+      expect(langMenuBtn).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'To Hausa' })).not.toBeInTheDocument();
+
+      fireEvent.click(langMenuBtn);
+      expect(screen.getByText('Select Language & Mode (6)')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /^To Hausa/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /^To English/i })).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /^To Hausa/i }));
+      expect(screen.queryByText('Select Language & Mode (6)')).not.toBeInTheDocument();
+      expect(screen.getByText('Hausa')).toBeInTheDocument();
       expect(screen.getByText(/Translate to Hausa/i)).toBeInTheDocument();
+    });
+
+    it('extracts, remembers user name across turns, and builds read-only scoped app context', async () => {
+      clearRememberedUserName('u-mem-1');
+      expect(extractPreferredNameFromMessage('Sunana Malam Bello kuma ina karatu')).toBe('Malam Bello');
+      expect(extractPreferredNameFromMessage('You can call me Sadiya please')).toBe('Sadiya');
+
+      saveRememberedUserName('u-mem-1', 'Sadiya');
+      expect(resolveEffectiveUserName('Aisha Bello', 'u-mem-1')).toBe('Sadiya');
+
+      const snapshot = await buildReadOnlyAppContext({
+        currentUser: {
+          id: 'u-mem-1',
+          full_name: 'Aisha Bello',
+          admission_number: 'NOADM-123',
+          serial_number: null,
+          phone_number: '08000000001',
+          avatar_url: null,
+          about: '',
+          department: 'Computer Science',
+          department_id: 'dept-cs',
+          programme_level: 'ND 1',
+          is_verified: true,
+          account_status: 'active',
+          is_online: true,
+          last_seen_at: null,
+          created_at: '2026-12-12T10:00:00Z',
+          updated_at: '2026-12-12T10:00:00Z',
+        },
+        globalRole: 'user',
+        allProfiles: [
+          {
+            id: 'peer-nd1',
+            full_name: 'ND1 Classmate',
+            admission_number: 'NOADM-456',
+            serial_number: null,
+            phone_number: '08000000002',
+            avatar_url: null,
+            about: '',
+            department: 'Computer Science',
+            department_id: 'dept-cs',
+            programme_level: 'ND 1',
+            is_verified: true,
+            account_status: 'active',
+            is_online: true,
+            last_seen_at: null,
+            created_at: '2026-12-12T10:00:00Z',
+            updated_at: '2026-12-12T10:00:00Z',
+          },
+          {
+            id: 'peer-nd2',
+            full_name: 'Secret ND2 Student',
+            admission_number: '36201',
+            serial_number: 41,
+            phone_number: '08000000003',
+            avatar_url: null,
+            about: '',
+            department: 'Computer Science',
+            department_id: 'dept-cs',
+            programme_level: 'ND 2',
+            is_verified: true,
+            account_status: 'active',
+            is_online: true,
+            last_seen_at: null,
+            created_at: '2026-12-12T10:00:00Z',
+            updated_at: '2026-12-12T10:00:00Z',
+          },
+        ],
+        departments: [
+          {
+            id: 'dept-cs',
+            name: 'Computer Science',
+            code: 'CS',
+            logo_url: '/zacast-logo.png',
+            is_active: true,
+          },
+        ],
+        query: 'classmate',
+      });
+
+      expect(snapshot).toContain('[READ-ONLY APP DATA SNAPSHOT — VIEW ONLY; NEVER DELETE OR MODIFY DATA]');
+      expect(snapshot).toContain('Preferred Name="Sadiya"');
+      expect(snapshot).toContain('ND1 Classmate');
+      expect(snapshot).not.toContain('Secret ND2 Student');
     });
 
     it('falls back to hosted AI endpoint seamlessly when local origin returns 405', async () => {

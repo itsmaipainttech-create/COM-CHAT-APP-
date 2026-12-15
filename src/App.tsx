@@ -1216,6 +1216,11 @@ export default function App() {
                           ) : aiChatOpen ? (
                             <AIChatPanel
                               currentUser={profile}
+                              globalRole={globalRole}
+                              conversations={conversations}
+                              allProfiles={scopedProfiles}
+                              departments={departments}
+                              notifications={notifications}
                               prefillPrompt={aiPrefillPrompt}
                               onConsumePrefill={() => setAiPrefillPrompt(null)}
                               onBack={() => setAiChatOpen(false)}

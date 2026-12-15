@@ -94,6 +94,8 @@ export async function askZacastAI(params: {
   targetLanguage?: AITargetLanguage;
   departmentName?: string;
   programmeLevel?: string;
+  userName?: string;
+  appContext?: string;
 }): Promise<string> {
   const payload = {
     message: params.message,
@@ -101,6 +103,8 @@ export async function askZacastAI(params: {
     targetLanguage: params.targetLanguage || 'Auto',
     departmentName: params.departmentName || 'Computer Science',
     programmeLevel: params.programmeLevel || '',
+    userName: params.userName || '',
+    appContext: params.appContext || '',
     history: params.history
       .filter((m) => !m.error)
       .slice(-10)

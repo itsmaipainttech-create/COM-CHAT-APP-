@@ -41,6 +41,8 @@ interface AIVoiceOverlayProps {
   brandLogo?: string;
   departmentName?: string;
   programmeLevel?: string;
+  userName?: string;
+  getAppContext?: () => Promise<string>;
 }
 
 type VoiceEngineMode = 'live' | 'turn';
@@ -165,13 +167,15 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
   brandLogo,
   departmentName = 'Computer Science',
   programmeLevel = '',
+  userName = '',
+  getAppContext,
 }) => {
   const resolvedBrandLogo = resolveBrandLogoUrl(brandLogo);
   const [engineMode, setEngineMode] = useState<VoiceEngineMode>(() =>
-    buildLiveWebSocketUrl(selectedVoice) ? 'live' : 'turn'
+    buildLiveWebSocketUrl(selectedVoice, { userName, departmentName, programmeLevel }) ? 'live' : 'turn'
   );
   const [status, setStatus] = useState<VoiceStatus>(() =>
-    buildLiveWebSocketUrl(selectedVoice) ? 'connecting' : 'ready'
+    buildLiveWebSocketUrl(selectedVoice, { userName, departmentName, programmeLevel }) ? 'connecting' : 'ready'
   );
   const [muted, setMuted] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -193,6 +197,8 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
   const onTurnCompleteRef = useRef(onTurnComplete);
   const historyRef = useRef(history);
   const voiceRef = useRef(selectedVoice);
+  const userNameRef = useRef(userName);
+  const getAppContextRef = useRef(getAppContext);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const turnMeterCleanupRef = useRef<(() => void) | null>(null);
@@ -209,6 +215,14 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
   useEffect(() => {
     voiceRef.current = selectedVoice;
   }, [selectedVoice]);
+
+  useEffect(() => {
+    userNameRef.current = userName;
+  }, [userName]);
+
+  useEffect(() => {
+    getAppContextRef.current = getAppContext;
+  }, [getAppContext]);
 
   useEffect(() => {
     mutedRef.current = muted;
@@ -304,7 +318,11 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
 
   // Real-time Gemini Live connection lifecycle
   useEffect(() => {
-    const wsUrl = buildLiveWebSocketUrl(selectedVoice);
+    const wsUrl = buildLiveWebSocketUrl(selectedVoice, {
+      userName: userNameRef.current,
+      departmentName,
+      programmeLevel,
+    });
 
     if (!wsUrl) {
       setEngineMode('turn');
@@ -397,6 +415,22 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
         ws.onopen = () => {
           openedOnce = true;
           window.clearTimeout(connectTimer);
+          void (async () => {
+            try {
+              const ctxSnapshot = await getAppContextRef.current?.();
+              if (ws.readyState === WebSocket.OPEN && (ctxSnapshot || userNameRef.current)) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'context',
+                    userName: userNameRef.current,
+                    appContext: ctxSnapshot || '',
+                  })
+                );
+              }
+            } catch {
+              // Ignore context warm-up failures
+            }
+          })();
         };
 
         ws.onmessage = (event) => {
@@ -480,7 +514,7 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
       commitTurnIfPresent();
       stopLiveResources();
     };
-  }, [commitTurnIfPresent, selectedVoice, stopLiveResources]);
+  }, [commitTurnIfPresent, departmentName, programmeLevel, selectedVoice, stopLiveResources]);
 
   // Voice-Turn Recorder controls (used automatically on Capacitor APK / GitHub Pages or if Live WS falls back)
   const startTurnRecording = async () => {
@@ -588,6 +622,7 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
         setStatus('thinking');
         try {
           const base64 = await blobToBase64(blob);
+          const appContext = await getAppContextRef.current?.();
           const result = await sendAIVoiceTurn({
             audioBase64: base64,
             mimeType: actualMime,
@@ -595,6 +630,8 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
             history: historyRef.current,
             departmentName,
             programmeLevel,
+            userName: userNameRef.current,
+            appContext,
           });
           if (!mountedRef.current) return;
           setUserCaption(result.transcript);
@@ -933,7 +970,9 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
               )}
               {userCaption && (
                 <div className="rounded-xl bg-white/90 border border-emerald-100 px-3 py-1.5 text-[11px] text-slate-800 shadow-2xs">
-                  <span className="font-bold text-[#00843D]">You: </span>
+                  <span className="font-bold text-[#00843D]">
+                    {userName ? userName.split(' ')[0] : 'You'}:{' '}
+                  </span>
                   {userCaption}
                 </div>
               )}

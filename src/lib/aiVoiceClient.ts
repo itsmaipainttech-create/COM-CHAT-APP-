@@ -89,14 +89,21 @@ export function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
-export function buildLiveWebSocketUrl(voiceName: AIVoicePreset): string | null {
+export function buildLiveWebSocketUrl(
+  voiceName: AIVoicePreset,
+  meta?: { userName?: string; departmentName?: string; programmeLevel?: string }
+): string | null {
   if (typeof window === 'undefined') return null;
   if (Capacitor.isNativePlatform()) return null;
   const { protocol, host } = window.location;
   if (protocol !== 'http:' && protocol !== 'https:') return null;
   if (host.endsWith('github.io')) return null;
   const wsProto = protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${wsProto}//${host}/api/ai/live?voice=${encodeURIComponent(voiceName)}`;
+  const params = new URLSearchParams({ voice: voiceName });
+  if (meta?.userName?.trim()) params.set('userName', meta.userName.trim());
+  if (meta?.departmentName?.trim()) params.set('departmentName', meta.departmentName.trim());
+  if (meta?.programmeLevel?.trim()) params.set('programmeLevel', meta.programmeLevel.trim());
+  return `${wsProto}//${host}/api/ai/live?${params.toString()}`;
 }
 
 export class LiveAudioPlayer {
@@ -347,6 +354,8 @@ export async function sendAIVoiceTurn(params: {
   history: AIChatMessage[];
   departmentName?: string;
   programmeLevel?: string;
+  userName?: string;
+  appContext?: string;
 }): Promise<AIVoiceTurnResult> {
   const compactHistory = params.history
     .filter((m) => !m.error)
@@ -367,6 +376,8 @@ export async function sendAIVoiceTurn(params: {
           history: compactHistory,
           departmentName: params.departmentName,
           programmeLevel: params.programmeLevel,
+          userName: params.userName,
+          appContext: params.appContext,
         }),
       });
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -416,6 +427,8 @@ export async function sendAIVoiceTurn(params: {
         history: compactHistory,
         departmentName: params.departmentName,
         programmeLevel: params.programmeLevel,
+        userName: params.userName,
+        appContext: params.appContext,
       },
     });
 

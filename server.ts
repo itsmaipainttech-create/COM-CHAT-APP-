@@ -153,7 +153,38 @@ const ZACAST_AI_BASE_INSTRUCTION = [
   '- Answer questions clearly and concisely in English, Hausa, Arabic, French, or whatever language the user writes or speaks in.',
   '- Translate text accurately between Hausa, English, Arabic, French, Yoruba, Igbo, and Nigerian Pidgin while preserving tone and meaning.',
   '- Help ND 1 and ND 2 students understand programming, algorithms, databases, science, coursework, and summarize lecture notes cleanly.',
+  '- STRICT READ-ONLY RULE: You may read and answer questions using the provided READ-ONLY app data snapshot (chats, groups, announcements, documents, statuses, notifications, calls, and directory), but you CANNOT and MUST NEVER delete, clear, edit, send, or modify any message, user, group, document, or database record. If asked to delete or modify anything in the app, politely refuse and explain that you only have read-only access.',
 ].join('\n');
+
+function buildScopedAISystemInstruction(params: {
+  departmentName?: string;
+  programmeLevel?: string;
+  userName?: string;
+  appContext?: string;
+  extraInstructions?: string[];
+}): string {
+  const dept = (params.departmentName || 'Computer Science').trim();
+  const lvl = (params.programmeLevel || '').trim();
+  const levelContext = lvl ? ` (${lvl})` : '';
+  const cleanUserName = (params.userName || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  const cleanAppContext = (params.appContext || '').trim().slice(0, 8000);
+
+  return [
+    `You are ZACAST AI, a fast, friendly academic and communication assistant built into ZACAST STUDENT CONNECT for ${dept}${levelContext} students and lecturers at Zamfara College of Arts, Science and Technology (ZACAST), Gusau.`,
+    cleanUserName
+      ? `User Identity Memory: You are chatting with ${cleanUserName}. Remember their name across turns and address them naturally by name when helpful. If they ask you to remember a preferred name or nickname, acknowledge and use it.`
+      : '',
+    'Capabilities:',
+    '- Answer questions clearly and concisely in English, Hausa, Arabic, French, or whatever language the user writes or speaks in.',
+    '- Translate text accurately between Hausa, English, Arabic, French, Yoruba, Igbo, and Nigerian Pidgin while preserving tone and meaning.',
+    `- Help ${dept} students understand coursework, programming, assignments, and summarize lecture notes cleanly.`,
+    '- STRICT READ-ONLY RULE: You have read-only access to the app data snapshot below. Answer questions accurately from it, but you CANNOT and MUST NEVER delete, edit, clear, send, or modify any messages, accounts, groups, documents, statuses, or records. If asked to delete or alter anything, politely explain that you only have read-only viewing access.',
+    ...(params.extraInstructions || []),
+    cleanAppContext ? `\n${cleanAppContext}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
 
 // Simple in-memory rate limiter for identity resolution, OTP, & AI chat
 const rateMap = new Map<string, { count: number; resetAt: number }>();
@@ -436,6 +467,8 @@ async function createServer() {
     const targetLanguage = String(req.body?.targetLanguage ?? 'Auto').trim();
     const departmentName = String(req.body?.departmentName ?? 'Computer Science').trim();
     const programmeLevel = String(req.body?.programmeLevel ?? '').trim();
+    const userName = String(req.body?.userName ?? '').trim();
+    const appContext = String(req.body?.appContext ?? '').trim();
     const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
 
     if (!message || message.length > 6000) {
@@ -444,22 +477,20 @@ async function createServer() {
     }
 
     try {
-      const levelContext = programmeLevel ? ` (${programmeLevel})` : '';
-      const systemInstruction = [
-        `You are ZACAST AI, a fast, friendly academic and communication assistant built into ZACAST STUDENT CONNECT for ${departmentName}${levelContext} students and lecturers at Zamfara College of Arts, Science and Technology (ZACAST).`,
-        'Capabilities:',
-        '- Answer questions clearly and concisely in English, Hausa, Arabic, French, or whatever language the user writes in.',
-        '- Translate text accurately between Hausa, English, Arabic, French, Yoruba, Igbo, and Nigerian Pidgin while preserving tone and meaning.',
-        `- Help ${departmentName} students understand coursework, programming, assignments, and summarize lecture notes cleanly.`,
-        '- You may use *bold* for key headings and _italic_ for emphasis when helpful.',
-        mode === 'translate' && targetLanguage && targetLanguage !== 'Auto'
-          ? `Current task: Translate the user's text cleanly and naturally into ${targetLanguage}. Provide the translated text first, and only add a brief note if helpful.`
-          : mode === 'summarize'
-            ? 'Current task: Summarize the provided text clearly into key bullet points.'
-            : '',
-      ]
-        .filter(Boolean)
-        .join('\n');
+      const systemInstruction = buildScopedAISystemInstruction({
+        departmentName,
+        programmeLevel,
+        userName,
+        appContext,
+        extraInstructions: [
+          '- You may use *bold* for key headings and _italic_ for emphasis when helpful.',
+          mode === 'translate' && targetLanguage && targetLanguage !== 'Auto'
+            ? `Current task: Translate the user's text cleanly and naturally into ${targetLanguage}. Provide the translated text first, and only add a brief note if helpful.`
+            : mode === 'summarize'
+              ? 'Current task: Summarize the provided text clearly into key bullet points.'
+              : '',
+        ],
+      });
 
       const historyContents = rawHistory
         .slice(-10)
@@ -599,6 +630,10 @@ async function createServer() {
     const audioBase64 = String(req.body?.audioBase64 ?? '').trim();
     const mimeType = String(req.body?.mimeType ?? 'audio/webm').trim();
     const voiceName = normalizeAiVoice(req.body?.voiceName);
+    const departmentName = String(req.body?.departmentName ?? 'Computer Science').trim();
+    const programmeLevel = String(req.body?.programmeLevel ?? '').trim();
+    const userName = String(req.body?.userName ?? '').trim();
+    const appContext = String(req.body?.appContext ?? '').trim();
     const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
 
     if (!audioBase64) {
@@ -658,7 +693,15 @@ async function createServer() {
           parts: [{ text: item.text.slice(0, 3000) }],
         }));
 
-      const voiceSystemInstruction = `${ZACAST_AI_BASE_INSTRUCTION}\n- You are currently in a live voice conversation. Keep your spoken response warm, natural, helpful, and concise (2 to 5 sentences unless asked for detail), without markdown symbols.`;
+      const voiceSystemInstruction = buildScopedAISystemInstruction({
+        departmentName,
+        programmeLevel,
+        userName,
+        appContext,
+        extraInstructions: [
+          '- You are currently in a live voice conversation. Keep your spoken response warm, natural, helpful, and concise (2 to 5 sentences unless asked for detail), without markdown symbols.',
+        ],
+      });
 
       let reply = '';
       for (const modelName of ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']) {
@@ -927,6 +970,9 @@ export class ErrorOverlay extends HTMLElement {}
     }
 
     const voiceName = normalizeAiVoice(parsedUrl?.searchParams.get('voice'));
+    const initialUserName = String(parsedUrl?.searchParams.get('userName') ?? '').trim();
+    const initialDeptName = String(parsedUrl?.searchParams.get('departmentName') ?? 'Computer Science').trim();
+    const initialProgLevel = String(parsedUrl?.searchParams.get('programmeLevel') ?? '').trim();
     let geminiSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
     let clientClosed = false;
 
@@ -948,7 +994,14 @@ export class ErrorOverlay extends HTMLElement {}
               prebuiltVoiceConfig: { voiceName },
             },
           },
-          systemInstruction: `${ZACAST_AI_BASE_INSTRUCTION}\n- You are speaking in a real-time Gemini-style voice conversation. Speak naturally, warmly, and concisely in whichever language the user speaks (Hausa, English, Arabic, French, or Pidgin).`,
+          systemInstruction: buildScopedAISystemInstruction({
+            departmentName: initialDeptName,
+            programmeLevel: initialProgLevel,
+            userName: initialUserName,
+            extraInstructions: [
+              '- You are speaking in a real-time Gemini-style voice conversation. Speak naturally, warmly, and concisely in whichever language the user speaks (Hausa, English, Arabic, French, or Pidgin).',
+            ],
+          }),
         },
         callbacks: {
           onopen: () => {
@@ -1005,6 +1058,8 @@ export class ErrorOverlay extends HTMLElement {}
           data?: string;
           audio?: string;
           text?: string;
+          userName?: string;
+          appContext?: string;
         };
         const audioData = msg.data || msg.audio;
         if ((msg.type === 'audio' || (!msg.type && audioData)) && audioData) {
@@ -1013,6 +1068,18 @@ export class ErrorOverlay extends HTMLElement {}
           });
         } else if (msg.type === 'audioStreamEnd') {
           geminiSession.sendRealtimeInput({ audioStreamEnd: true });
+        } else if (msg.type === 'context' && typeof geminiSession.sendContextUpdate === 'function') {
+          geminiSession.sendContextUpdate({
+            systemInstruction: buildScopedAISystemInstruction({
+              departmentName: initialDeptName,
+              programmeLevel: initialProgLevel,
+              userName: msg.userName || initialUserName,
+              appContext: msg.appContext || '',
+              extraInstructions: [
+                '- You are speaking in a real-time Gemini-style voice conversation. Speak naturally, warmly, and concisely in whichever language the user speaks (Hausa, English, Arabic, French, or Pidgin).',
+              ],
+            }),
+          });
         } else if (msg.type === 'text' && msg.text) {
           geminiSession.sendClientContent({
             turns: [{ role: 'user', parts: [{ text: msg.text }] }],
