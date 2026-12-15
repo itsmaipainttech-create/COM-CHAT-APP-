@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import type { AppRole, DepartmentRecord, Profile } from '../types/database';
+import { extractSupabaseErrorMessage, isNetworkConnectivityError } from './validation';
 
 export const SUPABASE_URL =
   import.meta.env.VITE_SUPABASE_URL || 'https://oprqtnzmufyhibapolxr.supabase.co';
@@ -9,7 +10,98 @@ export const SUPABASE_PUBLISHABLE_KEY =
 
 export const VAPID_PUBLIC_KEY = import.meta.env.VITE_VAPID_PUBLIC_KEY || '';
 
+function resolveRequestUrl(input: RequestInfo | URL): string {
+  if (typeof input === 'string') return input;
+  if (typeof URL !== 'undefined' && input instanceof URL) return input.toString();
+  if (typeof Request !== 'undefined' && input instanceof Request) return input.url;
+  return String(input || '');
+}
+
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  timeoutMs: number
+): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return globalThis.fetch(input, init);
+  }
+  const controller = new AbortController();
+  const externalSignal = init?.signal;
+  let abortedExternally = false;
+  const onExternalAbort = () => {
+    abortedExternally = true;
+    controller.abort();
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    return await globalThis.fetch(input, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (controller.signal.aborted && !abortedExternally) {
+      const timeoutError = new Error('Request timed out on slow network.');
+      timeoutError.name = 'AbortError';
+      throw timeoutError;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+export async function resilientSupabaseFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit
+): Promise<Response> {
+  const url = resolveRequestUrl(input);
+  const method = (
+    init?.method ||
+    (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET')
+  ).toUpperCase();
+
+  const isStorage = url.includes('/storage/v1/object/');
+  const timeoutMs = isStorage ? 60_000 : 20_000;
+  const canRetryTransient =
+    method === 'GET' ||
+    method === 'HEAD' ||
+    url.includes('/auth/v1/') ||
+    url.includes('/rest/v1/rpc/');
+
+  try {
+    return await fetchWithTimeout(input, init, timeoutMs);
+  } catch (firstErr) {
+    if (
+      canRetryTransient &&
+      !(init?.signal?.aborted) &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+      isNetworkConnectivityError(firstErr)
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      return await fetchWithTimeout(input, init, timeoutMs);
+    }
+    throw firstErr;
+  }
+}
+
 export const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+  global: {
+    fetch: resilientSupabaseFetch,
+  },
   auth: {
     persistSession: true,
     autoRefreshToken: true,
@@ -91,25 +183,38 @@ export async function resolveLoginIdentity(identifier: string): Promise<{
 }> {
   const cleaned = identifier.trim();
   if (cleaned.length < 2) {
-    return { ok: false, error: 'Enter your admission number or full name.' };
+    return { ok: false, error: 'Enter your full name, admission number, or Gmail.' };
   }
 
-  // Try trusted backend endpoint first (proxies Edge Function / server admin)
+  // Direct email/Gmail sign-in skips extra lookup hops
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned)) {
+    return { ok: true, email: cleaned.toLowerCase() };
+  }
+
+  // Fast single-hop RPC works across Android APK, static PWA, and dev preview
   try {
-    const res = await fetch('/api/auth/resolve-identity', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: cleaned }),
+    const { data: rpcData, error: rpcError } = await supabase.rpc('resolve_login_handle', {
+      p_identifier: cleaned,
     });
-    if (res.ok || res.status === 404 || res.status === 409 || res.status === 429) {
-      const json = await res.json();
-      if (json && typeof json.ok === 'boolean') return json;
+    if (!rpcError && rpcData && typeof rpcData.ok === 'boolean') {
+      return rpcData;
     }
-  } catch {
-    // Fallback below if running purely static PWA without local Express server
+    if (rpcError && isNetworkConnectivityError(rpcError)) {
+      return {
+        ok: false,
+        error: extractSupabaseErrorMessage(rpcError),
+      };
+    }
+  } catch (err) {
+    if (isNetworkConnectivityError(err)) {
+      return {
+        ok: false,
+        error: extractSupabaseErrorMessage(err),
+      };
+    }
   }
 
-  // Try direct Supabase Edge Function
+  // Fallback to Supabase Edge Function if RPC is unavailable
   try {
     const { data, error } = await supabase.functions.invoke('resolve-login-identity', {
       body: { identifier: cleaned },
@@ -118,19 +223,40 @@ export async function resolveLoginIdentity(identifier: string): Promise<{
       return data;
     }
   } catch {
-    // Fallback to SECURITY DEFINER RPC
+    // Fallback below
   }
 
-  const { data: rpcData, error: rpcError } = await supabase.rpc('resolve_login_handle', {
-    p_identifier: cleaned,
-  });
-  if (rpcError) {
-    return {
-      ok: false,
-      error: 'Unable to reach identity lookup service. Ensure Supabase SQL migrations 001 & 002 are applied.',
-    };
+  // Optional same-origin Express proxy fallback when running locally on port 3000
+  const isNativeCapacitor =
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.());
+  if (!isNativeCapacitor && typeof window !== 'undefined' && window.location.protocol !== 'capacitor:') {
+    try {
+      const res = await fetchWithTimeout(
+        '/api/auth/resolve-identity',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier: cleaned }),
+        },
+        6_000
+      );
+      if (res.ok || res.status === 404 || res.status === 409 || res.status === 429) {
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const json = await res.json();
+          if (json && typeof json.ok === 'boolean') return json;
+        }
+      }
+    } catch {
+      // Ignore on static builds
+    }
   }
-  return rpcData;
+
+  return {
+    ok: false,
+    error: 'Unable to reach ZACAST login servers right now. Check your internet connection and try again.',
+  };
 }
 
 export function getHighestRole(roles: AppRole[]): AppRole {

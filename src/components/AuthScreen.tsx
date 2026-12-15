@@ -40,6 +40,7 @@ import {
 } from '../lib/supabase';
 import {
   extractSupabaseErrorMessage,
+  isNetworkConnectivityError,
   validateEmailInput,
   validatePasswordInput,
   validatePhoneInput,
@@ -253,6 +254,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
       return;
     }
 
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setErrorMsg('You appear to be offline. Turn on mobile data or Wi-Fi and try again.');
+      return;
+    }
+
     setLoading(true);
     try {
       const resolved = await resolveLoginIdentity(identifier);
@@ -275,7 +281,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
         setErrorMsg(
           error.message.includes('Invalid login credentials')
             ? 'Incorrect password. Please check your password and try again.'
-            : error.message
+            : extractSupabaseErrorMessage(error, 'Sign-in failed. Please try again.')
         );
         return;
       }
@@ -329,6 +335,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
     setFieldErrors(validation.errors);
     if (!validation.valid) return;
 
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setErrorMsg('You appear to be offline. Turn on mobile data or Wi-Fi and try again.');
+      return;
+    }
+
     setLoading(true);
     try {
       const cleanAdm = admissionNumber.trim();
@@ -338,7 +349,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
         });
         if (availErr) {
           setErrorMsg(
-            'Database setup is required before registering. Run migrations in Supabase SQL Editor.'
+            isNetworkConnectivityError(availErr)
+              ? extractSupabaseErrorMessage(availErr)
+              : 'Database setup is required before registering. Run migrations in Supabase SQL Editor.'
           );
           return;
         }
@@ -349,9 +362,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
         }
       }
 
+      const cleanRecoveryEmail = recoveryEmail.trim().toLowerCase();
       const authEmail =
-        recoveryEmail.trim().length > 0
-          ? recoveryEmail.trim().toLowerCase()
+        cleanRecoveryEmail.length > 0
+          ? cleanRecoveryEmail
           : cleanAdm.length > 0
             ? admissionToAuthEmail(cleanAdm)
             : nameToFallbackAuthEmail(fullName);
@@ -362,6 +376,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
         programme_level: programmeLevel,
         department: selectedDept.name,
       };
+      if (cleanRecoveryEmail.length > 0) {
+        userMeta.contact_email = cleanRecoveryEmail;
+      }
       if (selectedDept.id && selectedDept.id !== 'default-cs') {
         userMeta.department_id = selectedDept.id;
       }
@@ -385,24 +402,44 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
 
       if (error) {
         if (error.message.toLowerCase().includes('already registered')) {
+          // Recover seamlessly if a previous slow request created the user right before dropping
+          const { data: signInRecoveryData, error: signInRecoveryErr } = await supabase.auth.signInWithPassword({
+            email: authEmail,
+            password: registerPassword,
+          });
+          if (!signInRecoveryErr && signInRecoveryData.session) {
+            onSignedIn();
+            return;
+          }
           setErrorMsg('That email or admission number is already registered. Try signing in.');
         } else {
-          setErrorMsg(error.message);
+          setErrorMsg(extractSupabaseErrorMessage(error, 'Registration failed. Please try again.'));
         }
         return;
       }
 
       if (data.session) {
         onSignedIn();
-      } else {
-        setInfoMsg(
-          recoveryEmail.trim()
-            ? 'Account created! Check your Gmail/email to confirm your address, or sign in once verified.'
-            : 'Account created! You can now sign in with your full name or admission number.'
-        );
-        setMode('login');
-        setIdentifier(cleanAdm.length > 0 ? normalizeAdmissionNumber(cleanAdm).toUpperCase() : fullName.trim());
+        return;
       }
+
+      // If auto-confirm is enabled on Supabase, signInWithPassword completes immediately
+      const { data: postSignInData, error: postSignInErr } = await supabase.auth.signInWithPassword({
+        email: authEmail,
+        password: registerPassword,
+      });
+      if (!postSignInErr && postSignInData.session) {
+        onSignedIn();
+        return;
+      }
+
+      setInfoMsg(
+        cleanRecoveryEmail
+          ? 'Account created! Check your Gmail/email to confirm your address, or sign in once verified.'
+          : 'Account created! You can now sign in with your full name or admission number.'
+      );
+      setMode('login');
+      setIdentifier(cleanAdm.length > 0 ? normalizeAdmissionNumber(cleanAdm).toUpperCase() : fullName.trim());
     } catch (err) {
       setErrorMsg(extractSupabaseErrorMessage(err, 'Registration failed.'));
     } finally {
@@ -441,7 +478,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
         },
       });
       if (error) {
-        setErrorMsg(error.message);
+        setErrorMsg(extractSupabaseErrorMessage(error, 'Could not send Gmail/Email OTP.'));
         return;
       }
       setOtpSent(true);
@@ -478,7 +515,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
         type: 'email',
       });
       if (error || !data.session) {
-        setErrorMsg(error?.message || 'Invalid or expired OTP code.');
+        setErrorMsg(extractSupabaseErrorMessage(error, 'Invalid or expired OTP code.'));
         return;
       }
 
@@ -486,7 +523,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
         password: newPassword,
       });
       if (updateErr) {
-        setErrorMsg(updateErr.message);
+        setErrorMsg(extractSupabaseErrorMessage(updateErr, 'Could not update password.'));
         return;
       }
 
@@ -630,7 +667,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           setErrorMsg(
             error.message.includes('Invalid login credentials')
               ? 'Incorrect password. Tap "Forgot Lecturer Password?" below to reset using your Staff Code.'
-              : error.message
+              : extractSupabaseErrorMessage(error, 'Lecturer sign-in failed.')
           );
           return;
         }
@@ -678,7 +715,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
       });
 
       if (signUpErr) {
-        setErrorMsg(signUpErr.message);
+        setErrorMsg(extractSupabaseErrorMessage(signUpErr, 'Lecturer activation failed.'));
         return;
       }
 
@@ -1084,7 +1121,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
             <form onSubmit={handleLogin} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                  Admission Number or Full Name
+                  Full Name, Admission Number, or Gmail
                 </label>
                 <div className="relative">
                   <GraduationCap className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -1092,7 +1129,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
                     type="text"
                     value={identifier}
                     onChange={(e) => setIdentifier(e.target.value)}
-                    placeholder="e.g. 36201 or USMAN ABUBAKAR"
+                    placeholder="e.g. AHMAD SHAMSU or 36201"
                     required
                     minLength={2}
                     autoComplete="username"
@@ -1168,7 +1205,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           {/* REGISTER FORM */}
           {mode === 'register' && (
             <form onSubmit={handleRegister} noValidate className="space-y-3.5">
-              {/* Admission Number First so Auto-Detect Fills Full Name & Photo Immediately */}
+              {/* Admission Number First (ND 2 roster auto-fills when typed; leave blank if none) */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Admission Number <span className="font-normal text-slate-400">(Optional)</span>
@@ -1188,6 +1225,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
                     className="w-full min-h-[44px] pl-10 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#087A45]"
                   />
                 </div>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  No Admission Number? Leave this blank — your Full Name is enough.
+                </p>
                 {fieldErrors.admissionNumber && (
                   <p className="mt-1 text-[11px] text-red-600">{fieldErrors.admissionNumber}</p>
                 )}
@@ -1231,7 +1271,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
                         setFieldErrors((p) => ({ ...p, fullName: '' }));
                       }
                     }}
-                    placeholder="Auto-filled from admission no. or enter your name"
+                    placeholder="Enter your full name (no admission no. needed)"
                     required
                     minLength={3}
                     maxLength={80}

@@ -2,22 +2,81 @@
  * Shared input validation and error extraction helpers across ZACAST CS CONNECT
  */
 
+export function isNetworkConnectivityError(err: unknown): boolean {
+  const raw =
+    typeof err === 'string'
+      ? err
+      : err instanceof Error
+        ? `${err.name} ${err.message}`
+        : typeof err === 'object' && err !== null
+          ? `${String((err as { name?: unknown }).name || '')} ${String((err as { message?: unknown }).message || '')}`
+          : '';
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('failed to fetch') ||
+    lower.includes('load failed') ||
+    lower.includes('networkerror') ||
+    lower.includes('network request failed') ||
+    lower.includes('aborterror') ||
+    lower.includes('signal is aborted') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('err_internet_disconnected') ||
+    lower.includes('err_connection') ||
+    lower.includes('fetch error')
+  );
+}
+
 export function extractSupabaseErrorMessage(err: unknown, fallback = 'Operation failed.'): string {
-  if (!err) return fallback;
-  if (typeof err === 'string' && err.trim().length > 0) return err;
-  if (err instanceof Error && err.message) return err.message;
-  if (typeof err === 'object') {
+  let msg = '';
+  if (typeof err === 'string' && err.trim().length > 0) {
+    msg = err.trim();
+  } else if (err instanceof Error && err.message) {
+    msg = err.message.trim();
+  } else if (err && typeof err === 'object') {
     const obj = err as { message?: unknown; error_description?: unknown; details?: unknown; hint?: unknown };
     if (typeof obj.message === 'string' && obj.message.trim().length > 0) {
-      return obj.details && typeof obj.details === 'string' && obj.details.trim().length > 0
-        ? `${obj.message} (${obj.details})`
-        : obj.message;
-    }
-    if (typeof obj.error_description === 'string' && obj.error_description.trim().length > 0) {
-      return obj.error_description;
+      msg =
+        obj.details && typeof obj.details === 'string' && obj.details.trim().length > 0
+          ? `${obj.message} (${obj.details})`
+          : obj.message.trim();
+    } else if (typeof obj.error_description === 'string' && obj.error_description.trim().length > 0) {
+      msg = obj.error_description.trim();
     }
   }
-  return fallback;
+
+  const lower = msg.toLowerCase();
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+  if (
+    isOffline &&
+    (!msg || isNetworkConnectivityError(err))
+  ) {
+    return 'You appear to be offline. Turn on mobile data or Wi-Fi and try again.';
+  }
+
+  if (
+    lower.includes('aborterror') ||
+    lower.includes('signal is aborted') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    (err instanceof Error && err.name === 'AbortError')
+  ) {
+    return 'Connection timed out because your network is very slow. Check your signal and try again.';
+  }
+
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('load failed') ||
+    lower.includes('networkerror') ||
+    lower.includes('network request failed') ||
+    lower.includes('err_internet_disconnected') ||
+    lower.includes('err_connection')
+  ) {
+    return 'Unable to reach ZACAST servers (weak or interrupted internet connection). Please check your network and try again.';
+  }
+
+  return msg || fallback;
 }
 
 export function validatePhoneInput(phone: string): string | null {

@@ -18,7 +18,9 @@ import {
   nameToFallbackAuthEmail,
   normalizeAdmissionNumber,
   normalizeStrictProgrammeLevel,
+  resilientSupabaseFetch,
   resolveBrandLogoUrl,
+  resolveLoginIdentity,
   saveDepartmentSelection,
   supabase,
   validateRegistrationFields,
@@ -117,8 +119,10 @@ import {
   findRosterStudentByAdmission,
   formatDisplayAdmission,
 } from '../data/nd2StudentsRoster';
+import { AuthScreen } from '../components/AuthScreen';
 import {
   extractSupabaseErrorMessage,
+  isNetworkConnectivityError,
   validateApkReleaseForm,
   validateEmailInput,
   validateGroupForm,
@@ -1150,6 +1154,14 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
     });
 
     it('keeps a single persistent remote audio element mounted when minimizing and expanding a call', () => {
+      const fakeChannel = {
+        on: vi.fn().mockReturnThis(),
+        subscribe: vi.fn().mockReturnThis(),
+        send: vi.fn().mockResolvedValue('ok'),
+      };
+      const channelSpy = vi.spyOn(supabase, 'channel').mockReturnValue(fakeChannel as never);
+      const removeSpy = vi.spyOn(supabase, 'removeChannel').mockResolvedValue('ok' as never);
+
       const peer = {
         id: 'peer-1',
         full_name: 'Peer Student',
@@ -1169,7 +1181,7 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       };
       const current = { ...peer, id: 'me-1', full_name: 'Current Student', admission_number: '36200' };
 
-      const { container } = render(
+      const { container, unmount } = render(
         React.createElement(CallOverlay, {
           session: {
             callId: 'call-persist-1',
@@ -1195,6 +1207,10 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Expand call' }));
       const audioExpanded = container.querySelector('audio');
       expect(audioExpanded).toBe(audioBefore);
+
+      unmount();
+      channelSpy.mockRestore();
+      removeSpy.mockRestore();
     });
   });
 
@@ -1296,6 +1312,115 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       expect(parsed.searchParams.get('level')).toBe('ND 1');
     });
   });
+
+  describe('Slow-Network Auth Resilience & Full-Name Signup Without Admission Number', () => {
+    it('maps raw Failed to fetch and timeout errors into clear connectivity messages', () => {
+      expect(isNetworkConnectivityError(new TypeError('Failed to fetch'))).toBe(true);
+      expect(extractSupabaseErrorMessage(new TypeError('Failed to fetch'))).toMatch(
+        /unable to reach zacast servers/i
+      );
+
+      const abortErr = new Error('The user aborted a request.');
+      abortErr.name = 'AbortError';
+      expect(extractSupabaseErrorMessage(abortErr)).toMatch(/connection timed out/i);
+    });
+
+    it('retries transient network errors once on auth requests via resilientSupabaseFetch', async () => {
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ user: { id: 'u1' } }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+
+      const res = await resilientSupabaseFetch('https://oprqtnzmufyhibapolxr.supabase.co/auth/v1/signup', {
+        method: 'POST',
+        body: JSON.stringify({ email: 'student@gmail.com' }),
+      });
+
+      expect(res.ok).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      fetchSpy.mockRestore();
+    });
+
+    it('resolves direct Gmail/email login identifiers immediately without network waterfalls', async () => {
+      const res = await resolveLoginIdentity(' learnusee@gmail.com ');
+      expect(res).toEqual({ ok: true, email: 'learnusee@gmail.com' });
+    });
+
+    it('allows Full Name registration with blank Admission Number and formats network failures clearly', async () => {
+      saveDepartmentSelection({
+        departmentId: 'default-cs',
+        departmentName: 'Computer Science',
+        departmentCode: 'CS',
+        departmentLogoUrl: '/zacast-logo.png',
+        programmeLevel: 'ND 1',
+      });
+
+      const fromSpy = vi.spyOn(supabase, 'from').mockReturnValue({
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        order: vi.fn().mockResolvedValue({ data: [DEFAULT_CS_DEPARTMENT], error: null }),
+      } as never);
+
+      const signUpSpy = vi.spyOn(supabase.auth, 'signUp').mockResolvedValueOnce({
+        data: { user: { id: 'stu-nd1-1' } as never, session: { access_token: 'tok' } as never },
+        error: null,
+      });
+
+      const onSignedIn = vi.fn();
+      render(React.createElement(AuthScreen, { onSignedIn }));
+
+      await vi.waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Create Account' })).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Create Account' }));
+      expect(screen.getByText('Create ND 1 account')).toBeInTheDocument();
+      expect(
+        screen.getByText(/No Admission Number\? Leave this blank — your Full Name is enough\./i)
+      ).toBeInTheDocument();
+
+      fireEvent.change(
+        screen.getByPlaceholderText(/Enter your full name \(no admission no\. needed\)/i),
+        { target: { value: 'AHMAD SHAMSU' } }
+      );
+      fireEvent.change(screen.getByPlaceholderText('08012345678'), {
+        target: { value: '09160606060' },
+      });
+      fireEvent.change(screen.getByPlaceholderText('yourname@gmail.com'), {
+        target: { value: 'learnusee@gmail.com' },
+      });
+      fireEvent.change(screen.getByPlaceholderText('Create a strong password'), {
+        target: { value: 'Cs123456' },
+      });
+
+      const createButtons = screen.getAllByRole('button', { name: 'Create Account' });
+      fireEvent.click(createButtons[createButtons.length - 1]);
+
+      await vi.waitFor(() => {
+        expect(signUpSpy).toHaveBeenCalledTimes(1);
+        expect(onSignedIn).toHaveBeenCalledTimes(1);
+      });
+
+      expect(signUpSpy).toHaveBeenCalledWith({
+        email: 'learnusee@gmail.com',
+        password: 'Cs123456',
+        options: {
+          data: expect.objectContaining({
+            full_name: 'AHMAD SHAMSU',
+            phone_number: '09160606060',
+            programme_level: 'ND 1',
+            department: 'Computer Science',
+            contact_email: 'learnusee@gmail.com',
+          }),
+        },
+      });
+      signUpSpy.mockRestore();
+      fromSpy.mockRestore();
+    });
+  });
 });
-
-
