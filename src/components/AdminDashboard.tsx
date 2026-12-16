@@ -41,6 +41,7 @@ import {
   getRoleDisplayLabel,
   isEntityVisibleToUser,
   isProfileInUserScope,
+  isSameDepartment,
   normalizeStrictProgrammeLevel,
   resolveBrandLogoUrl,
   supabase,
@@ -84,7 +85,23 @@ interface AuditLogRow {
   actor_id: string | null;
   action: string;
   target_type: string;
+  target_id?: string | null;
   created_at: string;
+}
+
+interface ScopedGroupSummary {
+  id: string;
+  name: string;
+  department_id: string | null;
+  programme_level: string | null;
+  is_active: boolean;
+}
+
+interface ScopedDocSummary {
+  id: string;
+  title: string;
+  department_id: string | null;
+  programme_level: string | null;
 }
 
 type AdminSubTab = 'users' | 'departments' | 'lecturers' | 'roster' | 'apk' | 'tester';
@@ -145,6 +162,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   );
 
   const [users, setUsers] = useState<UserWithRoles[]>([]);
+  const [groupsList, setGroupsList] = useState<ScopedGroupSummary[]>([]);
+  const [docsList, setDocsList] = useState<ScopedDocSummary[]>([]);
   const [reports, setReports] = useState<ReportRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRow[]>([]);
   const [rosterRows, setRosterRows] = useState<StudentRosterRow[]>([]);
@@ -153,7 +172,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [requireApproval, setRequireApproval] = useState(false);
   const [search, setSearch] = useState('');
   const [rosterSearch, setRosterSearch] = useState('');
-  const [stats, setStats] = useState({ totalUsers: 0, pending: 0, groups: 0, docs: 0, openReports: 0 });
   const [confirmAction, setConfirmAction] = useState<{ label: string; run: () => Promise<void> } | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -233,8 +251,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const [
       { data: profileRows },
       { data: roleRows },
-      { count: activeGroupCount },
-      { count: docCount },
+      { data: groupRows },
+      { data: docRows },
       { data: reportRows },
       { data: settingRow },
       { data: logs },
@@ -245,11 +263,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     ] = await Promise.all([
       supabase.from('profiles').select('*').order('created_at', { ascending: false }),
       supabase.from('user_roles').select('*'),
-      supabase.from('groups').select('id', { count: 'exact', head: true }).eq('is_active', true),
-      supabase.from('documents').select('id', { count: 'exact', head: true }),
-      supabase.from('reports').select('*').order('created_at', { ascending: false }).limit(30),
+      supabase.from('groups').select('id, name, department_id, programme_level, is_active').eq('is_active', true),
+      supabase.from('documents').select('id, title, department_id, programme_level'),
+      supabase.from('reports').select('*').order('created_at', { ascending: false }).limit(50),
       supabase.from('app_settings').select('*').eq('setting_key', 'registration').maybeSingle(),
-      supabase.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(20),
+      supabase.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(50),
       supabase.from('student_roster').select('*').order('serial_number', { ascending: true }),
       supabase.from('app_releases').select('*').order('created_at', { ascending: false }),
       isSuperAdmin
@@ -272,6 +290,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         roles: roleMap.get(p.id) || ['user'],
       }));
 
+    const scopedGroupRows = ((groupRows || []) as ScopedGroupSummary[]).filter((g) =>
+      isSuperAdmin
+        ? true
+        : isEntityVisibleToUser(currentUser, globalRole, g, { allowNullDeptBroadcast: false })
+    );
+
+    const scopedDocRows = ((docRows || []) as ScopedDocSummary[]).filter((d) =>
+      isSuperAdmin
+        ? true
+        : isEntityVisibleToUser(currentUser, globalRole, d, { allowNullDeptBroadcast: false })
+    );
+
     const scopedReportRows = ((reportRows || []) as ReportRecord[]).filter((r) =>
       isSuperAdmin
         ? true
@@ -279,6 +309,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     );
 
     setUsers(combined);
+    setGroupsList(scopedGroupRows);
+    setDocsList(scopedDocRows);
     setReports(scopedReportRows);
     setAuditLogs((logs || []) as AuditLogRow[]);
     setRequireApproval(Boolean(settingRow?.setting_value?.require_admin_approval));
@@ -299,27 +331,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     } else {
       setDepartments([DEFAULT_CS_DEPARTMENT]);
     }
-
-    setStats({
-      totalUsers: combined.length,
-      pending: combined.filter((u) => u.account_status === 'pending').length,
-      groups: activeGroupCount ?? 0,
-      docs: docCount ?? 0,
-      openReports: scopedReportRows.filter((r) => r.report_status === 'open').length,
-    });
   }, [currentUser, globalRole, isSuperAdmin]);
 
   useEffect(() => {
     void loadAdminData();
   }, [loadAdminData]);
 
-  // Sync lecturer create form defaults to current workspace selection
+  // Sync lecturer create form defaults & filter to current workspace selection
   useEffect(() => {
     if (workspaceDeptId !== 'all') {
       setNewLecDeptId(workspaceDeptId);
     }
     if (workspaceLevel === 'ND 1' || workspaceLevel === 'ND 2') {
       setNewLecLevel(workspaceLevel);
+      setLecturerLevelFilter(workspaceLevel);
+    } else {
+      setLecturerLevelFilter('All');
     }
   }, [workspaceDeptId, workspaceLevel]);
 
@@ -334,27 +361,84 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return deptById.get(workspaceDeptId) || departments[0] || DEFAULT_CS_DEPARTMENT;
   }, [deptById, departments, workspaceDeptId]);
 
+  const matchesWorkspaceDept = useCallback(
+    (entityDeptId?: string | null, entityDeptName?: string | null): boolean => {
+      if (workspaceDeptId === 'all' || !activeWorkspaceDept) return true;
+      const fallbackDeptName = entityDeptName || (entityDeptId ? undefined : 'Computer Science');
+      return isSameDepartment(
+        activeWorkspaceDept.id,
+        activeWorkspaceDept.name,
+        entityDeptId,
+        fallbackDeptName
+      );
+    },
+    [activeWorkspaceDept, workspaceDeptId]
+  );
+
+  const matchesWorkspaceLevel = useCallback(
+    (entityLevel?: string | null): boolean => {
+      if (workspaceLevel === 'All') return true;
+      return normalizeStrictProgrammeLevel(entityLevel) === workspaceLevel;
+    },
+    [workspaceLevel]
+  );
+
   const scopedUsers = useMemo(() => {
     return users.filter((u) => {
       if (!isSuperAdmin && !isProfileInUserScope(currentUser, u, globalRole)) {
         return false;
       }
-      if (workspaceDeptId !== 'all') {
-        const userDeptId = u.department_id;
-        if (userDeptId && userDeptId !== workspaceDeptId) return false;
-        if (!userDeptId && activeWorkspaceDept) {
-          const userDeptName = (u.department || 'Computer Science').toLowerCase();
-          if (userDeptName !== activeWorkspaceDept.name.toLowerCase()) return false;
-        }
-      }
-      if (workspaceLevel !== 'All') {
-        if (normalizeStrictProgrammeLevel(u.programme_level) !== workspaceLevel) {
-          return false;
-        }
-      }
-      return true;
+      return (
+        matchesWorkspaceDept(u.department_id, u.department) &&
+        matchesWorkspaceLevel(u.programme_level)
+      );
     });
-  }, [activeWorkspaceDept, currentUser, globalRole, isSuperAdmin, users, workspaceDeptId, workspaceLevel]);
+  }, [
+    currentUser,
+    globalRole,
+    isSuperAdmin,
+    matchesWorkspaceDept,
+    matchesWorkspaceLevel,
+    users,
+  ]);
+
+  const scopedGroups = useMemo(() => {
+    return groupsList.filter(
+      (g) => matchesWorkspaceDept(g.department_id) && matchesWorkspaceLevel(g.programme_level)
+    );
+  }, [groupsList, matchesWorkspaceDept, matchesWorkspaceLevel]);
+
+  const scopedDocs = useMemo(() => {
+    return docsList.filter(
+      (d) => matchesWorkspaceDept(d.department_id) && matchesWorkspaceLevel(d.programme_level)
+    );
+  }, [docsList, matchesWorkspaceDept, matchesWorkspaceLevel]);
+
+  const scopedReports = useMemo(() => {
+    return reports.filter(
+      (r) => matchesWorkspaceDept(r.department_id) && matchesWorkspaceLevel(r.programme_level)
+    );
+  }, [matchesWorkspaceDept, matchesWorkspaceLevel, reports]);
+
+  const scopedAuditLogs = useMemo(() => {
+    if (workspaceDeptId === 'all' && workspaceLevel === 'All') {
+      return auditLogs;
+    }
+    const allUserMap = new Map(users.map((u) => [u.id, u]));
+    const scopedUserIdSet = new Set(scopedUsers.map((u) => u.id));
+    return auditLogs.filter((log) => {
+      if (log.target_id && scopedUserIdSet.has(log.target_id)) {
+        return true;
+      }
+      if (log.target_type === 'department' && log.target_id && log.target_id === workspaceDeptId) {
+        return true;
+      }
+      if (log.target_id && allUserMap.has(log.target_id) && !scopedUserIdSet.has(log.target_id)) {
+        return false;
+      }
+      return Boolean(log.actor_id && scopedUserIdSet.has(log.actor_id));
+    });
+  }, [auditLogs, scopedUsers, users, workspaceDeptId, workspaceLevel]);
 
   const showCsNd2RosterTab = useMemo(() => {
     const deptOk = workspaceDeptId === 'all' || activeWorkspaceDept?.name === 'Computer Science';
@@ -370,19 +454,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const scopedLecturerInvites = useMemo(() => {
     return lecturerInvites.filter((inv) => {
-      if (workspaceDeptId !== 'all' && inv.department_id && inv.department_id !== workspaceDeptId) {
+      if (!matchesWorkspaceDept(inv.department_id)) {
+        return false;
+      }
+      if (!matchesWorkspaceLevel(inv.programme_level)) {
         return false;
       }
       const invLvl = normalizeStrictProgrammeLevel(inv.programme_level);
-      if (workspaceLevel !== 'All' && invLvl !== workspaceLevel) {
-        return false;
-      }
       if (lecturerLevelFilter !== 'All' && invLvl !== lecturerLevelFilter) {
         return false;
       }
       return true;
     });
-  }, [lecturerInvites, lecturerLevelFilter, workspaceDeptId, workspaceLevel]);
+  }, [lecturerInvites, lecturerLevelFilter, matchesWorkspaceDept, matchesWorkspaceLevel]);
 
   const setAccountStatus = async (userId: string, status: AccountStatus) => {
     setErrorMsg(null);
@@ -1208,71 +1292,129 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </label>
         </div>
 
-        {/* Workspace Scope Bar (Super Admin picks which Department & ND they work on; ND Admins see their scoped space) */}
-        <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-emerald-200/80 dark:border-[#222D34] p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-[#E7F8ED] dark:bg-[#133827] flex items-center justify-center shrink-0 overflow-hidden p-1">
-              <img
-                src={resolveBrandLogoUrl(activeWorkspaceDept?.logo_url)}
-                alt={activeWorkspaceDept?.name || 'All Departments'}
-                onError={(e) => {
-                  if (e.currentTarget.dataset.fallbackApplied === '1') return;
-                  e.currentTarget.dataset.fallbackApplied = '1';
-                  e.currentTarget.src = getDefaultZacastLogoUrl();
-                }}
-                className="w-full h-full object-contain"
-              />
+        {/* Workspace Scope Bar (Super Admin taps any Department & ND to view only its data; ND Admins stay locked to their scope) */}
+        <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-emerald-200/80 dark:border-[#222D34] p-3.5 sm:p-4 space-y-3 shadow-2xs">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-[#E7F8ED] dark:bg-[#133827] flex items-center justify-center shrink-0 overflow-hidden p-1">
+                <img
+                  src={resolveBrandLogoUrl(activeWorkspaceDept?.logo_url)}
+                  alt={activeWorkspaceDept?.name || 'All Departments'}
+                  onError={(e) => {
+                    if (e.currentTarget.dataset.fallbackApplied === '1') return;
+                    e.currentTarget.dataset.fallbackApplied = '1';
+                    e.currentTarget.src = getDefaultZacastLogoUrl();
+                  }}
+                  className="w-full h-full object-contain"
+                />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#00843D] dark:text-[#00A884]">
+                  Active Workspace Scope
+                </p>
+                <p className="text-xs sm:text-sm font-bold text-[#0B2348] dark:text-white truncate">
+                  {workspaceDeptId === 'all' ? 'All Departments' : activeWorkspaceDept?.name || 'Computer Science'} ·{' '}
+                  {workspaceLevel === 'All' ? 'ND 1 & ND 2' : workspaceLevel}
+                </p>
+              </div>
             </div>
-            <div className="min-w-0">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-[#00843D] dark:text-[#00A884]">
-                Active Workspace Scope
-              </p>
-              <p className="text-xs sm:text-sm font-bold text-[#0B2348] dark:text-white truncate">
-                {workspaceDeptId === 'all' ? 'All Departments' : activeWorkspaceDept?.name || 'Computer Science'} ·{' '}
-                {workspaceLevel === 'All' ? 'ND 1 & ND 2' : workspaceLevel}
-              </p>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {isSuperAdmin ? (
+                <>
+                  <select
+                    aria-label="Filter workspace department"
+                    value={workspaceDeptId}
+                    onChange={(e) => setWorkspaceDeptId(e.target.value)}
+                    className="min-h-[38px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] border border-slate-200 dark:border-[#2A3942] text-xs font-semibold text-slate-900 dark:text-[#E9EDEF]"
+                  >
+                    <option value="all">All Departments</option>
+                    {departments.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name} ({d.code})
+                      </option>
+                    ))}
+                  </select>
+                  <div className="inline-flex rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] p-1 border border-slate-200 dark:border-[#2A3942]" role="group" aria-label="Filter workspace ND level">
+                    {(['All', 'ND 1', 'ND 2'] as const).map((lvl) => (
+                      <button
+                        key={lvl}
+                        type="button"
+                        onClick={() => setWorkspaceLevel(lvl)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
+                          workspaceLevel === lvl
+                            ? 'bg-[#00843D] text-white'
+                            : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        {lvl}
+                      </button>
+                    ))}
+                  </div>
+                  {(workspaceDeptId !== 'all' || workspaceLevel !== 'All') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWorkspaceDeptId('all');
+                        setWorkspaceLevel('All');
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-[#2A3942] text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#202C33] cursor-pointer"
+                    >
+                      Show All
+                    </button>
+                  )}
+                </>
+              ) : (
+                <span className="px-3 py-1.5 rounded-xl bg-[#E7F8ED] dark:bg-[#005C4B] text-[#006B2E] dark:text-white text-xs font-bold">
+                  Locked to {currentUser.department || 'Computer Science'} · {currentUser.programme_level || 'ND 2'}
+                </span>
+              )}
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {isSuperAdmin ? (
-              <>
-                <select
-                  aria-label="Filter workspace department"
-                  value={workspaceDeptId}
-                  onChange={(e) => setWorkspaceDeptId(e.target.value)}
-                  className="min-h-[38px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] border border-slate-200 dark:border-[#2A3942] text-xs font-semibold text-slate-900 dark:text-[#E9EDEF]"
-                >
-                  <option value="all">All Departments</option>
-                  {departments.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.name} ({d.code})
-                    </option>
-                  ))}
-                </select>
-                <div className="inline-flex rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] p-1 border border-slate-200 dark:border-[#2A3942]">
-                  {(['All', 'ND 1', 'ND 2'] as const).map((lvl) => (
-                    <button
-                      key={lvl}
-                      type="button"
-                      onClick={() => setWorkspaceLevel(lvl)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
-                        workspaceLevel === lvl
-                          ? 'bg-[#00843D] text-white'
-                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
-                      }`}
-                    >
-                      {lvl}
-                    </button>
-                  ))}
-                </div>
-              </>
-            ) : (
-              <span className="px-3 py-1.5 rounded-xl bg-[#E7F8ED] dark:bg-[#005C4B] text-[#006B2E] dark:text-white text-xs font-bold">
-                Locked to {currentUser.department || 'Computer Science'} · {currentUser.programme_level || 'ND 2'}
-              </span>
-            )}
-          </div>
+          {isSuperAdmin && departments.length > 0 && (
+            <div className="pt-2 border-t border-slate-100 dark:border-[#222D34] flex flex-wrap items-center gap-1.5" role="group" aria-label="Quick tap departments">
+              <button
+                type="button"
+                onClick={() => setWorkspaceDeptId('all')}
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  workspaceDeptId === 'all'
+                    ? 'bg-[#00843D] text-white shadow-2xs'
+                    : 'bg-[#F4F6F8] dark:bg-[#202C33] text-slate-700 dark:text-slate-200 hover:bg-emerald-50 dark:hover:bg-[#2A3942]'
+                }`}
+              >
+                <Building2 className="w-3.5 h-3.5" />
+                <span>All Departments</span>
+              </button>
+              {departments.map((dept) => {
+                const selected = workspaceDeptId === dept.id;
+                return (
+                  <button
+                    key={dept.id}
+                    type="button"
+                    onClick={() => setWorkspaceDeptId(dept.id)}
+                    className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      selected
+                        ? 'bg-[#00843D] text-white shadow-2xs'
+                        : 'bg-[#F4F6F8] dark:bg-[#202C33] text-slate-700 dark:text-slate-200 hover:bg-emerald-50 dark:hover:bg-[#2A3942]'
+                    }`}
+                  >
+                    <img
+                      src={resolveBrandLogoUrl(dept.logo_url)}
+                      alt=""
+                      onError={(e) => {
+                        if (e.currentTarget.dataset.fallbackApplied === '1') return;
+                        e.currentTarget.dataset.fallbackApplied = '1';
+                        e.currentTarget.src = getDefaultZacastLogoUrl();
+                      }}
+                      className="w-4 h-4 rounded object-contain bg-white p-0.5 shrink-0"
+                    />
+                    <span>{dept.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Admin Sub-tabs */}
@@ -1316,11 +1458,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* TAB 1: MEMBERS, ROLES & REPORTS */}
         {subTab === 'users' && (
           <>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
               <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4">
                 <p className="text-xs text-slate-500">Scoped Members</p>
                 <p className="text-2xl font-bold text-[#0B2348] dark:text-white mt-1 tabular-nums">{scopedUsers.length}</p>
-                <p className="text-[10px] text-slate-400 mt-0.5">Total college: {stats.totalUsers}</p>
+                <p className="text-[10px] text-slate-400 mt-0.5 truncate">
+                  {activeWorkspaceDept ? activeWorkspaceDept.code : 'All Depts'} · {workspaceLevel}
+                </p>
               </div>
               <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4">
                 <p className="text-xs text-slate-500">Pending Approvals</p>
@@ -1330,11 +1474,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
               <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4">
                 <p className="text-xs text-slate-500">Active Groups</p>
-                <p className="text-2xl font-bold text-[#087A45] mt-1 tabular-nums">{stats.groups}</p>
+                <p className="text-2xl font-bold text-[#087A45] mt-1 tabular-nums">{scopedGroups.length}</p>
               </div>
               <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4">
+                <p className="text-xs text-slate-500">Documents</p>
+                <p className="text-2xl font-bold text-[#0B2348] dark:text-white mt-1 tabular-nums">{scopedDocs.length}</p>
+              </div>
+              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 col-span-2 sm:col-span-1">
                 <p className="text-xs text-slate-500">Open Reports</p>
-                <p className="text-2xl font-bold text-red-600 mt-1 tabular-nums">{stats.openReports}</p>
+                <p className="text-2xl font-bold text-red-600 mt-1 tabular-nums">
+                  {scopedReports.filter((r) => r.report_status === 'open').length}
+                </p>
               </div>
             </div>
 
@@ -1454,13 +1604,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
               <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
                 <h3 className="text-sm font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
-                  <ShieldAlert className="w-4 h-4 text-red-600" /> Moderation Reports
+                  <ShieldAlert className="w-4 h-4 text-red-600" /> Moderation Reports ({scopedReports.length})
                 </h3>
-                {reports.length === 0 ? (
-                  <p className="text-xs text-slate-500">No reports submitted.</p>
+                {scopedReports.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    No moderation reports for the selected Department / ND filter.
+                  </p>
                 ) : (
                   <div className="space-y-2.5 max-h-64 overflow-y-auto">
-                    {reports.map((r) => (
+                    {scopedReports.map((r) => (
                       <div key={r.id} className="p-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-xs space-y-1.5">
                         <div className="flex justify-between">
                           <span className="font-bold">{r.reason}</span>
@@ -1492,13 +1644,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 space-y-3">
                 <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> Admin Audit Trail
+                  <CheckCircle2 className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> Admin Audit Trail ({scopedAuditLogs.length})
                 </h3>
-                {auditLogs.length === 0 ? (
-                  <p className="text-xs text-slate-500">No administrative actions logged yet.</p>
+                {scopedAuditLogs.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    No administrative actions logged for the selected Department / ND filter.
+                  </p>
                 ) : (
                   <div className="space-y-2 max-h-64 overflow-y-auto text-xs">
-                    {auditLogs.map((l) => (
+                    {scopedAuditLogs.map((l) => (
                       <div key={l.id} className="flex justify-between gap-2 py-1.5 border-b border-slate-100 dark:border-[#222D34]">
                         <span className="font-mono text-[#0B2348] dark:text-[#E9EDEF]">{l.action}</span>
                         <span className="text-slate-500 dark:text-[#8696A0]">{new Date(l.created_at).toLocaleDateString()}</span>
@@ -1618,16 +1772,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </h3>
               <div className="space-y-3 max-h-[500px] overflow-y-auto">
                 {departments.map((dept) => {
-                  const deptUsers = users.filter(
-                    (u) => u.department_id === dept.id || u.department === dept.name
+                  const deptUsers = users.filter((u) =>
+                    isSameDepartment(dept.id, dept.name, u.department_id, u.department || 'Computer Science')
                   );
                   const nd1Count = deptUsers.filter((u) => u.programme_level === 'ND 1').length;
                   const nd2Count = deptUsers.filter((u) => (u.programme_level || 'ND 2') === 'ND 2').length;
+                  const isDeptSelected = workspaceDeptId === dept.id;
 
                   return (
                     <div
                       key={dept.id}
-                      className="rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] border border-slate-200/70 dark:border-[#2A3942] p-3.5 space-y-2.5"
+                      onClick={() => {
+                        setWorkspaceDeptId(dept.id);
+                        setSubTab('users');
+                      }}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setWorkspaceDeptId(dept.id);
+                          setSubTab('users');
+                        }
+                      }}
+                      className={`rounded-xl border p-3.5 space-y-2.5 cursor-pointer transition-colors ${
+                        isDeptSelected
+                          ? 'bg-[#E7F8ED]/80 dark:bg-[#133827] border-[#00843D] dark:border-[#00A884]'
+                          : 'bg-[#F4F6F8] dark:bg-[#202C33] border-slate-200/70 dark:border-[#2A3942] hover:border-[#00843D]/60'
+                      }`}
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-3 min-w-0">
@@ -1644,16 +1816,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             />
                           </div>
                           <div className="min-w-0">
-                            <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] truncate">
-                              {dept.name} <span className="text-xs font-mono text-[#00843D]">({dept.code})</span>
-                            </p>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] truncate">
+                                {dept.name} <span className="text-xs font-mono text-[#00843D]">({dept.code})</span>
+                              </p>
+                              {isDeptSelected && (
+                                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#00843D] text-white">
+                                  Active
+                                </span>
+                              )}
+                            </div>
                             <p className="text-[11px] text-slate-500 dark:text-[#8696A0]">
                               ND 1: {nd1Count} member(s) · ND 2: {nd2Count} member(s)
                             </p>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div
+                          className="flex items-center gap-1 shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
                           <button
                             type="button"
                             onClick={() => {
@@ -1686,7 +1868,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap gap-2">
+                      <div className="flex flex-wrap gap-2" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setWorkspaceDeptId(dept.id);
+                            setWorkspaceLevel('All');
+                            setSubTab('users');
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#2A3942] text-[#0B2348] dark:text-white text-[11px] font-bold cursor-pointer"
+                        >
+                          View All ({deptUsers.length})
+                        </button>
                         <button
                           type="button"
                           onClick={() => {
@@ -1874,7 +2067,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <button
                       key={lvl}
                       type="button"
-                      onClick={() => setLecturerLevelFilter(lvl)}
+                      onClick={() => {
+                        setLecturerLevelFilter(lvl);
+                        setWorkspaceLevel(lvl);
+                      }}
                       className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
                         lecturerLevelFilter === lvl
                           ? 'bg-[#00843D] text-white'

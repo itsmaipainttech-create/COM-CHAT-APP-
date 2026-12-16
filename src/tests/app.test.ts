@@ -160,6 +160,7 @@ import {
 } from '../lib/plusFeatures';
 import { ChatsPanel } from '../components/ChatsPanel';
 import { ChatRoom } from '../components/ChatRoom';
+import { AdminDashboard } from '../components/AdminDashboard';
 import { OFFLINE_INDICATOR_DELAY_MS, useOnlineStatus } from '../hooks/useOnlineStatus';
 import { StudentToolsModal } from '../components/StudentToolsModal';
 import { StudentIdCardModal } from '../components/StudentIdCardModal';
@@ -2072,6 +2073,254 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  describe('Super Admin Dashboard Strict Department & ND Filtering', () => {
+    it('shows ONLY the tapped Department and tapped ND data across members, pending approvals, groups, docs, reports, audit trail, and lecturers', async () => {
+      const superAdminProfile: Profile = {
+        id: 'super-admin-1',
+        full_name: 'USMAN ABUBAKAR MAIFENTI',
+        admission_number: '36201',
+        serial_number: 41,
+        phone_number: '09133584293',
+        about: 'Super Admin',
+        avatar_url: null,
+        department: 'Computer Science',
+        department_id: 'dept-cs',
+        programme_level: 'ND 2',
+        account_status: 'active',
+        is_verified: true,
+        is_online: true,
+        last_seen_at: null,
+        created_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-01T00:00:00.000Z',
+      };
+
+      const mockProfiles: Profile[] = [
+        {
+          ...superAdminProfile,
+          id: 'stu-cs-nd2',
+          full_name: 'CS ND2 STUDENT',
+          admission_number: '36202',
+          department: 'Computer Science',
+          department_id: 'dept-cs',
+          programme_level: 'ND 2',
+          account_status: 'active',
+        },
+        {
+          ...superAdminProfile,
+          id: 'stu-cs-nd1',
+          full_name: 'CS ND1 STUDENT',
+          admission_number: '37101',
+          department: 'Computer Science',
+          department_id: 'dept-cs',
+          programme_level: 'ND 1',
+          account_status: 'pending',
+        },
+        {
+          ...superAdminProfile,
+          id: 'stu-slt-nd2',
+          full_name: 'SLT ND2 STUDENT',
+          admission_number: '41002',
+          department: 'Science Laboratory Technology',
+          department_id: 'dept-slt',
+          programme_level: 'ND 2',
+          account_status: 'pending',
+        },
+        {
+          ...superAdminProfile,
+          id: 'stu-slt-nd1',
+          full_name: 'SLT ND1 STUDENT',
+          admission_number: '41101',
+          department: 'Science Laboratory Technology',
+          department_id: 'dept-slt',
+          programme_level: 'ND 1',
+          account_status: 'active',
+        },
+      ];
+
+      const mockDepartments = [
+        { id: 'dept-cs', name: 'Computer Science', code: 'CS', logo_url: '/zacast-logo.png', is_active: true },
+        { id: 'dept-slt', name: 'Science Laboratory Technology', code: 'SLT', logo_url: '/zacast-logo.png', is_active: true },
+      ];
+
+      const mockGroups = [
+        { id: 'g1', name: 'CS ND2 Group', department_id: 'dept-cs', programme_level: 'ND 2', is_active: true },
+        { id: 'g2', name: 'CS ND1 Group', department_id: 'dept-cs', programme_level: 'ND 1', is_active: true },
+        { id: 'g3', name: 'SLT ND1 Group', department_id: 'dept-slt', programme_level: 'ND 1', is_active: true },
+      ];
+
+      const mockDocs = [
+        { id: 'd1', title: 'CS ND2 Handout', department_id: 'dept-cs', programme_level: 'ND 2' },
+        { id: 'd2', title: 'SLT ND1 Lab Manual', department_id: 'dept-slt', programme_level: 'ND 1' },
+      ];
+
+      const mockReports = [
+        {
+          id: 'rep-cs-nd2',
+          reporter_id: 'stu-cs-nd2',
+          reported_user_id: null,
+          message_id: null,
+          group_id: null,
+          department_id: 'dept-cs',
+          programme_level: 'ND 2',
+          reason: 'CS ND2 Spam Report',
+          details: '',
+          report_status: 'open',
+          reviewed_by: null,
+          reviewed_at: null,
+          created_at: '2026-12-15T10:00:00.000Z',
+        },
+        {
+          id: 'rep-slt-nd1',
+          reporter_id: 'stu-slt-nd1',
+          reported_user_id: null,
+          message_id: null,
+          group_id: null,
+          department_id: 'dept-slt',
+          programme_level: 'ND 1',
+          reason: 'SLT ND1 Lab Report',
+          details: '',
+          report_status: 'open',
+          reviewed_by: null,
+          reviewed_at: null,
+          created_at: '2026-12-15T11:00:00.000Z',
+        },
+      ];
+
+      const mockAuditLogs = [
+        {
+          id: 'log-cs-nd1',
+          actor_id: superAdminProfile.id,
+          action: 'approved_cs_nd1_student',
+          target_type: 'profile',
+          target_id: 'stu-cs-nd1',
+          created_at: '2026-12-15T09:00:00.000Z',
+        },
+        {
+          id: 'log-slt-nd1',
+          actor_id: superAdminProfile.id,
+          action: 'approved_slt_nd1_student',
+          target_type: 'profile',
+          target_id: 'stu-slt-nd1',
+          created_at: '2026-12-15T10:00:00.000Z',
+        },
+      ];
+
+      const mockLecturers = [
+        {
+          id: 'lec-cs-nd2',
+          full_name: 'Mal. CS ND2 Lecturer',
+          staff_code: 'ZAC-CS-200',
+          email: null,
+          courses_taught: ['COM 221'],
+          department_id: 'dept-cs',
+          programme_level: 'ND 2',
+          claimed_by: null,
+          created_by: superAdminProfile.id,
+          is_active: true,
+          created_at: '2026-12-15T08:00:00.000Z',
+        },
+        {
+          id: 'lec-slt-nd1',
+          full_name: 'Mal. SLT ND1 Lecturer',
+          staff_code: 'ZAC-SLT-100',
+          email: null,
+          courses_taught: ['SLT 111'],
+          department_id: 'dept-slt',
+          programme_level: 'ND 1',
+          claimed_by: null,
+          created_by: superAdminProfile.id,
+          is_active: true,
+          created_at: '2026-12-15T08:00:00.000Z',
+        },
+      ];
+
+      const makeChain = (rows: unknown[]) => {
+        const res = { data: rows, error: null };
+        const chain: Record<string, unknown> = {
+          select: () => chain,
+          eq: () => chain,
+          order: () => chain,
+          limit: () => chain,
+          maybeSingle: () => Promise.resolve({ data: rows[0] ?? null, error: null }),
+          then: (resolve: (v: unknown) => unknown) => Promise.resolve(res).then(resolve),
+        };
+        return chain;
+      };
+
+      const fromSpy = vi.spyOn(supabase, 'from').mockImplementation((table: string) => {
+        if (table === 'profiles') return makeChain(mockProfiles) as never;
+        if (table === 'user_roles') return makeChain([]) as never;
+        if (table === 'groups') return makeChain(mockGroups) as never;
+        if (table === 'documents') return makeChain(mockDocs) as never;
+        if (table === 'reports') return makeChain(mockReports) as never;
+        if (table === 'app_settings') return makeChain([]) as never;
+        if (table === 'audit_logs') return makeChain(mockAuditLogs) as never;
+        if (table === 'student_roster') return makeChain([]) as never;
+        if (table === 'app_releases') return makeChain([]) as never;
+        if (table === 'lecturer_invites') return makeChain(mockLecturers) as never;
+        if (table === 'departments') return makeChain(mockDepartments) as never;
+        return makeChain([]) as never;
+      });
+
+      const { unmount } = render(
+        React.createElement(AdminDashboard, {
+          currentUser: superAdminProfile,
+          globalRole: 'super_admin',
+          onRefreshProfiles: vi.fn(),
+        })
+      );
+
+      // Initially ("All Departments" + "All" NDs) all 4 students, both reports, and both audit logs appear
+      expect(await screen.findByText('CS ND2 STUDENT')).toBeInTheDocument();
+      expect(screen.getByText('CS ND1 STUDENT')).toBeInTheDocument();
+      expect(screen.getByText('SLT ND2 STUDENT')).toBeInTheDocument();
+      expect(screen.getByText('SLT ND1 STUDENT')).toBeInTheDocument();
+      expect(screen.getByText('CS ND2 Spam Report')).toBeInTheDocument();
+      expect(screen.getByText('SLT ND1 Lab Report')).toBeInTheDocument();
+
+      // Tap "Science Laboratory Technology" quick-tap department button
+      const quickDepts = screen.getByRole('group', { name: 'Quick tap departments' });
+      fireEvent.click(within(quickDepts).getByRole('button', { name: /Science Laboratory Technology/i }));
+
+      // Only SLT data stays visible (CS students, CS reports, and CS ND 2 Roster tab all disappear)
+      expect(screen.queryByText('CS ND2 STUDENT')).not.toBeInTheDocument();
+      expect(screen.queryByText('CS ND1 STUDENT')).not.toBeInTheDocument();
+      expect(screen.queryByText('CS ND2 Spam Report')).not.toBeInTheDocument();
+      expect(screen.queryByText(/CS ND 2 Roster/i)).not.toBeInTheDocument();
+      expect(screen.getByText('SLT ND2 STUDENT')).toBeInTheDocument();
+      expect(screen.getByText('SLT ND1 STUDENT')).toBeInTheDocument();
+      expect(screen.getByText('SLT ND1 Lab Report')).toBeInTheDocument();
+      expect(screen.queryByText('approved_cs_nd1_student')).not.toBeInTheDocument();
+      expect(screen.getByText('approved_slt_nd1_student')).toBeInTheDocument();
+
+      // Now tap "ND 1" level button -> ONLY SLT ND 1 data remains (SLT ND 2 disappears)
+      const ndGroup = screen.getByRole('group', { name: 'Filter workspace ND level' });
+      fireEvent.click(within(ndGroup).getByRole('button', { name: 'ND 1' }));
+
+      expect(screen.queryByText('SLT ND2 STUDENT')).not.toBeInTheDocument();
+      expect(screen.getByText('SLT ND1 STUDENT')).toBeInTheDocument();
+      expect(screen.getByText('SLT ND1 Lab Report')).toBeInTheDocument();
+      expect(screen.getByText('Lecturers (1)')).toBeInTheDocument();
+
+      // Switch to Lecturers tab -> only SLT ND 1 Lecturer shows
+      fireEvent.click(screen.getByRole('button', { name: /Lecturers \(1\)/i }));
+      expect(screen.getByText('Mal. SLT ND1 Lecturer')).toBeInTheDocument();
+      expect(screen.queryByText('Mal. CS ND2 Lecturer')).not.toBeInTheDocument();
+
+      // Tap "ND 2" level -> SLT ND 1 Lecturer disappears (0 SLT ND 2 lecturers)
+      fireEvent.click(within(ndGroup).getByRole('button', { name: 'ND 2' }));
+      expect(screen.queryByText('Mal. SLT ND1 Lecturer')).not.toBeInTheDocument();
+
+      // Tap "Computer Science" -> immediately shows CS ND 2 Lecturer & CS ND 2 Roster tab
+      fireEvent.click(within(quickDepts).getByRole('button', { name: /Computer Science/i }));
+      expect(screen.getByText('Mal. CS ND2 Lecturer')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /CS ND 2 Roster/i })).toBeInTheDocument();
+
+      unmount();
+      fromSpy.mockRestore();
     });
   });
 });
