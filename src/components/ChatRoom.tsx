@@ -7,6 +7,8 @@ import {
   Camera,
   Check,
   CheckCheck,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Code,
   Copy,
@@ -106,7 +108,6 @@ import {
   encodeSilentBody,
   getDueScheduledMessages,
   isChatLocked,
-  isSpeechSupported,
   loadQuickReplies,
   loadScheduledMessages,
   loadStarredMessages,
@@ -115,12 +116,19 @@ import {
   removeChatLock,
   removeScheduledMessage,
   saveCustomQuickReply,
-  speakMessageText,
-  stopSpeakingMessage,
   toggleStarMessage,
   type QuickReplyTemplate,
   type ScheduledMessageItem,
 } from '../lib/plusFeatures';
+import {
+  AI_VOICE_PRESETS,
+  buildChatNarrationSegments,
+  loadSavedAIVoice,
+  playZacastSpeech,
+  saveAIVoice,
+  stopZacastSpeech,
+  type AIVoicePreset,
+} from '../lib/aiVoiceClient';
 import type {
   AppRole,
   ConversationSummary,
@@ -238,7 +246,16 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [chatLockModalOpen, setChatLockModalOpen] = useState(false);
   const [chatLockPinInput, setChatLockPinInput] = useState('');
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [selectedAiVoice, setSelectedAiVoice] = useState<AIVoicePreset>(() =>
+    loadSavedAIVoice(currentUser.id)
+  );
+  const [chatReaderActive, setChatReaderActive] = useState(false);
+  const [chatReaderIndex, setChatReaderIndex] = useState(0);
+  const [chatReaderTotal, setChatReaderTotal] = useState(0);
+  const [chatReaderSender, setChatReaderSender] = useState('');
+  const [voicePickerOpen, setVoicePickerOpen] = useState(false);
 
+  const readerSessionRef = useRef(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -257,6 +274,72 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const chatTitle = isGroup
     ? conversation.group?.name || conversation.title || 'Group Chat'
     : conversation.other_user?.full_name || 'Student';
+
+  const stopAllAiReading = useCallback(() => {
+    readerSessionRef.current += 1;
+    stopZacastSpeech();
+    setChatReaderActive(false);
+    setSpeakingMsgId(null);
+  }, []);
+
+  const startChatReader = useCallback(
+    async (startIdx = 0, overrideVoice?: AIVoicePreset) => {
+      const voiceToUse = overrideVoice ?? selectedAiVoice;
+      const segments = buildChatNarrationSegments(messages, currentUser.id, chatTitle);
+      if (segments.length === 0) {
+        setErrorMsg('No readable messages in this chat yet.');
+        return;
+      }
+      const clampedStart = Math.max(0, Math.min(startIdx, segments.length - 1));
+      readerSessionRef.current += 1;
+      const sessionId = readerSessionRef.current;
+
+      setErrorMsg(null);
+      setVoicePickerOpen(true);
+      setChatReaderActive(true);
+      setChatReaderTotal(segments.length);
+
+      try {
+        for (let idx = clampedStart; idx < segments.length; idx++) {
+          if (readerSessionRef.current !== sessionId) return;
+          const seg = segments[idx];
+          setChatReaderIndex(idx);
+          setChatReaderSender(seg.senderLabel);
+          setSpeakingMsgId(seg.messageId);
+          await playZacastSpeech(seg.spokenText, voiceToUse);
+        }
+      } catch {
+        // Gracefully finish if audio playback fails or is interrupted
+      } finally {
+        if (readerSessionRef.current === sessionId) {
+          setChatReaderActive(false);
+          setSpeakingMsgId(null);
+        }
+      }
+    },
+    [chatTitle, currentUser.id, messages, selectedAiVoice]
+  );
+
+  const handleSelectAiVoice = useCallback(
+    (voice: AIVoicePreset) => {
+      setSelectedAiVoice(voice);
+      saveAIVoice(currentUser.id, voice);
+      if (chatReaderActive) {
+        void startChatReader(chatReaderIndex, voice);
+      }
+    },
+    [chatReaderActive, chatReaderIndex, currentUser.id, startChatReader]
+  );
+
+  useEffect(() => {
+    setSelectedAiVoice(loadSavedAIVoice(currentUser.id));
+  }, [currentUser.id]);
+
+  useEffect(() => {
+    return () => {
+      stopAllAiReading();
+    };
+  }, [conversation.id, stopAllAiReading]);
 
   const isGroupAdmin = useMemo(
     () =>
@@ -308,7 +391,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     const t = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => {
       clearInterval(t);
-      stopSpeakingMessage();
+      stopZacastSpeech();
     };
   }, []);
 
@@ -1969,26 +2052,31 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
             {singleSelectedMsg &&
               singleSelectedMsg.body &&
-              !singleSelectedMsg.is_deleted_for_everyone &&
-              isSpeechSupported() && (
+              !singleSelectedMsg.is_deleted_for_everyone && (
                 <button
                   type="button"
                   onClick={() => {
                     if (speakingMsgId === singleSelectedMsg.id) {
-                      stopSpeakingMessage();
-                      setSpeakingMsgId(null);
+                      stopAllAiReading();
                     } else {
                       const clean = formatMessagePreview(
                         parseSilentBody(singleSelectedMsg.body).displayBody,
                         singleSelectedMsg.message_type
                       );
+                      readerSessionRef.current += 1;
+                      const sid = readerSessionRef.current;
+                      setChatReaderActive(false);
                       setSpeakingMsgId(singleSelectedMsg.id);
-                      speakMessageText(clean, () => setSpeakingMsgId(null));
+                      void playZacastSpeech(clean, selectedAiVoice).finally(() => {
+                        if (readerSessionRef.current === sid) {
+                          setSpeakingMsgId(null);
+                        }
+                      });
                     }
                     clearSelection();
                   }}
                   aria-label="Listen aloud"
-                  title="Listen aloud"
+                  title={`Listen aloud (${selectedAiVoice})`}
                   className="p-2 rounded-full hover:bg-white/10 w-10 h-10 flex items-center justify-center cursor-pointer"
                 >
                   <Volume2 className="w-4.5 h-4.5" />
@@ -2168,7 +2256,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   type="button"
                   onClick={() => onStartCall(conversation.other_user!, 'voice', conversation.id)}
                   aria-label="Start voice call"
-                  className="p-1.5 sm:p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
+                  className="p-1.5 sm:p-2 rounded-full hover:bg-white/10 w-8 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
                 >
                   <Phone className="w-4 h-4" />
                 </button>
@@ -2176,7 +2264,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   type="button"
                   onClick={() => onStartCall(conversation.other_user!, 'video', conversation.id)}
                   aria-label="Start video call"
-                  className="p-1.5 sm:p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
+                  className="p-1.5 sm:p-2 rounded-full hover:bg-white/10 w-8 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
                 >
                   <Video className="w-4 h-4" />
                 </button>
@@ -2187,10 +2275,39 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               type="button"
               onClick={() => {
                 setShowChatMenu(false);
+                if (chatReaderActive) {
+                  stopAllAiReading();
+                } else {
+                  void startChatReader(0);
+                }
+              }}
+              aria-label={chatReaderActive ? 'Stop ZACAST AI reading chat' : 'Read chat aloud with ZACAST AI'}
+              title={
+                chatReaderActive
+                  ? 'Stop ZACAST AI reader'
+                  : `ZACAST AI read all messages (${selectedAiVoice})`
+              }
+              className={`p-1.5 sm:p-2 rounded-full w-8 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer transition-colors ${
+                chatReaderActive
+                  ? 'bg-amber-400 text-[#0B2348] animate-pulse'
+                  : 'hover:bg-white/10 text-white'
+              }`}
+            >
+              {chatReaderActive ? (
+                <Square className="w-3.5 h-3.5 fill-current" />
+              ) : (
+                <Volume2 className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowChatMenu(false);
                 setSearchOpen((s) => !s);
               }}
               aria-label="Search messages"
-              className="p-1.5 sm:p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
+              className="p-1.5 sm:p-2 rounded-full hover:bg-white/10 w-8 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
             >
               <Search className="w-4 h-4" />
             </button>
@@ -2228,6 +2345,20 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                         View contact profile
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowChatMenu(false);
+                        setVoicePickerOpen((v) => !v);
+                      }}
+                      className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between gap-2 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Volume2 className="w-3.5 h-3.5 text-[#087A45]" />
+                        ZACAST AI Reader Voice
+                      </span>
+                      <span className="text-[10px] font-bold text-[#087A45]">{selectedAiVoice}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -2346,6 +2477,102 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* ZACAST AI Chat Reader & Voice Selector Strip */}
+      {(chatReaderActive || voicePickerOpen) && (
+        <div
+          className="relative z-20 bg-[#0B2348] dark:bg-[#111B21] border-b border-emerald-500/30 text-white px-3 py-2 space-y-2 shadow-sm"
+          aria-label="ZACAST AI Chat Reader"
+        >
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <Volume2
+                className={`w-4 h-4 shrink-0 text-emerald-300 ${chatReaderActive ? 'animate-pulse' : ''}`}
+              />
+              <span className="font-bold truncate">
+                {chatReaderActive
+                  ? `ZACAST AI (${selectedAiVoice}) · ${chatReaderIndex + 1}/${Math.max(1, chatReaderTotal)}${
+                      chatReaderSender ? ` · ${chatReaderSender}` : ''
+                    }`
+                  : `ZACAST AI Reader · Voice: ${selectedAiVoice}`}
+              </span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {chatReaderActive ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={chatReaderIndex <= 0}
+                    onClick={() => void startChatReader(Math.max(0, chatReaderIndex - 1))}
+                    aria-label="Previous message"
+                    className="p-1 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={chatReaderIndex >= chatReaderTotal - 1}
+                    onClick={() =>
+                      void startChatReader(Math.min(chatReaderTotal - 1, chatReaderIndex + 1))
+                    }
+                    aria-label="Next message"
+                    className="p-1 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={stopAllAiReading}
+                    className="px-2.5 py-1 rounded-lg bg-red-500 hover:bg-red-600 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    Stop
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void startChatReader(0)}
+                    className="px-2.5 py-1 rounded-lg bg-[#00843D] hover:bg-[#00A884] text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    Read Chat
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVoicePickerOpen(false)}
+                    aria-label="Close voice selector"
+                    className="p-1 rounded-lg hover:bg-white/10 text-slate-300 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5" role="group" aria-label="Select ZACAST AI voice">
+            <span className="text-[10px] font-semibold text-emerald-200/90 shrink-0">Voices:</span>
+            {AI_VOICE_PRESETS.map((preset) => {
+              const active = selectedAiVoice === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => handleSelectAiVoice(preset.id)}
+                  title={preset.tone}
+                  className={`px-2 py-1 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-[#00A884] text-white shadow-2xs'
+                      : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                  }`}
+                >
+                  {preset.label} ({preset.gender === 'female' ? 'F' : 'M'})
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Search bar */}
       {searchOpen && (
@@ -3171,18 +3398,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Speaking Aloud Banner */}
-      {speakingMsgId && (
+      {/* Speaking Aloud Banner (single message mode) */}
+      {speakingMsgId && !chatReaderActive && (
         <div className="relative z-10 flex items-center justify-between gap-2 px-4 py-1.5 bg-[#0B2348] text-white text-xs">
           <span className="inline-flex items-center gap-1.5 font-semibold">
-            <Volume2 className="w-3.5 h-3.5 text-emerald-300 animate-pulse" /> Reading message aloud...
+            <Volume2 className="w-3.5 h-3.5 text-emerald-300 animate-pulse" /> Reading message ({selectedAiVoice})...
           </span>
           <button
             type="button"
-            onClick={() => {
-              stopSpeakingMessage();
-              setSpeakingMsgId(null);
-            }}
+            onClick={stopAllAiReading}
             className="text-xs font-bold text-amber-300 hover:underline cursor-pointer"
           >
             Stop

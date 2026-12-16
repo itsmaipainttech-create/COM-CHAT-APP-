@@ -1,6 +1,11 @@
 import { Capacitor } from '@capacitor/core';
 import { supabase } from './supabase';
 import type { AIChatMessage } from './aiAssistant';
+import { parseLectureAnnouncementMessage } from './announcementCodec';
+import { parseSilentBody } from './plusFeatures';
+import { parseCallLogPayload, parsePollPayload } from './pollCodec';
+import { stripMarkdownMarkers } from './textFormatter';
+import type { MessageRecord } from '../types/database';
 
 export type AIVoicePreset = 'Kore' | 'Zephyr' | 'Puck' | 'Fenrir' | 'Charon';
 export type AIVoiceGender = 'female' | 'male';
@@ -445,8 +450,8 @@ export function speakWithBrowserTTS(text: string, voiceName: AIVoicePreset = 'Ko
         const englishVoices = availableVoices.filter((v) => v.lang.toLowerCase().startsWith('en'));
         const pool = englishVoices.length > 0 ? englishVoices : availableVoices;
         const presetIdx = AI_VOICE_PRESETS.findIndex((p) => p.id === voiceName);
-        const femaleHint = pool.find((v) => /female|samantha|zira|karen|aria|google us/i.test(v.name));
-        const maleHint = pool.find((v) => /male|daniel|david|alex|mark|google uk english male/i.test(v.name));
+        const femaleHint = pool.find((v) => /\bfemale\b|samantha|zira|karen|aria|google us/i.test(v.name));
+        const maleHint = pool.find((v) => /\bmale\b|daniel|david|alex|mark|google uk english male/i.test(v.name));
         if (profile.preferFemale && femaleHint) {
           utterance.voice = femaleHint;
         } else if (!profile.preferFemale && maleHint) {
@@ -698,4 +703,102 @@ export async function sendAIVoiceTurn(params: {
   throw new Error(
     lastEdgeError || lastError || 'Voice chat could not reach ZACAST AI. Check your connection and try again.'
   );
+}
+
+export interface ChatNarrationSegment {
+  messageId: string;
+  senderLabel: string;
+  spokenText: string;
+}
+
+export function buildChatNarrationSegments(
+  messages: MessageRecord[],
+  currentUserId: string,
+  fallbackOtherName = 'Classmate'
+): ChatNarrationSegment[] {
+  const segments: ChatNarrationSegment[] = [];
+
+  for (const msg of messages) {
+    if (!msg || msg.is_deleted_for_everyone) continue;
+
+    const senderLabel =
+      msg.sender_id === currentUserId
+        ? 'You'
+        : msg.sender?.full_name?.trim() || fallbackOtherName;
+
+    const rawBody = msg.body || '';
+    const callLog = msg.message_type === 'text' ? parseCallLogPayload(rawBody) : null;
+    if (callLog) {
+      const callKind = callLog.callType === 'video' ? 'Video call' : 'Voice call';
+      segments.push({
+        messageId: msg.id,
+        senderLabel,
+        spokenText: `${senderLabel}: ${callKind}, ${callLog.outcome.replace('_', ' ')}.`,
+      });
+      continue;
+    }
+
+    const poll = msg.message_type === 'text' ? parsePollPayload(rawBody) : null;
+    if (poll) {
+      const opts = poll.options.map((o) => o.text).filter(Boolean).join(', ');
+      segments.push({
+        messageId: msg.id,
+        senderLabel,
+        spokenText: `${senderLabel} shared a poll: ${poll.question}. Options: ${opts}.`,
+      });
+      continue;
+    }
+
+    const announcement =
+      msg.message_type === 'text' ? parseLectureAnnouncementMessage(rawBody) : null;
+    if (announcement) {
+      const lectureLines = announcement.lectures
+        .map(
+          (lec, idx) =>
+            `Lecture ${idx + 1}: ${lec.courseCode}, ${lec.courseTitle}, by ${lec.lecturer}, at ${lec.time}, venue ${lec.venue}.`
+        )
+        .join(' ');
+      segments.push({
+        messageId: msg.id,
+        senderLabel,
+        spokenText: `Lecture announcement by ${announcement.announcedBy}. ${lectureLines}`,
+      });
+      continue;
+    }
+
+    const { displayBody } = parseSilentBody(rawBody);
+    const cleanedBody = stripMarkdownMarkers(displayBody)
+      .replace(/[*_`~]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (msg.message_type === 'voice') {
+      segments.push({
+        messageId: msg.id,
+        senderLabel,
+        spokenText: `${senderLabel} sent a voice note.`,
+      });
+      continue;
+    }
+
+    if (cleanedBody) {
+      segments.push({
+        messageId: msg.id,
+        senderLabel,
+        spokenText: `${senderLabel} wrote: ${cleanedBody}`,
+      });
+      continue;
+    }
+
+    if (msg.attachments && msg.attachments.length > 0) {
+      const firstName = msg.attachments[0].file_name || 'an attachment';
+      segments.push({
+        messageId: msg.id,
+        senderLabel,
+        spokenText: `${senderLabel} sent ${firstName}.`,
+      });
+    }
+  }
+
+  return segments;
 }

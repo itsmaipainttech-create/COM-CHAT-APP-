@@ -50,10 +50,12 @@ import {
 } from '../lib/aiAppContext';
 import {
   AI_VOICE_PRESETS,
+  buildChatNarrationSegments,
   decodeInt16Base64ToFloat32,
   downsampleTo16kHz,
   float32ToInt16Base64,
   getVoiceGender,
+  loadSavedAIVoice,
   sendAIVoiceTurn,
   stopZacastSpeech,
   subscribeSpeechLevel,
@@ -2321,6 +2323,262 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
 
       unmount();
       fromSpy.mockRestore();
+    });
+  });
+
+  describe('ZACAST AI Chat Speaker & Voice Selection Inside Every Chat', () => {
+    it('builds chronological narration segments for texts, silent tags, polls, voice notes, and skips deleted messages', () => {
+      const sampleMessages: MessageRecord[] = [
+        {
+          id: 'm1',
+          conversation_id: 'c1',
+          sender_id: 'u-other',
+          message_type: 'text',
+          body: encodeSilentBody('Please submit **COM 221** assignment today.', true),
+          reply_to_message_id: null,
+          forwarded_from_message_id: null,
+          is_edited: false,
+          edited_at: null,
+          is_deleted_for_everyone: false,
+          deleted_at: null,
+          created_at: '2026-12-16T09:00:00.000Z',
+          sender: {
+            id: 'u-other',
+            full_name: 'AHMAD BELLO',
+            admission_number: '36508',
+            phone_number: '08012345678',
+            about: '',
+            avatar_url: null,
+            department: 'Computer Science',
+            programme_level: 'ND 2',
+            is_verified: true,
+            account_status: 'active',
+            is_online: true,
+            last_seen_at: null,
+            created_at: '2026-01-01T00:00:00.000Z',
+            updated_at: '2026-01-01T00:00:00.000Z',
+          },
+        },
+        {
+          id: 'm-deleted',
+          conversation_id: 'c1',
+          sender_id: 'u-me',
+          message_type: 'text',
+          body: 'Secret deleted text',
+          reply_to_message_id: null,
+          forwarded_from_message_id: null,
+          is_edited: false,
+          edited_at: null,
+          is_deleted_for_everyone: true,
+          deleted_at: '2026-12-16T09:05:00.000Z',
+          created_at: '2026-12-16T09:04:00.000Z',
+        },
+        {
+          id: 'm2',
+          conversation_id: 'c1',
+          sender_id: 'u-me',
+          message_type: 'voice',
+          body: null,
+          reply_to_message_id: null,
+          forwarded_from_message_id: null,
+          is_edited: false,
+          edited_at: null,
+          is_deleted_for_everyone: false,
+          deleted_at: null,
+          created_at: '2026-12-16T09:10:00.000Z',
+        },
+      ];
+
+      const segments = buildChatNarrationSegments(sampleMessages, 'u-me', 'AHMAD BELLO');
+      expect(segments).toHaveLength(2);
+      expect(segments[0].spokenText).toBe('AHMAD BELLO wrote: Please submit COM 221 assignment today.');
+      expect(segments[1].spokenText).toBe('You sent a voice note.');
+    });
+
+    it('renders the ZACAST AI Speaker icon in ChatRoom header, reads all chat messages sequentially, and switches voices', async () => {
+      window.HTMLElement.prototype.scrollIntoView = vi.fn();
+
+      const spokenCalls: Array<{ text: string; voice: string }> = [];
+      let pendingFinish: (() => void) | null = null;
+      const originalSpeechSynth = window.speechSynthesis;
+      const originalUtterance = (window as unknown as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance;
+
+      class MockUtterance {
+        text: string;
+        rate = 1;
+        pitch = 1;
+        voice: { name: string } | null = null;
+        onend: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        onboundary: (() => void) | null = null;
+        constructor(text: string) {
+          this.text = text;
+        }
+      }
+
+      (window as unknown as { SpeechSynthesisUtterance: unknown }).SpeechSynthesisUtterance = MockUtterance;
+      Object.defineProperty(window, 'speechSynthesis', {
+        configurable: true,
+        value: {
+          getVoices: () => [
+            { name: 'Google US English Female', lang: 'en-US' },
+            { name: 'Google UK English Male', lang: 'en-GB' },
+          ],
+          speak: vi.fn((utt: MockUtterance) => {
+            spokenCalls.push({ text: utt.text, voice: utt.voice?.name || '' });
+            pendingFinish = () => utt.onend?.();
+          }),
+          cancel: vi.fn(),
+        },
+      });
+
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValue(new Response(null, { status: 404 }));
+      const invokeSpy = vi
+        .spyOn(supabase.functions, 'invoke')
+        .mockResolvedValue({ data: null, error: new Error('offline') } as never);
+
+      const me: Profile = {
+        id: 'stu-reader-1',
+        full_name: 'USMAN ABUBAKAR',
+        admission_number: '36201',
+        serial_number: 41,
+        phone_number: '09133584293',
+        about: 'CS ND 2',
+        avatar_url: null,
+        department: 'Computer Science',
+        department_id: 'dept-cs',
+        programme_level: 'ND 2',
+        account_status: 'active',
+        is_verified: true,
+        is_online: true,
+        last_seen_at: null,
+        created_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-01T00:00:00.000Z',
+      };
+      const peer: Profile = {
+        ...me,
+        id: 'stu-reader-peer',
+        full_name: 'FATIMA MUSA',
+        admission_number: '36210',
+      };
+      const conv: ConversationSummary = {
+        id: 'conv-speaker-test-1',
+        conversation_type: 'direct',
+        title: null,
+        avatar_url: null,
+        last_message_id: 'm-sp-2',
+        last_message_at: '2026-12-16T10:15:00.000Z',
+        created_at: '2026-12-16T10:00:00.000Z',
+        other_user: peer,
+        unread_count: 0,
+      };
+
+      saveCachedChatMessages(conv.id, [
+        {
+          id: 'm-sp-1',
+          conversation_id: conv.id,
+          sender_id: peer.id,
+          message_type: 'text',
+          body: 'First lecture starts at 8 AM',
+          reply_to_message_id: null,
+          forwarded_from_message_id: null,
+          is_edited: false,
+          edited_at: null,
+          is_deleted_for_everyone: false,
+          deleted_at: null,
+          created_at: '2026-12-16T10:05:00.000Z',
+          sender: peer,
+        },
+        {
+          id: 'm-sp-2',
+          conversation_id: conv.id,
+          sender_id: me.id,
+          message_type: 'text',
+          body: 'Thank you Fatima, see you there',
+          reply_to_message_id: null,
+          forwarded_from_message_id: null,
+          is_edited: false,
+          edited_at: null,
+          is_deleted_for_everyone: false,
+          deleted_at: null,
+          created_at: '2026-12-16T10:10:00.000Z',
+          sender: me,
+        },
+      ]);
+
+      const fakeChannel = {
+        on: vi.fn().mockReturnThis(),
+        subscribe: vi.fn().mockReturnThis(),
+        send: vi.fn().mockResolvedValue('ok'),
+      };
+      const channelSpy = vi.spyOn(supabase, 'channel').mockReturnValue(fakeChannel as never);
+      const removeChannelSpy = vi
+        .spyOn(supabase, 'removeChannel')
+        .mockResolvedValue('ok' as never);
+
+      const { unmount } = render(
+        React.createElement(ChatRoom, {
+          conversation: conv,
+          currentUser: me,
+          globalRole: 'user',
+          isOnline: false,
+          conversations: [conv],
+          onStartCall: vi.fn(),
+          onRefreshConversations: vi.fn(),
+        })
+      );
+
+      expect(await screen.findByText('First lecture starts at 8 AM')).toBeInTheDocument();
+
+      // Tap the Speaker icon in chat header to have ZACAST AI read the entire chat aloud
+      fireEvent.click(screen.getByRole('button', { name: 'Read chat aloud with ZACAST AI' }));
+
+      await vi.waitFor(() => {
+        expect(spokenCalls.length).toBeGreaterThanOrEqual(1);
+      });
+      expect(spokenCalls[0].text).toContain('FATIMA MUSA wrote: First lecture starts at 8 AM');
+
+      expect(spokenCalls[0].voice).toContain('Male');
+
+      // Voice picker strip shows all 5 ZACAST AI voices; select "Kore (F)"
+      const voiceGroup = screen.getByRole('group', { name: 'Select ZACAST AI voice' });
+      expect(within(voiceGroup).getByRole('button', { name: 'Kore (F)' })).toBeInTheDocument();
+      expect(within(voiceGroup).getByRole('button', { name: 'Fenrir (M)' })).toBeInTheDocument();
+
+      fireEvent.click(within(voiceGroup).getByRole('button', { name: 'Kore (F)' }));
+      expect(loadSavedAIVoice(me.id)).toBe('Kore');
+
+      // Wait for restart on Kore voice and finish message 1 -> proceeds automatically to message 2!
+      await vi.waitFor(() => {
+        expect(spokenCalls[spokenCalls.length - 1].voice).toContain('Female');
+      });
+      act(() => {
+        pendingFinish?.();
+      });
+
+      await vi.waitFor(() => {
+        expect(
+          spokenCalls.some((c) => c.text.includes('You wrote: Thank you Fatima, see you there'))
+        ).toBe(true);
+      });
+
+      // Finish message 2 -> ZACAST AI stops cleanly
+      act(() => {
+        pendingFinish?.();
+      });
+
+      unmount();
+      fetchSpy.mockRestore();
+      invokeSpy.mockRestore();
+      channelSpy.mockRestore();
+      removeChannelSpy.mockRestore();
+      Object.defineProperty(window, 'speechSynthesis', {
+        configurable: true,
+        value: originalSpeechSynth,
+      });
+      (window as unknown as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = originalUtterance;
     });
   });
 });
