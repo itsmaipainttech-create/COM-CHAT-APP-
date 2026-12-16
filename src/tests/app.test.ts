@@ -2542,13 +2542,24 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
 
       expect(spokenCalls[0].voice).toContain('Male');
 
-      // Voice picker strip shows all 5 ZACAST AI voices; select "Kore (F)"
-      const voiceGroup = screen.getByRole('group', { name: 'Select ZACAST AI voice' });
-      expect(within(voiceGroup).getByRole('button', { name: 'Kore (F)' })).toBeInTheDocument();
-      expect(within(voiceGroup).getByRole('button', { name: 'Fenrir (M)' })).toBeInTheDocument();
+      // Single Voices dropdown button matching ZACAST AI page (collapsed until clicked)
+      expect(screen.queryByText('Select AI Voice (5)')).not.toBeInTheDocument();
+      const singleVoiceBtn = screen.getByRole('button', { name: 'Choose ZACAST AI voice' });
+      expect(singleVoiceBtn).toHaveAttribute('aria-expanded', 'false');
+      expect(singleVoiceBtn).toHaveTextContent('Puck');
 
-      fireEvent.click(within(voiceGroup).getByRole('button', { name: 'Kore (F)' }));
+      fireEvent.click(singleVoiceBtn);
+      expect(singleVoiceBtn).toHaveAttribute('aria-expanded', 'true');
+      expect(screen.getByText('Select AI Voice (5)')).toBeInTheDocument();
+
+      const voiceMenu = screen.getByRole('menu', { name: 'Select ZACAST AI voice' });
+      expect(within(voiceMenu).getByRole('menuitemradio', { name: /Kore \(F\)/i })).toBeInTheDocument();
+      expect(within(voiceMenu).getByRole('menuitemradio', { name: /Fenrir \(M\)/i })).toBeInTheDocument();
+
+      fireEvent.click(within(voiceMenu).getByRole('menuitemradio', { name: /Kore \(F\)/i }));
       expect(loadSavedAIVoice(me.id)).toBe('Kore');
+      expect(screen.queryByText('Select AI Voice (5)')).not.toBeInTheDocument();
+      expect(singleVoiceBtn).toHaveTextContent('Kore');
 
       // Wait for restart on Kore voice and finish message 1 -> proceeds automatically to message 2!
       await vi.waitFor(() => {

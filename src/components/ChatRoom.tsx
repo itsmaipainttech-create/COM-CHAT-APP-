@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  AudioLines,
   BarChart3,
   BellOff,
   Bold,
   Camera,
   Check,
   CheckCheck,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -254,6 +256,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [chatReaderTotal, setChatReaderTotal] = useState(0);
   const [chatReaderSender, setChatReaderSender] = useState('');
   const [voicePickerOpen, setVoicePickerOpen] = useState(false);
+  const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
 
   const readerSessionRef = useRef(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -324,6 +327,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     (voice: AIVoicePreset) => {
       setSelectedAiVoice(voice);
       saveAIVoice(currentUser.id, voice);
+      setVoiceMenuOpen(false);
       if (chatReaderActive) {
         void startChatReader(chatReaderIndex, voice);
       }
@@ -337,6 +341,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   useEffect(() => {
     return () => {
+      setVoiceMenuOpen(false);
       stopAllAiReading();
     };
   }, [conversation.id, stopAllAiReading]);
@@ -2478,10 +2483,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         )}
       </AnimatePresence>
 
-      {/* ZACAST AI Chat Reader & Voice Selector Strip */}
+      {/* ZACAST AI Chat Reader & Single Voice Dropdown Button (matching ZACAST AI page) */}
       {(chatReaderActive || voicePickerOpen) && (
         <div
-          className="relative z-20 bg-[#0B2348] dark:bg-[#111B21] border-b border-emerald-500/30 text-white px-3 py-2 space-y-2 shadow-sm"
+          className="relative z-30 bg-[#0B2348] dark:bg-[#111B21] border-b border-emerald-500/30 text-white px-3 py-2 shadow-sm"
           aria-label="ZACAST AI Chat Reader"
         >
           <div className="flex items-center justify-between gap-2 text-xs">
@@ -2491,13 +2496,84 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               />
               <span className="font-bold truncate">
                 {chatReaderActive
-                  ? `ZACAST AI (${selectedAiVoice}) · ${chatReaderIndex + 1}/${Math.max(1, chatReaderTotal)}${
+                  ? `ZACAST AI · ${chatReaderIndex + 1}/${Math.max(1, chatReaderTotal)}${
                       chatReaderSender ? ` · ${chatReaderSender}` : ''
                     }`
-                  : `ZACAST AI Reader · Voice: ${selectedAiVoice}`}
+                  : 'ZACAST AI Reader'}
               </span>
             </div>
-            <div className="flex items-center gap-1 shrink-0">
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {/* Single Voices Dropdown Button matching ZACAST AI page */}
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setVoiceMenuOpen((prev) => !prev)}
+                  aria-label="Choose ZACAST AI voice"
+                  aria-expanded={voiceMenuOpen}
+                  title="Select ZACAST AI Voice"
+                  className="min-h-[30px] px-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-[11px] font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                >
+                  <AudioLines className="w-3.5 h-3.5 shrink-0 text-emerald-300" />
+                  <span className="max-w-[76px] truncate">{selectedAiVoice}</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 shrink-0 transition-transform ${
+                      voiceMenuOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {voiceMenuOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-40"
+                      onClick={() => setVoiceMenuOpen(false)}
+                    />
+                    <div
+                      role="menu"
+                      aria-label="Select ZACAST AI voice"
+                      className="absolute right-0 mt-2 w-60 rounded-2xl bg-white dark:bg-[#233138] text-slate-900 dark:text-slate-100 shadow-2xl border border-emerald-100 dark:border-slate-700 py-1.5 z-50"
+                    >
+                      <div className="px-3.5 py-1.5 border-b border-slate-100 dark:border-slate-700 flex items-center gap-1.5">
+                        <Volume2 className="w-3.5 h-3.5 text-[#00843D] dark:text-emerald-400" />
+                        <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#006B2E] dark:text-emerald-300">
+                          Select AI Voice ({AI_VOICE_PRESETS.length})
+                        </span>
+                      </div>
+                      {AI_VOICE_PRESETS.map((preset) => {
+                        const active = selectedAiVoice === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={active}
+                            onClick={() => handleSelectAiVoice(preset.id)}
+                            className={`w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-2 text-xs hover:bg-emerald-50 dark:hover:bg-slate-700/60 cursor-pointer ${
+                              active
+                                ? 'bg-emerald-50/80 dark:bg-emerald-950/40 text-[#007A33] dark:text-emerald-300 font-bold'
+                                : 'text-slate-700 dark:text-slate-200 font-medium'
+                            }`}
+                          >
+                            <div>
+                              <p className="leading-tight">
+                                {preset.label} ({preset.gender === 'female' ? 'F' : 'M'})
+                              </p>
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                                {preset.tone}
+                              </p>
+                            </div>
+                            {active && (
+                              <Check className="w-4 h-4 text-[#00843D] dark:text-emerald-400 shrink-0" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+
               {chatReaderActive ? (
                 <>
                   <button
@@ -2539,7 +2615,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setVoicePickerOpen(false)}
+                    onClick={() => {
+                      setVoiceMenuOpen(false);
+                      setVoicePickerOpen(false);
+                    }}
                     aria-label="Close voice selector"
                     className="p-1 rounded-lg hover:bg-white/10 text-slate-300 cursor-pointer"
                   >
@@ -2548,28 +2627,6 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 </>
               )}
             </div>
-          </div>
-
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5" role="group" aria-label="Select ZACAST AI voice">
-            <span className="text-[10px] font-semibold text-emerald-200/90 shrink-0">Voices:</span>
-            {AI_VOICE_PRESETS.map((preset) => {
-              const active = selectedAiVoice === preset.id;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => handleSelectAiVoice(preset.id)}
-                  title={preset.tone}
-                  className={`px-2 py-1 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer transition-colors ${
-                    active
-                      ? 'bg-[#00A884] text-white shadow-2xs'
-                      : 'bg-white/10 text-slate-200 hover:bg-white/20'
-                  }`}
-                >
-                  {preset.label} ({preset.gender === 'female' ? 'F' : 'M'})
-                </button>
-              );
-            })}
           </div>
         </div>
       )}
