@@ -58,7 +58,7 @@ import {
   triggerRemotePush,
 } from '../lib/supabase';
 import { formatDisplayAdmission } from '../data/nd2StudentsRoster';
-import { extractSupabaseErrorMessage } from '../lib/validation';
+import { extractSupabaseErrorMessage, isNetworkConnectivityError } from '../lib/validation';
 import {
   batchSignStorageUrls,
   compressImageForFastUpload,
@@ -415,10 +415,32 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   const loadMessages = useCallback(
     async (beforeIso?: string) => {
+      const buildQueuedForChat = (): MessageRecord[] =>
+        loadQueuedMessages()
+          .filter((q) => q.conversationId === conversation.id)
+          .map<MessageRecord>((q) => ({
+            id: q.clientMsgId,
+            conversation_id: q.conversationId,
+            sender_id: q.senderId,
+            message_type: 'text',
+            body: q.body,
+            reply_to_message_id: q.replyToMessageId,
+            forwarded_from_message_id: null,
+            is_edited: false,
+            edited_at: null,
+            is_deleted_for_everyone: false,
+            deleted_at: null,
+            client_msg_id: q.clientMsgId,
+            created_at: q.createdAt,
+            sender: currentUser,
+            local_status: q.status,
+          }));
+
       const cachedMsgs = !beforeIso ? loadCachedChatMessages(conversation.id) : [];
+      const queuedMsgs = !beforeIso ? buildQueuedForChat() : [];
       if (!beforeIso) {
-        if (cachedMsgs.length > 0) {
-          setMessages(cachedMsgs);
+        if (cachedMsgs.length > 0 || queuedMsgs.length > 0) {
+          setMessages([...cachedMsgs, ...queuedMsgs]);
           setLoading(false);
         } else {
           setLoading(true);
@@ -427,6 +449,18 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         setLoadingOlder(true);
       }
       setErrorMsg(null);
+
+      const deviceOffline =
+        !isOnline || (typeof navigator !== 'undefined' && navigator.onLine === false);
+      if (deviceOffline) {
+        if (!beforeIso) {
+          setMessages([...cachedMsgs, ...queuedMsgs]);
+          setHasMore(false);
+        }
+        setLoading(false);
+        setLoadingOlder(false);
+        return;
+      }
 
       try {
         let query = supabase
@@ -467,25 +501,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         setHasMore((msgData || []).length === PAGE_SIZE);
 
         // Merge queued offline messages for this conversation
-        const queued = loadQueuedMessages()
-          .filter((q) => q.conversationId === conversation.id)
-          .map<MessageRecord>((q) => ({
-            id: q.clientMsgId,
-            conversation_id: q.conversationId,
-            sender_id: q.senderId,
-            message_type: 'text',
-            body: q.body,
-            reply_to_message_id: q.replyToMessageId,
-            forwarded_from_message_id: null,
-            is_edited: false,
-            edited_at: null,
-            is_deleted_for_everyone: false,
-            deleted_at: null,
-            client_msg_id: q.clientMsgId,
-            created_at: q.createdAt,
-            sender: currentUser,
-            local_status: q.status,
-          }));
+        const queued = buildQueuedForChat();
 
         if (!beforeIso) {
           const mergedRemote = mergeCachedAndRemoteMessages(
@@ -498,7 +514,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         } else {
           setMessages((prev) => {
             const combined = [...fetched, ...prev];
-            saveCachedChatMessages(conversation.id, combined);
+            saveCachedChatMessages(
+              conversation.id,
+              combined.filter((m) => !m.local_status)
+            );
             return combined;
           });
         }
@@ -536,27 +555,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           debouncedRefreshConversations();
         }
       } catch (err) {
-        if (!beforeIso && cachedMsgs.length > 0) {
-          const queued = loadQueuedMessages()
-            .filter((q) => q.conversationId === conversation.id)
-            .map<MessageRecord>((q) => ({
-              id: q.clientMsgId,
-              conversation_id: q.conversationId,
-              sender_id: q.senderId,
-              message_type: 'text',
-              body: q.body,
-              reply_to_message_id: q.replyToMessageId,
-              forwarded_from_message_id: null,
-              is_edited: false,
-              edited_at: null,
-              is_deleted_for_everyone: false,
-              deleted_at: null,
-              client_msg_id: q.clientMsgId,
-              created_at: q.createdAt,
-              sender: currentUser,
-              local_status: q.status,
-            }));
-          setMessages([...cachedMsgs, ...queued]);
+        const offlineFallback =
+          !isOnline ||
+          (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+          isNetworkConnectivityError(err);
+        if (!beforeIso && (cachedMsgs.length > 0 || queuedMsgs.length > 0 || offlineFallback)) {
+          setMessages([...cachedMsgs, ...buildQueuedForChat()]);
           setErrorMsg(null);
         } else {
           setErrorMsg(extractSupabaseErrorMessage(err, 'Failed to load messages.'));
@@ -969,9 +973,17 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           replyToMessageId: opts?.replyToId || null,
           createdAt: nowIso,
         });
-        updateQueuedMessageStatus(clientMsgId, 'failed', err instanceof Error ? err.message : 'Send failed');
+        const nextQueueStatus =
+          !isOnline || (typeof navigator !== 'undefined' && !navigator.onLine) || isNetworkConnectivityError(err)
+            ? 'pending'
+            : 'failed';
+        updateQueuedMessageStatus(
+          clientMsgId,
+          nextQueueStatus,
+          err instanceof Error ? err.message : 'Send failed'
+        );
         setMessages((prev) =>
-          prev.map((m) => (m.id === clientMsgId ? { ...m, local_status: 'failed' } : m))
+          prev.map((m) => (m.id === clientMsgId ? { ...m, local_status: nextQueueStatus } : m))
         );
       }
     },
@@ -2844,23 +2856,21 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                             );
                           }
 
-                          {(() => {
-                            const { displayBody } = parseSilentBody(msg.body);
-                            if (displayBody && msg.message_type !== 'voice') {
-                              const emojiCount = getStandaloneEmojiCount(displayBody);
-                              if (emojiCount > 0) {
-                                return (
-                                  <p className="chat-jumbo-emojis select-text py-0.5">{displayBody.trim()}</p>
-                                );
-                              }
+                          const { displayBody } = parseSilentBody(msg.body);
+                          if (displayBody && msg.message_type !== 'voice') {
+                            const emojiCount = getStandaloneEmojiCount(displayBody);
+                            if (emojiCount > 0) {
                               return (
-                                <p className="chat-message-text whitespace-pre-wrap break-words">
-                                  <FormattedMessageText text={displayBody} mentionNames={mentionNames} />
-                                </p>
+                                <p className="chat-jumbo-emojis select-text py-0.5">{displayBody.trim()}</p>
                               );
                             }
-                            return null;
-                          })()}
+                            return (
+                              <p className="chat-message-text whitespace-pre-wrap break-words">
+                                <FormattedMessageText text={displayBody} mentionNames={mentionNames} />
+                              </p>
+                            );
+                          }
+                          return null;
                         })()}
                       </>
                     )}
@@ -3443,10 +3453,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 }}
                 placeholder={
                   silentMode
-                    ? 'Silent message (no push chime)...'
+                    ? 'Silent message...'
                     : isOnline
-                      ? 'Message (@ mention, / quick reply)'
-                      : 'Message (queued offline)...'
+                      ? 'Message'
+                      : 'Message (offline)'
                 }
                 className="flex-1 min-w-0 resize-none bg-transparent text-sm leading-5 py-2 px-1 text-slate-900 dark:text-[#E9EDEF] placeholder-slate-400 dark:placeholder-[#8696A0] focus:outline-none max-h-32 overflow-y-auto break-words"
               />

@@ -42,12 +42,18 @@ import {
 import { getAppLockConfig, isAppLockEnabled } from './lib/appLock';
 import { initFontPreferences } from './lib/fontPreferences';
 import { playMessageNotificationSound, unlockCallAudio } from './lib/callSounds';
+import {
+  loadCachedChatMessages,
+  mergeCachedAndRemoteMessages,
+  saveCachedChatMessages,
+} from './lib/offlineChatCache';
 import type {
   AppRole,
   CallType,
   ConversationSummary,
   DepartmentRecord,
   MainTab,
+  MessageRecord,
   NotificationRecord,
   Profile,
   UserPreferences,
@@ -102,7 +108,7 @@ export default function App() {
   const [showPermissionModal, setShowPermissionModal] = useState(false);
   const [departments, setDepartments] = useState<DepartmentRecord[]>([DEFAULT_CS_DEPARTMENT]);
 
-  const { isOnline, isChecking, recheckConnection } = useOnlineStatus();
+  const { isOnline, showOfflineIndicator, isChecking, recheckConnection } = useOnlineStatus();
   const [viewCachedOffline, setViewCachedOffline] = useState(false);
 
   const [authUserId, setAuthUserId] = useState<string | null>(null);
@@ -439,6 +445,13 @@ export default function App() {
   }, []);
 
   const loadConversations = useCallback(async (uid: string) => {
+    if (
+      !isOnline ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false)
+    ) {
+      setLoadingChats(false);
+      return;
+    }
     setLoadingChats(true);
     try {
       const { data: memberships, error: memErr } = await supabase
@@ -470,11 +483,30 @@ export default function App() {
         supabase.from('group_members').select('group_id, group_role').eq('user_id', uid),
         supabase
           .from('messages')
-          .select('*, receipts:message_receipts(*)')
+          .select(
+            '*, sender:profiles!messages_sender_id_fkey(id, full_name, avatar_url, admission_number), attachments:message_attachments(*), reactions:message_reactions(*), receipts:message_receipts(*)'
+          )
           .in('conversation_id', convIds)
           .order('created_at', { ascending: false })
-          .limit(200),
+          .limit(300),
       ]);
+
+      // Proactively persist recent messages for every conversation locally for offline viewing
+      if (lastMsgs && lastMsgs.length > 0) {
+        const byConv = new Map<string, MessageRecord[]>();
+        for (const rawMsg of lastMsgs as MessageRecord[]) {
+          const list = byConv.get(rawMsg.conversation_id) || [];
+          list.push(rawMsg);
+          byConv.set(rawMsg.conversation_id, list);
+        }
+        for (const [cId, msgs] of byConv.entries()) {
+          const merged = mergeCachedAndRemoteMessages(
+            loadCachedChatMessages(cId),
+            msgs
+          );
+          saveCachedChatMessages(cId, merged);
+        }
+      }
 
       const groupByConv = new Map((groupRows || []).map((g) => [g.conversation_id, g]));
       const myGroupRoleMap = new Map(
@@ -569,10 +601,12 @@ export default function App() {
       } catch {
         // Ignore cache write errors
       }
+    } catch {
+      // Keep locally saved conversations intact when offline or transient network error occurs
     } finally {
       setLoadingChats(false);
     }
-  }, [globalRole]);
+  }, [globalRole, isOnline]);
 
   const loadNotifications = useCallback(async (uid: string) => {
     const { data } = await supabase
@@ -872,7 +906,7 @@ export default function App() {
   const renderCurrentContent = () => {
     if (showSplash) return null;
 
-    if (!isOnline && !viewCachedOffline && !hasOfflineCachedSession) {
+    if (!isOnline && showOfflineIndicator && !viewCachedOffline && !hasOfflineCachedSession) {
       return (
         <OfflineScreen
           isChecking={isChecking}
@@ -984,11 +1018,11 @@ export default function App() {
         gateView
       ) : !showSplash ? (
         <div className="h-[100dvh] w-full max-w-full flex flex-col overflow-hidden bg-[#F4F8F5] dark:bg-[#0B141A] text-[#0A2E1A] dark:text-[#E9EDEF]">
-          {!isOnline && (
+          {!isOnline && showOfflineIndicator && (
             <div className="bg-amber-600 dark:bg-[#202C33] dark:border-b dark:border-amber-500/40 text-white dark:text-amber-300 px-4 py-1.5 text-xs font-medium flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <WifiOff className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">Offline Mode — Browsing cached chats, groups, docs &amp; directory. Outgoing messages queue automatically.</span>
+                <span className="truncate">You are offline — Browsing saved chats, groups &amp; docs. Outgoing messages queue automatically.</span>
               </div>
               <button
                 type="button"

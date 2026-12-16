@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, within } from '@testing-library/react';
+import { render, screen, fireEvent, within, act } from '@testing-library/react';
 import React from 'react';
 import {
   DEFAULT_CS_DEPARTMENT,
@@ -159,9 +159,11 @@ import {
   verifyChatLockPin,
 } from '../lib/plusFeatures';
 import { ChatsPanel } from '../components/ChatsPanel';
+import { ChatRoom } from '../components/ChatRoom';
+import { OFFLINE_INDICATOR_DELAY_MS, useOnlineStatus } from '../hooks/useOnlineStatus';
 import { StudentToolsModal } from '../components/StudentToolsModal';
 import { StudentIdCardModal } from '../components/StudentIdCardModal';
-import type { ConversationSummary, Profile } from '../types/database';
+import type { ConversationSummary, MessageRecord, Profile } from '../types/database';
 
 describe('ZACAST STUDENT CONNECT Core Functionality', () => {
   beforeEach(() => {
@@ -1888,6 +1890,188 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       expect(screen.getByText('Adm No: 36201')).toBeInTheDocument();
       expect(screen.getByRole('img', { name: 'Student Verification QR Code' })).toBeInTheDocument();
       unmountId();
+    });
+  });
+
+  describe('ChatRoom Bubble Visibility, Offline Auto-Save, & 10-Minute Offline Alert Delay', () => {
+    const me: Profile = {
+      id: 'stu-me-1',
+      full_name: 'USMAN ABUBAKAR',
+      admission_number: '36201',
+      serial_number: 41,
+      phone_number: '09133584293',
+      about: 'CS ND 2',
+      avatar_url: null,
+      department: 'Computer Science',
+      department_id: 'dept-cs',
+      programme_level: 'ND 2',
+      account_status: 'active',
+      is_verified: true,
+      is_online: true,
+      last_seen_at: null,
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+    };
+
+    const peer: Profile = {
+      ...me,
+      id: 'stu-peer-2',
+      full_name: 'AHMAD ABUBAKAR',
+      admission_number: '36508',
+    };
+
+    const sampleConv: ConversationSummary = {
+      id: 'conv-offline-visible-1',
+      conversation_type: 'direct',
+      title: null,
+      avatar_url: null,
+      last_message_id: 'msg-saved-1',
+      last_message_at: '2026-12-16T10:15:00.000Z',
+      created_at: '2026-12-15T09:00:00.000Z',
+      other_user: peer,
+      unread_count: 0,
+    };
+
+    it('renders sent and received text message bodies inside bubbles (no blank bubbles) and loads saved + queued messages cleanly offline', async () => {
+      window.HTMLElement.prototype.scrollIntoView = vi.fn();
+
+      const cachedMessages: MessageRecord[] = [
+        {
+          id: 'msg-saved-1',
+          conversation_id: sampleConv.id,
+          sender_id: me.id,
+          message_type: 'text',
+          body: 'Assalamu Alaikum Ahmad, assignment deadline is Friday!',
+          reply_to_message_id: null,
+          forwarded_from_message_id: null,
+          is_edited: false,
+          edited_at: null,
+          is_deleted_for_everyone: false,
+          deleted_at: null,
+          created_at: '2026-12-15T14:10:00.000Z',
+          sender: me,
+        },
+        {
+          id: 'msg-saved-2',
+          conversation_id: sampleConv.id,
+          sender_id: peer.id,
+          message_type: 'text',
+          body: 'Wa Alaikumussalam, got it! Sending my part soon.',
+          reply_to_message_id: null,
+          forwarded_from_message_id: null,
+          is_edited: false,
+          edited_at: null,
+          is_deleted_for_everyone: false,
+          deleted_at: null,
+          created_at: '2026-12-16T10:15:00.000Z',
+          sender: peer,
+        },
+      ];
+      saveCachedChatMessages(sampleConv.id, cachedMessages);
+
+      enqueueOutgoingMessage({
+        clientMsgId: 'local-queued-1',
+        conversationId: sampleConv.id,
+        senderId: me.id,
+        body: 'This message was written while offline',
+        replyToMessageId: null,
+        createdAt: '2026-12-16T10:16:00.000Z',
+      });
+
+      const fakeChannel = {
+        on: vi.fn().mockReturnThis(),
+        subscribe: vi.fn().mockReturnThis(),
+        send: vi.fn().mockResolvedValue('ok'),
+      };
+      const channelSpy = vi.spyOn(supabase, 'channel').mockReturnValue(fakeChannel as never);
+      const removeChannelSpy = vi
+        .spyOn(supabase, 'removeChannel')
+        .mockResolvedValue('ok' as never);
+      const fromSpy = vi.spyOn(supabase, 'from');
+
+      const { unmount } = render(
+        React.createElement(ChatRoom, {
+          conversation: sampleConv,
+          currentUser: me,
+          globalRole: 'user',
+          isOnline: false,
+          conversations: [sampleConv],
+          onStartCall: vi.fn(),
+          onRefreshConversations: vi.fn(),
+        })
+      );
+
+      expect(
+        await screen.findByText('Assalamu Alaikum Ahmad, assignment deadline is Friday!')
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText('Wa Alaikumussalam, got it! Sending my part soon.')
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText('This message was written while offline')
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/Failed to load messages/i)).not.toBeInTheDocument();
+      expect(screen.getByPlaceholderText('Message (offline)')).toBeInTheDocument();
+      // Should not fire failing Supabase message queries while offline
+      expect(fromSpy).not.toHaveBeenCalledWith('messages');
+
+      unmount();
+      channelSpy.mockRestore();
+      removeChannelSpy.mockRestore();
+      fromSpy.mockRestore();
+    });
+
+    it('delays showing the offline indicator until 10 continuous minutes offline and clears immediately online', () => {
+      vi.useFakeTimers();
+      try {
+        const navSpy = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(true);
+
+        const Probe: React.FC = () => {
+          const { isOnline, showOfflineIndicator } = useOnlineStatus();
+          return React.createElement(
+            'div',
+            null,
+            React.createElement('span', { 'data-testid': 'online-state' }, String(isOnline)),
+            React.createElement('span', { 'data-testid': 'offline-banner' }, String(showOfflineIndicator))
+          );
+        };
+
+        const { unmount } = render(React.createElement(Probe));
+        expect(screen.getByTestId('online-state')).toHaveTextContent('true');
+        expect(screen.getByTestId('offline-banner')).toHaveTextContent('false');
+
+        // Go offline -> immediate offline state is true (!isOnline), but "You are offline" stays hidden for 10 mins
+        navSpy.mockReturnValue(false);
+        act(() => {
+          window.dispatchEvent(new Event('offline'));
+        });
+        expect(screen.getByTestId('online-state')).toHaveTextContent('false');
+        expect(screen.getByTestId('offline-banner')).toHaveTextContent('false');
+
+        // Advance 9 minutes 59 seconds -> still hidden
+        act(() => {
+          vi.advanceTimersByTime(OFFLINE_INDICATOR_DELAY_MS - 1000);
+        });
+        expect(screen.getByTestId('offline-banner')).toHaveTextContent('false');
+
+        // Advance past 10 minutes -> "You are offline" indicator flips true
+        act(() => {
+          vi.advanceTimersByTime(1500);
+        });
+        expect(screen.getByTestId('offline-banner')).toHaveTextContent('true');
+
+        // Return online -> immediately hides offline indicator and resets timer
+        navSpy.mockReturnValue(true);
+        act(() => {
+          window.dispatchEvent(new Event('online'));
+        });
+        expect(screen.getByTestId('offline-banner')).toHaveTextContent('false');
+
+        unmount();
+        navSpy.mockRestore();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });
