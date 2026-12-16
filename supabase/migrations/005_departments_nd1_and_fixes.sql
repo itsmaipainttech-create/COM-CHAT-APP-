@@ -634,8 +634,8 @@ declare
   me uuid := auth.uid();
   clean_adm text := trim(coalesce(p_admission_number, ''));
   norm_adm text := lower(regexp_replace(trim(coalesce(p_admission_number, '')), '\s+', '', 'g'));
-  taken_by uuid;
-  roster_rec record;
+  taken_by uuid := null;
+  roster_serial integer := null;
   claimed_msgs integer := 0;
 begin
   if me is null then
@@ -658,15 +658,22 @@ begin
     return jsonb_build_object('ok', false, 'error', 'This admission number is already linked to another account.');
   end if;
 
-  select serial_number, full_name, avatar_url into roster_rec
-  from public.student_roster
-  where admission_number_normalized = norm_adm
-  limit 1;
+  begin
+    select serial_number into roster_serial
+    from public.student_roster
+    where admission_number_normalized = norm_adm
+    limit 1;
+    if not found then
+      roster_serial := null;
+    end if;
+  exception when others then
+    roster_serial := null;
+  end;
 
   update public.profiles
   set
     admission_number = clean_adm,
-    serial_number = coalesce(serial_number, roster_rec.serial_number)
+    serial_number = coalesce(serial_number, roster_serial)
   where id = me;
 
   claimed_msgs := public.deliver_pending_messages_for_user(me);

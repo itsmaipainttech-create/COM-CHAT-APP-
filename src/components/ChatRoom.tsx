@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   BarChart3,
+  BellOff,
   Bold,
   Camera,
   Check,
@@ -14,6 +15,7 @@ import {
   Forward,
   Image as ImageIcon,
   Italic,
+  Lock,
   Mic,
   MoreVertical,
   Paperclip,
@@ -30,15 +32,18 @@ import {
   Smile,
   Sparkles,
   Square,
+  Star,
   Strikethrough,
   Timer,
   Trash2,
+  Unlock,
   User,
   UserX,
   Video,
   Volume2,
   VolumeX,
   X,
+  Zap,
   AlertCircle,
   Download,
   Megaphone,
@@ -95,6 +100,27 @@ import {
   mergeCachedAndRemoteMessages,
   saveCachedChatMessages,
 } from '../lib/offlineChatCache';
+import {
+  addScheduledMessage,
+  deleteQuickReply,
+  encodeSilentBody,
+  getDueScheduledMessages,
+  isChatLocked,
+  isSpeechSupported,
+  loadQuickReplies,
+  loadScheduledMessages,
+  loadStarredMessages,
+  lockChatWithPin,
+  parseSilentBody,
+  removeChatLock,
+  removeScheduledMessage,
+  saveCustomQuickReply,
+  speakMessageText,
+  stopSpeakingMessage,
+  toggleStarMessage,
+  type QuickReplyTemplate,
+  type ScheduledMessageItem,
+} from '../lib/plusFeatures';
 import type {
   AppRole,
   ConversationSummary,
@@ -186,6 +212,33 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   ]);
   const [announcedBy, setAnnouncedBy] = useState(currentUser.full_name || '');
 
+  // Plus Features State: Scheduled, Starred, Quick Replies, Silent Send, TTS Listen, Chat PIN Lock
+  const [silentMode, setSilentMode] = useState(false);
+  const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
+  const [customScheduleAt, setCustomScheduleAt] = useState(() => {
+    const t = new Date(Date.now() + 30 * 60 * 1000);
+    t.setMinutes(t.getMinutes() - t.getTimezoneOffset());
+    return t.toISOString().slice(0, 16);
+  });
+  const [scheduledItems, setScheduledItems] = useState<ScheduledMessageItem[]>(() =>
+    loadScheduledMessages(currentUser.id, conversation.id)
+  );
+  const [starredIdSet, setStarredIdSet] = useState<Set<string>>(
+    () => new Set(loadStarredMessages(currentUser.id).map((s) => s.id))
+  );
+  const [quickRepliesOpen, setQuickRepliesOpen] = useState(false);
+  const [quickReplies, setQuickReplies] = useState<QuickReplyTemplate[]>(() =>
+    loadQuickReplies(currentUser.id)
+  );
+  const [addingQuickReply, setAddingQuickReply] = useState(false);
+  const [newQuickShortcut, setNewQuickShortcut] = useState('');
+  const [newQuickLabel, setNewQuickLabel] = useState('');
+  const [newQuickText, setNewQuickText] = useState('');
+  const [chatLocked, setChatLocked] = useState(() => isChatLocked(currentUser.id, conversation.id));
+  const [chatLockModalOpen, setChatLockModalOpen] = useState(false);
+  const [chatLockPinInput, setChatLockPinInput] = useState('');
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -246,11 +299,17 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   useEffect(() => {
     setDisappearingSeconds(conversation.disappearing_seconds ?? null);
-  }, [conversation.id, conversation.disappearing_seconds]);
+    setScheduledItems(loadScheduledMessages(currentUser.id, conversation.id));
+    setChatLocked(isChatLocked(currentUser.id, conversation.id));
+    setStarredIdSet(new Set(loadStarredMessages(currentUser.id).map((s) => s.id)));
+  }, [conversation.id, conversation.disappearing_seconds, currentUser.id]);
 
   useEffect(() => {
     const t = window.setInterval(() => setNowMs(Date.now()), 30_000);
-    return () => clearInterval(t);
+    return () => {
+      clearInterval(t);
+      stopSpeakingMessage();
+    };
   }, []);
 
   useEffect(() => {
@@ -749,6 +808,210 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     });
   };
 
+  const dispatchTextMessage = useCallback(
+    async (
+      rawBody: string,
+      opts?: { silent?: boolean; replyToId?: string | null }
+    ) => {
+      const encodedBody = encodeSilentBody(rawBody, Boolean(opts?.silent));
+      if (!encodedBody || !canPost) return;
+
+      const clientMsgId = crypto.randomUUID();
+      const nowIso = new Date().toISOString();
+
+      const optimisticMsg: MessageRecord = {
+        id: clientMsgId,
+        conversation_id: conversation.id,
+        sender_id: currentUser.id,
+        message_type: 'text',
+        body: encodedBody,
+        reply_to_message_id: opts?.replyToId || null,
+        forwarded_from_message_id: null,
+        is_edited: false,
+        edited_at: null,
+        is_deleted_for_everyone: false,
+        deleted_at: null,
+        client_msg_id: clientMsgId,
+        created_at: nowIso,
+        sender: currentUser,
+        reactions: [],
+        receipts: [],
+        local_status: isOnline ? 'sending' : 'pending',
+      };
+
+      setMessages((prev) => [...prev, optimisticMsg]);
+      setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 15);
+
+      if (!isOnline) {
+        enqueueOutgoingMessage({
+          clientMsgId,
+          conversationId: conversation.id,
+          senderId: currentUser.id,
+          body: encodedBody,
+          replyToMessageId: opts?.replyToId || null,
+          createdAt: nowIso,
+        });
+        return;
+      }
+
+      try {
+        const expiresAtIso =
+          disappearingSeconds && disappearingSeconds > 0
+            ? new Date(Date.now() + disappearingSeconds * 1000).toISOString()
+            : null;
+
+        let insRes = await supabase
+          .from('messages')
+          .insert({
+            conversation_id: conversation.id,
+            sender_id: currentUser.id,
+            message_type: 'text',
+            body: encodedBody,
+            reply_to_message_id: opts?.replyToId || null,
+            client_msg_id: clientMsgId,
+            ...(expiresAtIso ? { expires_at: expiresAtIso } : {}),
+          })
+          .select(
+            `*,
+             sender:profiles!messages_sender_id_fkey(id, full_name, avatar_url, admission_number)`
+          )
+          .single();
+
+        if (insRes.error && /expires_at/i.test(insRes.error.message)) {
+          insRes = await supabase
+            .from('messages')
+            .insert({
+              conversation_id: conversation.id,
+              sender_id: currentUser.id,
+              message_type: 'text',
+              body: encodedBody,
+              reply_to_message_id: opts?.replyToId || null,
+              client_msg_id: clientMsgId,
+            })
+            .select(
+              `*,
+               sender:profiles!messages_sender_id_fkey(id, full_name, avatar_url, admission_number)`
+            )
+            .single();
+        }
+
+        if (insRes.error) throw insRes.error;
+        const insertedRow = insRes.data;
+
+        if (insertedRow) {
+          const realMsg: MessageRecord = {
+            ...(insertedRow as MessageRecord),
+            attachments: [],
+            reactions: [],
+            receipts: [],
+          };
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === clientMsgId || m.client_msg_id === clientMsgId ? realMsg : m
+            )
+          );
+        }
+
+        // Skip loud push notifications if Silent Send was enabled
+        if (!opts?.silent) {
+          const cleanPreview = parseSilentBody(encodedBody).displayBody;
+          const mentionedIds = extractMentionedIds(cleanPreview, mentionCandidates).filter(
+            (id) => id !== currentUser.id
+          );
+          if (mentionedIds.length > 0) {
+            const notifDeptId = isGroup
+              ? conversation.group?.department_id ?? null
+              : currentUser.department_id && currentUser.department_id !== 'default-cs'
+                ? currentUser.department_id
+                : null;
+            const notifLevel = isGroup
+              ? conversation.group?.programme_level || currentUser.programme_level || 'ND 2'
+              : currentUser.programme_level || 'ND 2';
+            void supabase.from('notifications').insert(
+              mentionedIds.map((rid) => ({
+                recipient_id: rid,
+                actor_id: currentUser.id,
+                notification_type: 'mention',
+                title: `${currentUser.full_name} mentioned you${isGroup ? ` in ${chatTitle}` : ''}`,
+                body: formatMessagePreview(cleanPreview).slice(0, 140),
+                entity_type: 'conversation',
+                entity_id: conversation.id,
+                department_id: notifDeptId,
+                programme_level: notifLevel,
+              }))
+            );
+            void triggerRemotePush({
+              recipientIds: mentionedIds,
+              title: `${currentUser.full_name} mentioned you`,
+              body: formatMessagePreview(cleanPreview).slice(0, 120),
+              url: `/?chat=${conversation.id}`,
+              notificationType: 'mention',
+              tag: `mention-${conversation.id}`,
+            });
+          } else if (!isGroup && conversation.other_user) {
+            void triggerRemotePush({
+              recipientIds: [conversation.other_user.id],
+              title: currentUser.full_name,
+              body: formatMessagePreview(cleanPreview).slice(0, 120),
+              url: `/?chat=${conversation.id}`,
+              notificationType: 'message',
+              tag: `chat-${conversation.id}`,
+            });
+          }
+        }
+        debouncedRefreshConversations();
+      } catch (err) {
+        enqueueOutgoingMessage({
+          clientMsgId,
+          conversationId: conversation.id,
+          senderId: currentUser.id,
+          body: encodedBody,
+          replyToMessageId: opts?.replyToId || null,
+          createdAt: nowIso,
+        });
+        updateQueuedMessageStatus(clientMsgId, 'failed', err instanceof Error ? err.message : 'Send failed');
+        setMessages((prev) =>
+          prev.map((m) => (m.id === clientMsgId ? { ...m, local_status: 'failed' } : m))
+        );
+      }
+    },
+    [
+      canPost,
+      chatTitle,
+      conversation.group?.department_id,
+      conversation.group?.programme_level,
+      conversation.id,
+      conversation.other_user,
+      currentUser,
+      debouncedRefreshConversations,
+      disappearingSeconds,
+      isGroup,
+      isOnline,
+      mentionCandidates,
+    ]
+  );
+
+  // Scheduled messages automatic dispatcher
+  useEffect(() => {
+    const flushDue = () => {
+      const due = getDueScheduledMessages(currentUser.id).filter(
+        (m) => m.conversationId === conversation.id
+      );
+      if (due.length === 0) return;
+      for (const item of due) {
+        removeScheduledMessage(currentUser.id, item.id);
+        void dispatchTextMessage(item.body, {
+          silent: item.silent,
+          replyToId: item.replyToMessageId,
+        });
+      }
+      setScheduledItems(loadScheduledMessages(currentUser.id, conversation.id));
+    };
+    flushDue();
+    const timer = window.setInterval(flushDue, 5000);
+    return () => window.clearInterval(timer);
+  }, [conversation.id, currentUser.id, dispatchTextMessage]);
+
   const handleSendText = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const trimmed = composerText.trim();
@@ -776,166 +1039,40 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       return;
     }
 
-    const clientMsgId = crypto.randomUUID();
-    const nowIso = new Date().toISOString();
     setComposerText('');
     const currentReply = replyTo;
+    const isSilent = silentMode;
     setReplyTo(null);
     setShowEmojiPicker(false);
+    setQuickRepliesOpen(false);
+    setSilentMode(false);
 
-    const optimisticMsg: MessageRecord = {
-      id: clientMsgId,
-      conversation_id: conversation.id,
-      sender_id: currentUser.id,
-      message_type: 'text',
-      body: trimmed,
-      reply_to_message_id: currentReply?.id || null,
-      forwarded_from_message_id: null,
-      is_edited: false,
-      edited_at: null,
-      is_deleted_for_everyone: false,
-      deleted_at: null,
-      client_msg_id: clientMsgId,
-      created_at: nowIso,
-      sender: currentUser,
-      reactions: [],
-      receipts: [],
-      local_status: isOnline ? 'sending' : 'pending',
-    };
+    await dispatchTextMessage(trimmed, {
+      silent: isSilent,
+      replyToId: currentReply?.id || null,
+    });
+  };
 
-    // Instant optimistic render before network call finishes
-    setMessages((prev) => [...prev, optimisticMsg]);
-    setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 15);
-
-    if (!isOnline) {
-      enqueueOutgoingMessage({
-        clientMsgId,
-        conversationId: conversation.id,
-        senderId: currentUser.id,
-        body: trimmed,
-        replyToMessageId: currentReply?.id || null,
-        createdAt: nowIso,
-      });
+  const handleScheduleSend = (sendAtDate: Date) => {
+    const trimmed = composerText.trim();
+    if (!trimmed) {
+      setErrorMsg('Type a message first before scheduling it.');
+      setScheduleModalOpen(false);
       return;
     }
-
-    try {
-      const expiresAtIso =
-        disappearingSeconds && disappearingSeconds > 0
-          ? new Date(Date.now() + disappearingSeconds * 1000).toISOString()
-          : null;
-
-      let insRes = await supabase
-        .from('messages')
-        .insert({
-          conversation_id: conversation.id,
-          sender_id: currentUser.id,
-          message_type: 'text',
-          body: trimmed,
-          reply_to_message_id: currentReply?.id || null,
-          client_msg_id: clientMsgId,
-          ...(expiresAtIso ? { expires_at: expiresAtIso } : {}),
-        })
-        .select(
-          `*,
-           sender:profiles!messages_sender_id_fkey(id, full_name, avatar_url, admission_number)`
-        )
-        .single();
-
-      if (insRes.error && /expires_at/i.test(insRes.error.message)) {
-        insRes = await supabase
-          .from('messages')
-          .insert({
-            conversation_id: conversation.id,
-            sender_id: currentUser.id,
-            message_type: 'text',
-            body: trimmed,
-            reply_to_message_id: currentReply?.id || null,
-            client_msg_id: clientMsgId,
-          })
-          .select(
-            `*,
-             sender:profiles!messages_sender_id_fkey(id, full_name, avatar_url, admission_number)`
-          )
-          .single();
-      }
-
-      if (insRes.error) throw insRes.error;
-      const insertedRow = insRes.data;
-
-      if (insertedRow) {
-        const realMsg: MessageRecord = {
-          ...(insertedRow as MessageRecord),
-          attachments: [],
-          reactions: [],
-          receipts: [],
-        };
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === clientMsgId || m.client_msg_id === clientMsgId ? realMsg : m
-          )
-        );
-      }
-
-      // Trigger remote push & @mention notifications (non-blocking)
-      const mentionedIds = extractMentionedIds(trimmed, mentionCandidates).filter(
-        (id) => id !== currentUser.id
-      );
-      if (mentionedIds.length > 0) {
-        const notifDeptId = isGroup
-          ? conversation.group?.department_id ?? null
-          : currentUser.department_id && currentUser.department_id !== 'default-cs'
-            ? currentUser.department_id
-            : null;
-        const notifLevel = isGroup
-          ? conversation.group?.programme_level || currentUser.programme_level || 'ND 2'
-          : currentUser.programme_level || 'ND 2';
-        void supabase.from('notifications').insert(
-          mentionedIds.map((rid) => ({
-            recipient_id: rid,
-            actor_id: currentUser.id,
-            notification_type: 'mention',
-            title: `${currentUser.full_name} mentioned you${isGroup ? ` in ${chatTitle}` : ''}`,
-            body: formatMessagePreview(trimmed).slice(0, 140),
-            entity_type: 'conversation',
-            entity_id: conversation.id,
-            department_id: notifDeptId,
-            programme_level: notifLevel,
-          }))
-        );
-        void triggerRemotePush({
-          recipientIds: mentionedIds,
-          title: `${currentUser.full_name} mentioned you`,
-          body: formatMessagePreview(trimmed).slice(0, 120),
-          url: `/?chat=${conversation.id}`,
-          notificationType: 'mention',
-          tag: `mention-${conversation.id}`,
-        });
-      } else if (!isGroup && conversation.other_user) {
-        void triggerRemotePush({
-          recipientIds: [conversation.other_user.id],
-          title: currentUser.full_name,
-          body: formatMessagePreview(trimmed).slice(0, 120),
-          url: `/?chat=${conversation.id}`,
-          notificationType: 'message',
-          tag: `chat-${conversation.id}`,
-        });
-      }
-      debouncedRefreshConversations();
-    } catch (err) {
-      enqueueOutgoingMessage({
-        clientMsgId,
-        conversationId: conversation.id,
-        senderId: currentUser.id,
-        body: trimmed,
-        replyToMessageId: currentReply?.id || null,
-        createdAt: nowIso,
-      });
-      updateQueuedMessageStatus(clientMsgId, 'failed', err instanceof Error ? err.message : 'Send failed');
-      setMessages((prev) =>
-        prev.map((m) => (m.id === clientMsgId ? { ...m, local_status: 'failed' } : m))
-      );
-    }
+    addScheduledMessage({
+      userId: currentUser.id,
+      conversationId: conversation.id,
+      body: trimmed,
+      sendAt: sendAtDate.toISOString(),
+      silent: silentMode,
+      replyToMessageId: replyTo?.id || null,
+    });
+    setScheduledItems(loadScheduledMessages(currentUser.id, conversation.id));
+    setComposerText('');
+    setReplyTo(null);
+    setSilentMode(false);
+    setScheduleModalOpen(false);
   };
 
   const handleSendPoll = async (e: React.FormEvent) => {
@@ -1789,6 +1926,63 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               </button>
             )}
 
+            {singleSelectedMsg && !singleSelectedMsg.is_deleted_for_everyone && (
+              <button
+                type="button"
+                onClick={() => {
+                  const cleanText = parseSilentBody(singleSelectedMsg.body).displayBody;
+                  const res = toggleStarMessage(currentUser.id, {
+                    id: singleSelectedMsg.id,
+                    conversationId: conversation.id,
+                    chatTitle,
+                    senderName: singleSelectedMsg.sender?.full_name || chatTitle,
+                    body: formatMessagePreview(cleanText, singleSelectedMsg.message_type),
+                    messageType: singleSelectedMsg.message_type,
+                    createdAt: singleSelectedMsg.created_at,
+                  });
+                  setStarredIdSet(new Set(res.items.map((i) => i.id)));
+                  clearSelection();
+                }}
+                aria-label={starredIdSet.has(singleSelectedMsg.id) ? 'Unstar message' : 'Star message'}
+                title={starredIdSet.has(singleSelectedMsg.id) ? 'Unstar message' : 'Bookmark message'}
+                className="p-2 rounded-full hover:bg-white/10 w-10 h-10 flex items-center justify-center cursor-pointer"
+              >
+                <Star
+                  className={`w-4.5 h-4.5 ${
+                    starredIdSet.has(singleSelectedMsg.id) ? 'fill-amber-400 text-amber-400' : ''
+                  }`}
+                />
+              </button>
+            )}
+
+            {singleSelectedMsg &&
+              singleSelectedMsg.body &&
+              !singleSelectedMsg.is_deleted_for_everyone &&
+              isSpeechSupported() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (speakingMsgId === singleSelectedMsg.id) {
+                      stopSpeakingMessage();
+                      setSpeakingMsgId(null);
+                    } else {
+                      const clean = formatMessagePreview(
+                        parseSilentBody(singleSelectedMsg.body).displayBody,
+                        singleSelectedMsg.message_type
+                      );
+                      setSpeakingMsgId(singleSelectedMsg.id);
+                      speakMessageText(clean, () => setSpeakingMsgId(null));
+                    }
+                    clearSelection();
+                  }}
+                  aria-label="Listen aloud"
+                  title="Listen aloud"
+                  className="p-2 rounded-full hover:bg-white/10 w-10 h-10 flex items-center justify-center cursor-pointer"
+                >
+                  <Volume2 className="w-4.5 h-4.5" />
+                </button>
+              )}
+
             {singleSelectedMsg && canPinOrModerate && !singleSelectedMsg.is_deleted_for_everyone && (
               <button
                 type="button"
@@ -1847,7 +2041,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          void navigator.clipboard?.writeText(singleSelectedMsg.body || '');
+                          void navigator.clipboard?.writeText(
+                            parseSilentBody(singleSelectedMsg.body).displayBody
+                          );
                           clearSelection();
                         }}
                         className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
@@ -1866,7 +2062,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                           onClick={() => {
                             setReplyTo(null);
                             setEditingMsg(singleSelectedMsg);
-                            setComposerText(singleSelectedMsg.body || '');
+                            setComposerText(parseSilentBody(singleSelectedMsg.body).displayBody);
                             clearSelection();
                           }}
                           className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
@@ -1882,7 +2078,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            const txt = singleSelectedMsg.body || '';
+                            const txt = parseSilentBody(singleSelectedMsg.body).displayBody;
                             clearSelection();
                             onAskAI(txt);
                           }}
@@ -2035,6 +2231,29 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       <span className="text-[10px] font-semibold text-[#087A45]">
                         {DISAPPEARING_OPTIONS.find((o) => o.seconds === disappearingSeconds)?.label || 'Off'}
                       </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowChatMenu(false);
+                        if (chatLocked) {
+                          removeChatLock(currentUser.id, conversation.id);
+                          setChatLocked(false);
+                          window.dispatchEvent(new Event('zacast-chat-locks-updated'));
+                          setErrorMsg('Chat PIN lock removed for this conversation.');
+                        } else {
+                          setChatLockPinInput('');
+                          setChatLockModalOpen(true);
+                        }
+                      }}
+                      className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
+                    >
+                      {chatLocked ? (
+                        <Unlock className="w-3.5 h-3.5 text-[#087A45]" />
+                      ) : (
+                        <Lock className="w-3.5 h-3.5 text-[#087A45]" />
+                      )}
+                      {chatLocked ? 'Remove chat PIN lock' : 'Lock chat with PIN'}
                     </button>
                     <button
                       type="button"
@@ -2625,20 +2844,23 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                             );
                           }
 
-                          if (msg.body && msg.message_type !== 'voice') {
-                            const emojiCount = getStandaloneEmojiCount(msg.body);
-                            if (emojiCount > 0) {
+                          {(() => {
+                            const { displayBody } = parseSilentBody(msg.body);
+                            if (displayBody && msg.message_type !== 'voice') {
+                              const emojiCount = getStandaloneEmojiCount(displayBody);
+                              if (emojiCount > 0) {
+                                return (
+                                  <p className="chat-jumbo-emojis select-text py-0.5">{displayBody.trim()}</p>
+                                );
+                              }
                               return (
-                                <p className="chat-jumbo-emojis select-text py-0.5">{msg.body.trim()}</p>
+                                <p className="chat-message-text whitespace-pre-wrap break-words">
+                                  <FormattedMessageText text={displayBody} mentionNames={mentionNames} />
+                                </p>
                               );
                             }
-                            return (
-                              <p className="chat-message-text whitespace-pre-wrap break-words">
-                                <FormattedMessageText text={msg.body} mentionNames={mentionNames} />
-                              </p>
-                            );
-                          }
-                          return null;
+                            return null;
+                          })()}
                         })()}
                       </>
                     )}
@@ -2671,8 +2893,14 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                         </div>
                       )}
 
-                    {/* Footer: edited, time, delivery ticks, select trigger */}
+                    {/* Footer: starred, silent, edited, time, delivery ticks, select trigger */}
                     <div className="mt-1 flex items-center justify-end gap-1.5 text-[10px] text-slate-500 dark:text-slate-400">
+                      {parseSilentBody(msg.body).isSilent && (
+                        <BellOff className="w-3 h-3 text-slate-400" aria-label="Sent silently" />
+                      )}
+                      {starredIdSet.has(msg.id) && (
+                        <Star className="w-3 h-3 text-amber-500 fill-amber-500" aria-label="Starred" />
+                      )}
                       {msg.is_edited && <span>Edited</span>}
                       <span>{formatTimeShort(msg.created_at)}</span>
 
@@ -2933,6 +3161,179 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         )}
       </AnimatePresence>
 
+      {/* Speaking Aloud Banner */}
+      {speakingMsgId && (
+        <div className="relative z-10 flex items-center justify-between gap-2 px-4 py-1.5 bg-[#0B2348] text-white text-xs">
+          <span className="inline-flex items-center gap-1.5 font-semibold">
+            <Volume2 className="w-3.5 h-3.5 text-emerald-300 animate-pulse" /> Reading message aloud...
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              stopSpeakingMessage();
+              setSpeakingMsgId(null);
+            }}
+            className="text-xs font-bold text-amber-300 hover:underline cursor-pointer"
+          >
+            Stop
+          </button>
+        </div>
+      )}
+
+      {/* Pending Scheduled Messages Bar */}
+      {scheduledItems.length > 0 && (
+        <div className="relative z-10 flex items-center justify-between gap-2 px-3.5 py-2 bg-[#E6F4EC] dark:bg-[#005C4B]/40 border-t border-[#087A45]/20 dark:border-[#00A884]/30 text-xs">
+          <div className="min-w-0 flex items-center gap-2">
+            <Clock className="w-3.5 h-3.5 text-[#087A45] dark:text-[#00A884] shrink-0" />
+            <span className="truncate text-[#0B2348] dark:text-[#E9EDEF] font-semibold">
+              {scheduledItems.length} scheduled · Next at {formatTimeShort(scheduledItems[0].sendAt)}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                const first = scheduledItems[0];
+                removeScheduledMessage(currentUser.id, first.id);
+                setScheduledItems(loadScheduledMessages(currentUser.id, conversation.id));
+                void dispatchTextMessage(first.body, {
+                  silent: first.silent,
+                  replyToId: first.replyToMessageId,
+                });
+              }}
+              className="text-[11px] font-bold text-[#087A45] dark:text-[#00A884] hover:underline cursor-pointer"
+            >
+              Send now
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                removeScheduledMessage(currentUser.id, scheduledItems[0].id);
+                setScheduledItems(loadScheduledMessages(currentUser.id, conversation.id));
+              }}
+              className="text-[11px] font-semibold text-red-600 hover:underline cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Reply Templates Sheet (Triggered via Zap button or typing '/') */}
+      <AnimatePresence>
+        {canPost && !recording && quickRepliesOpen && (
+          <motion.div
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 10 }}
+            transition={{ duration: 0.15 }}
+            className="relative z-30 mx-2 sm:mx-4 mb-1.5 rounded-2xl bg-white dark:bg-[#202C33] border border-slate-200 dark:border-[#2A3942] shadow-xl p-3 space-y-2.5 max-h-72 overflow-y-auto scroll-smooth-touch"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-[#0B2348] dark:text-[#E9EDEF] inline-flex items-center gap-1.5">
+                <Zap className="w-3.5 h-3.5 text-[#087A45] dark:text-[#00A884]" /> Quick Reply Templates
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAddingQuickReply((v) => !v)}
+                  className="text-[11px] font-bold text-[#087A45] dark:text-[#00A884] hover:underline cursor-pointer"
+                >
+                  {addingQuickReply ? 'Done' : '+ New template'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuickRepliesOpen(false)}
+                  className="p-1 text-slate-400 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {addingQuickReply && (
+              <div className="rounded-xl bg-slate-50 dark:bg-[#111B21] p-2.5 space-y-2 border border-slate-200 dark:border-[#2A3942]">
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={newQuickShortcut}
+                    onChange={(e) => setNewQuickShortcut(e.target.value)}
+                    placeholder="/shortcut"
+                    className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-[#2A3942] bg-white dark:bg-[#202C33] text-xs"
+                  />
+                  <input
+                    type="text"
+                    value={newQuickLabel}
+                    onChange={(e) => setNewQuickLabel(e.target.value)}
+                    placeholder="Label (e.g. Lab)"
+                    className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-[#2A3942] bg-white dark:bg-[#202C33] text-xs"
+                  />
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newQuickText}
+                    onChange={(e) => setNewQuickText(e.target.value)}
+                    placeholder="Full quick reply message..."
+                    className="flex-1 min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-[#2A3942] bg-white dark:bg-[#202C33] text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newQuickText.trim()) return;
+                      setQuickReplies(
+                        saveCustomQuickReply(currentUser.id, {
+                          shortcut: newQuickShortcut || '/custom',
+                          label: newQuickLabel || 'Custom',
+                          text: newQuickText,
+                        })
+                      );
+                      setNewQuickShortcut('');
+                      setNewQuickLabel('');
+                      setNewQuickText('');
+                      setAddingQuickReply(false);
+                    }}
+                    className="min-h-[36px] px-3 rounded-lg bg-[#087A45] text-white text-xs font-bold cursor-pointer shrink-0"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="divide-y divide-slate-100 dark:divide-[#2A3942]">
+              {quickReplies.map((qr) => (
+                <div key={qr.id} className="py-2 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setComposerText(qr.text);
+                      setQuickRepliesOpen(false);
+                      composerTextareaRef.current?.focus();
+                    }}
+                    className="flex-1 min-w-0 text-left hover:opacity-80 cursor-pointer"
+                  >
+                    <p className="text-xs font-bold text-[#087A45] dark:text-[#00A884]">
+                      {qr.shortcut} · {qr.label}
+                    </p>
+                    <p className="text-xs text-slate-700 dark:text-[#E9EDEF] truncate">{qr.text}</p>
+                  </button>
+                  {!qr.isDefault && (
+                    <button
+                      type="button"
+                      onClick={() => setQuickReplies(deleteQuickReply(currentUser.id, qr.id))}
+                      className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Multi-line Auto-Wrapping WhatsApp-style Composer */}
       {canPost ? (
         <form
@@ -3016,6 +3417,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   setComposerText(val);
                   autoResizeComposer(e.target);
                   detectMentionTrigger(val, e.target.selectionStart ?? val.length);
+                  if (val === '/') {
+                    setQuickRepliesOpen(true);
+                  } else if (!val.startsWith('/')) {
+                    if (quickRepliesOpen && !val.trim()) setQuickRepliesOpen(false);
+                  }
                   emitTyping();
                 }}
                 onSelect={syncTextareaSelection}
@@ -3035,9 +3441,47 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     void handleSendText();
                   }
                 }}
-                placeholder={isOnline ? 'Message (type @ to mention)' : 'Message (queued offline)...'}
+                placeholder={
+                  silentMode
+                    ? 'Silent message (no push chime)...'
+                    : isOnline
+                      ? 'Message (@ mention, / quick reply)'
+                      : 'Message (queued offline)...'
+                }
                 className="flex-1 min-w-0 resize-none bg-transparent text-sm leading-5 py-2 px-1 text-slate-900 dark:text-[#E9EDEF] placeholder-slate-400 dark:placeholder-[#8696A0] focus:outline-none max-h-32 overflow-y-auto break-words"
               />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowEmojiPicker(false);
+                  setShowAttachMenu(false);
+                  setQuickRepliesOpen((s) => !s);
+                }}
+                aria-label="Quick replies"
+                title="Quick reply templates (/)"
+                className={`p-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-[#374248] w-8 h-9 shrink-0 flex items-center justify-center cursor-pointer ${
+                  quickRepliesOpen
+                    ? 'text-[#087A45] dark:text-[#00A884] bg-[#E6F4EC] dark:bg-[#005C4B]/40'
+                    : 'text-slate-500 dark:text-[#8696A0]'
+                }`}
+              >
+                <Zap className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSilentMode((s) => !s)}
+                aria-label="Toggle silent send"
+                title={silentMode ? 'Silent mode ON (tap to turn off)' : 'Send silently without push chime'}
+                className={`p-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-[#374248] w-8 h-9 shrink-0 flex items-center justify-center cursor-pointer ${
+                  silentMode
+                    ? 'text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/50'
+                    : 'text-slate-500 dark:text-[#8696A0]'
+                }`}
+              >
+                <BellOff className="w-4 h-4" />
+              </button>
 
               <button
                 type="button"
@@ -3056,7 +3500,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 <Paperclip className="w-4.5 h-4.5" />
               </button>
 
-              {composerText.trim().length === 0 && (
+              {composerText.trim().length === 0 ? (
                 <button
                   type="button"
                   onClick={() => cameraInputRef.current?.click()}
@@ -3065,6 +3509,18 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 >
                   <Camera className="w-4.5 h-4.5" />
                 </button>
+              ) : (
+                !editingMsg && (
+                  <button
+                    type="button"
+                    onClick={() => setScheduleModalOpen(true)}
+                    aria-label="Schedule message"
+                    title="Schedule send"
+                    className="p-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-[#374248] w-9 h-9 shrink-0 flex items-center justify-center text-[#087A45] dark:text-[#00A884] cursor-pointer"
+                  >
+                    <Clock className="w-4.5 h-4.5" />
+                  </button>
+                )
               )}
             </div>
           )}
@@ -3617,6 +4073,168 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           </form>
         </div>
       )}
+
+      {/* Schedule Send Modal */}
+      <AnimatePresence>
+        {scheduleModalOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setScheduleModalOpen(false)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-xs rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-5 shadow-xl space-y-3.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> Schedule Message
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setScheduleModalOpen(false)}
+                  className="p-1 text-slate-400 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                {[
+                  { label: 'In 15 minutes', date: new Date(Date.now() + 15 * 60 * 1000) },
+                  { label: 'In 1 hour', date: new Date(Date.now() + 60 * 60 * 1000) },
+                  {
+                    label: 'Tonight 8:00 PM',
+                    date: (() => {
+                      const d = new Date();
+                      d.setHours(20, 0, 0, 0);
+                      if (d.getTime() <= Date.now()) d.setDate(d.getDate() + 1);
+                      return d;
+                    })(),
+                  },
+                  {
+                    label: 'Tomorrow 8:00 AM',
+                    date: (() => {
+                      const d = new Date();
+                      d.setDate(d.getDate() + 1);
+                      d.setHours(8, 0, 0, 0);
+                      return d;
+                    })(),
+                  },
+                ].map((opt) => (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    onClick={() => handleScheduleSend(opt.date)}
+                    className="w-full min-h-[40px] px-3.5 rounded-xl border border-slate-200 dark:border-[#2A3942] hover:bg-[#E6F4EC] dark:hover:bg-[#202C33] text-left text-xs font-semibold text-[#0B2348] dark:text-[#E9EDEF] flex items-center justify-between cursor-pointer"
+                  >
+                    <span>{opt.label}</span>
+                    <span className="text-[11px] text-slate-500">
+                      {opt.date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 dark:border-[#222D34] space-y-2">
+                <label className="block text-[11px] font-semibold text-slate-500">
+                  Or pick custom date &amp; time
+                </label>
+                <input
+                  type="datetime-local"
+                  value={customScheduleAt}
+                  onChange={(e) => setCustomScheduleAt(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const parsed = new Date(customScheduleAt);
+                    if (Number.isNaN(parsed.getTime())) return;
+                    handleScheduleSend(parsed);
+                  }}
+                  className="w-full min-h-[42px] rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-bold cursor-pointer"
+                >
+                  Schedule Custom Time
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Per-Chat Secret PIN Lock Modal */}
+      <AnimatePresence>
+        {chatLockModalOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setChatLockModalOpen(false)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+          >
+            <motion.form
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              onClick={(e) => e.stopPropagation()}
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!/^\d{4}$/.test(chatLockPinInput)) {
+                  setErrorMsg('Enter a valid 4-digit PIN.');
+                  return;
+                }
+                lockChatWithPin(currentUser.id, conversation.id, chatLockPinInput);
+                setChatLocked(true);
+                setChatLockModalOpen(false);
+                window.dispatchEvent(new Event('zacast-chat-locks-updated'));
+                setErrorMsg('Chat locked! A 4-digit PIN is now required to open this conversation.');
+              }}
+              className="w-full max-w-xs rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-5 shadow-xl space-y-4"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> Lock This Chat
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setChatLockModalOpen(false)}
+                  className="p-1 text-slate-400 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-[#8696A0]">
+                Choose a 4-digit PIN to hide message previews and protect this chat.
+              </p>
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={4}
+                pattern="\d{4}"
+                required
+                autoFocus
+                value={chatLockPinInput}
+                onChange={(e) => setChatLockPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                placeholder="••••"
+                aria-label="Set 4-digit chat PIN"
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-base tracking-[0.45em] text-center font-mono"
+              />
+              <button
+                type="submit"
+                className="w-full min-h-[44px] rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-bold cursor-pointer"
+              >
+                Enable Chat Lock
+              </button>
+            </motion.form>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

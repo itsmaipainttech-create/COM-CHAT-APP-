@@ -7,6 +7,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Bell,
   BookOpen,
+  CalendarClock,
   CircleDot,
   FileText,
   GraduationCap,
@@ -73,6 +74,8 @@ import { LecturerHubPanel } from './components/LecturerHubPanel';
 import { UserProfileModal } from './components/UserProfileModal';
 import { Avatar } from './components/Avatar';
 import { AutoPWAInstallPrompt, PWAInstallButton } from './components/PWAInstallButton';
+import { StudentToolsModal, type StudentToolTab } from './components/StudentToolsModal';
+import { StudentIdCardModal } from './components/StudentIdCardModal';
 
 const CACHED_CONVERSATIONS_KEY = 'zacast_cached_conversations_v1';
 const CACHED_PROFILE_KEY = 'zacast_cached_profile_v1';
@@ -132,6 +135,9 @@ export default function App() {
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
   const [isAppLocked, setIsAppLocked] = useState(false);
   const [appLockEnabled, setAppLockEnabled] = useState(false);
+  const [studentToolsOpen, setStudentToolsOpen] = useState(false);
+  const [studentToolsTab, setStudentToolsTab] = useState<StudentToolTab>('timetable');
+  const [studentIdCardOpen, setStudentIdCardOpen] = useState(false);
 
   const lockCheckedUserRef = useRef<string | null>(null);
   const hiddenSinceRef = useRef<number | null>(null);
@@ -1033,6 +1039,20 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
+                  setStudentToolsTab('timetable');
+                  setStudentToolsOpen(true);
+                }}
+                aria-label="Student Hub Tools"
+                title="Student Hub (Timetable, Deadlines, CGPA, Saved)"
+                className="w-8 h-8 sm:w-auto sm:min-h-[34px] sm:px-2.5 rounded-xl bg-white/12 hover:bg-white/20 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+              >
+                <CalendarClock className="w-4 h-4 shrink-0" />
+                <span className="hidden md:inline">Hub</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
                   setActiveTab('directory');
                   setSelectedConvId(null);
                 }}
@@ -1227,6 +1247,10 @@ export default function App() {
                               setSelectedConvId(null);
                               setAiChatOpen(true);
                             }}
+                            onOpenTools={(tab) => {
+                              setStudentToolsTab(tab || 'timetable');
+                              setStudentToolsOpen(true);
+                            }}
                             onRefresh={() => void loadConversations(profile.id)}
                           />
                         </div>
@@ -1364,6 +1388,11 @@ export default function App() {
                         onProfileUpdated={() => void loadUserContext(profile.id)}
                         onLockNow={() => setIsAppLocked(true)}
                         onAppLockChanged={() => syncAppLockFlag(profile.id)}
+                        onOpenIdCard={() => setStudentIdCardOpen(true)}
+                        onOpenTools={() => {
+                          setStudentToolsTab('timetable');
+                          setStudentToolsOpen(true);
+                        }}
                         onSignOut={() => void handleSignOut()}
                       />
                     ) : activeTab === 'lecturer' && isLecturerUser ? (
@@ -1483,6 +1512,31 @@ export default function App() {
               onEnablePush={() => {
                 localStorage.setItem(`zacast_alerts_enabled:${profile.id}`, '1');
               }}
+            />
+          )}
+
+          {/* Student Hub (Timetable, Deadlines, CGPA Calculator, Bookmarks) */}
+          {profile && (
+            <StudentToolsModal
+              open={studentToolsOpen}
+              initialTab={studentToolsTab}
+              currentUser={profile}
+              onClose={() => setStudentToolsOpen(false)}
+              onOpenStarredChat={(convId) => {
+                if (!convId) return;
+                setActiveTab('chats');
+                handleSelectConversation(convId);
+              }}
+              onOpenStudentIdCard={() => setStudentIdCardOpen(true)}
+            />
+          )}
+
+          {/* Digital Student ID & Offline QR Modal */}
+          {profile && (
+            <StudentIdCardModal
+              open={studentIdCardOpen}
+              profile={profile}
+              onClose={() => setStudentIdCardOpen(false)}
             />
           )}
         </div>

@@ -561,8 +561,11 @@ begin
   end if;
 
   select id, department_id, programme_level into me_prof from public.profiles where id = me limit 1;
-  select id, department_id, programme_level into other_prof from public.profiles where id = p_other_user_id limit 1;
+  if not found then
+    raise exception 'Your profile is not ready yet. Please refresh and try again.';
+  end if;
 
+  select id, department_id, programme_level into other_prof from public.profiles where id = p_other_user_id limit 1;
   if not found then
     raise exception 'Target user not found';
   end if;
@@ -623,7 +626,7 @@ begin
   where id = p_group_id and is_active = true and coalesce(is_private, false) = false
   limit 1;
 
-  if g.id is null then
+  if not found then
     return jsonb_build_object('ok', false, 'error', 'This group is private or unavailable.');
   end if;
 
@@ -666,7 +669,9 @@ as $$
 declare
   me uuid := auth.uid();
   g record;
-  inv record;
+  group_found boolean := false;
+  used_invite_id uuid := null;
+  inv_group_id uuid := null;
   clean_code text := trim(coalesce(p_code, ''));
 begin
   if me is null then
@@ -674,18 +679,24 @@ begin
   end if;
 
   select * into g from public.groups where invite_code = clean_code and is_active = true limit 1;
-  if g.id is null then
-    select * into inv from public.group_invites
-    where invite_code = clean_code and is_active = true
-      and (expires_at is null or expires_at > now())
-      and (max_uses is null or use_count < max_uses)
+  group_found := found;
+
+  if not group_found then
+    select gi.id, gi.group_id into used_invite_id, inv_group_id
+    from public.group_invites gi
+    where gi.invite_code = clean_code and gi.is_active = true
+      and (gi.expires_at is null or gi.expires_at > now())
+      and (gi.max_uses is null or gi.use_count < gi.max_uses)
     limit 1;
-    if inv.id is not null then
-      select * into g from public.groups where id = inv.group_id and is_active = true limit 1;
+    if found and inv_group_id is not null then
+      select * into g from public.groups where id = inv_group_id and is_active = true limit 1;
+      group_found := found;
+    else
+      used_invite_id := null;
     end if;
   end if;
 
-  if g.id is null then
+  if not group_found then
     return jsonb_build_object('ok', false, 'error', 'Invalid or expired group invite code.');
   end if;
 
@@ -714,8 +725,8 @@ begin
     on conflict do nothing;
   end if;
 
-  if inv.id is not null then
-    update public.group_invites set use_count = use_count + 1 where id = inv.id;
+  if used_invite_id is not null then
+    update public.group_invites set use_count = use_count + 1 where id = used_invite_id;
   end if;
 
   return jsonb_build_object('ok', true, 'group_id', g.id, 'conversation_id', g.conversation_id, 'status', 'joined');
@@ -730,15 +741,21 @@ security definer
 set search_path = public
 as $$
 declare
-  grp record;
+  v_group_id uuid := null;
+  v_is_announcement boolean := false;
   is_conv_mod boolean := false;
 begin
-  select g.id, g.is_announcement_group into grp
+  select g.id, coalesce(g.is_announcement_group, false)
+  into v_group_id, v_is_announcement
   from public.groups g
   where g.conversation_id = new.conversation_id
   limit 1;
 
-  if grp.id is not null and grp.is_announcement_group = true then
+  if not found then
+    return new;
+  end if;
+
+  if v_group_id is not null and v_is_announcement = true then
     select exists (
       select 1 from public.conversation_members cm
       where cm.conversation_id = new.conversation_id
@@ -746,7 +763,7 @@ begin
         and cm.member_role in ('owner', 'moderator')
     ) into is_conv_mod;
 
-    if not public.is_group_leader(grp.id, new.sender_id) and not is_conv_mod then
+    if not public.is_group_leader(v_group_id, new.sender_id) and not is_conv_mod then
       raise exception 'Only Group Admins, Super Admin, and scoped Admins can post in this announcement group.';
     end if;
   end if;
@@ -931,6 +948,9 @@ begin
   end if;
 
   select department_id, programme_level into me_prof from public.profiles where id = me limit 1;
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'Your profile is not ready yet. Please refresh and try again.');
+  end if;
   if public.is_super_admin(me) then
     eff_dept_id := coalesce(p_department_id, me_prof.department_id);
     eff_level := coalesce(nullif(trim(p_programme_level), ''), me_prof.programme_level, 'ND 2');
@@ -1275,18 +1295,35 @@ declare
   clean_adm text;
   norm_adm text;
   existing_adm_id uuid;
-  roster_rec record;
-  meta_serial integer;
+  roster_serial integer := null;
+  roster_name text := null;
+  roster_avatar text := null;
+  meta_serial integer := null;
   is_lec boolean := false;
   chosen_name text;
   chosen_avatar text;
-  raw_email text := nullif(trim(coalesce(new.raw_user_meta_data->>'contact_email', '')), '');
-  meta_dept_id uuid;
+  raw_email text := nullif(
+    trim(
+      coalesce(
+        new.raw_user_meta_data->>'contact_email',
+        case
+          when new.email is not null
+            and new.email not ilike '%@students.zacast.edu.ng'
+            and new.email not ilike '%@lecturers.zacast.edu.ng'
+          then new.email
+          else ''
+        end,
+        ''
+      )
+    ),
+    ''
+  );
+  meta_dept_id uuid := null;
   meta_dept_name text := nullif(trim(coalesce(new.raw_user_meta_data->>'department', '')), '');
   meta_level text := nullif(trim(coalesce(new.raw_user_meta_data->>'programme_level', '')), '');
   normalized_level text;
-  fallback_dept_id uuid;
-  fallback_dept_name text;
+  fallback_dept_id uuid := null;
+  fallback_dept_name text := null;
 begin
   begin
     is_lec := coalesce((new.raw_user_meta_data->>'is_lecturer')::boolean, false);
@@ -1303,7 +1340,7 @@ begin
     require_approval := false;
   end;
 
-  if require_approval and not is_lec then
+  if coalesce(require_approval, false) and not is_lec then
     initial_status := 'pending';
   end if;
 
@@ -1314,6 +1351,9 @@ begin
       from public.departments
       where id = meta_dept_id
       limit 1;
+      if not found then
+        meta_dept_id := null;
+      end if;
     end if;
   exception when others then
     meta_dept_id := null;
@@ -1352,19 +1392,27 @@ begin
     if existing_adm_id is null then
       clean_adm := raw_adm;
     else
-      clean_adm := 'NOADM-' || upper(substr(replace(new.id::text, '-', ''), 1, 10));
+      clean_adm := 'NOADM-' || upper(substr(replace(new.id::text, '-', ''), 1, 12));
     end if;
 
     begin
-      select serial_number, full_name, avatar_url into roster_rec
-      from public.student_roster
-      where admission_number_normalized = norm_adm
+      select sr.serial_number, sr.full_name, sr.avatar_url
+      into roster_serial, roster_name, roster_avatar
+      from public.student_roster sr
+      where sr.admission_number_normalized = norm_adm
       limit 1;
+      if not found then
+        roster_serial := null;
+        roster_name := null;
+        roster_avatar := null;
+      end if;
     exception when others then
-      roster_rec := null;
+      roster_serial := null;
+      roster_name := null;
+      roster_avatar := null;
     end;
   else
-    clean_adm := 'NOADM-' || upper(substr(replace(new.id::text, '-', ''), 1, 10));
+    clean_adm := 'NOADM-' || upper(substr(replace(new.id::text, '-', ''), 1, 12));
   end if;
 
   begin
@@ -1375,12 +1423,12 @@ begin
 
   chosen_name := coalesce(
     nullif(trim(coalesce(new.raw_user_meta_data->>'full_name', '')), ''),
-    roster_rec.full_name,
+    nullif(trim(coalesce(roster_name, '')), ''),
     'New User'
   );
   chosen_avatar := coalesce(
     nullif(trim(coalesce(new.raw_user_meta_data->>'avatar_url', '')), ''),
-    roster_rec.avatar_url
+    nullif(trim(coalesce(roster_avatar, '')), '')
   );
 
   insert into public.profiles (
@@ -1401,7 +1449,7 @@ begin
     new.id,
     chosen_name,
     clean_adm,
-    coalesce(meta_serial, roster_rec.serial_number),
+    coalesce(meta_serial, roster_serial),
     coalesce(trim(coalesce(new.raw_user_meta_data->>'phone_number', '')), ''),
     raw_email,
     chosen_avatar,
@@ -1416,7 +1464,8 @@ begin
         department = excluded.department,
         department_id = coalesce(excluded.department_id, public.profiles.department_id),
         programme_level = excluded.programme_level,
-        is_lecturer = excluded.is_lecturer;
+        is_lecturer = excluded.is_lecturer,
+        email = coalesce(excluded.email, public.profiles.email);
 
   begin
     insert into public.user_roles (user_id, role)
@@ -1471,7 +1520,7 @@ begin
   where id = p_group_id
   limit 1;
 
-  if grp.id is null then
+  if not found then
     return jsonb_build_object('ok', false, 'error', 'Group not found.');
   end if;
 
@@ -1560,7 +1609,7 @@ begin
   where id = p_group_id
   limit 1;
 
-  if grp.id is null then
+  if not found then
     return jsonb_build_object('ok', false, 'error', 'Group not found.');
   end if;
 

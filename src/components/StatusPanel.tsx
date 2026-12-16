@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Bookmark,
   Camera,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
   Clock,
+  Copy,
   Download,
   Eye,
   Heart,
@@ -39,6 +41,7 @@ import {
   signSingleStorageUrl,
 } from '../lib/mediaSpeed';
 import { QUICK_REACTION_EMOJIS } from '../lib/emojiCatalog';
+import { toggleStarMessage } from '../lib/plusFeatures';
 import type { AppRole, Profile, StatusPrivacy, StatusRecord } from '../types/database';
 import { Avatar } from './Avatar';
 
@@ -1487,6 +1490,25 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                         </button>
                       ))}
                     </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      <span className="text-xs text-slate-500 mr-0.5">Quick Prompts:</span>
+                      {[
+                        { label: 'Ask Me Anything', text: 'Ask me anything about today’s classes or assignments! 👇' },
+                        { label: 'Class Alert', text: '📢 Reminder: Lecture holds today — please come with your notes.' },
+                        { label: 'Study Tip', text: '💡 Study Tip: Review past questions 30 minutes daily!' },
+                        { label: "Juma'at", text: "Juma'at Mubarak to all ZACAST classmates! 🕌" },
+                      ].map((tpl) => (
+                        <button
+                          key={tpl.label}
+                          type="button"
+                          onClick={() => setTextContent(tpl.text)}
+                          className="px-2.5 py-1 rounded-lg bg-[#E6F4EC] dark:bg-emerald-950/40 text-[#087A45] dark:text-emerald-300 text-[11px] font-semibold hover:opacity-90 cursor-pointer"
+                        >
+                          {tpl.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </>
               ) : (
@@ -1891,6 +1913,47 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                   <Share2 className="w-4 h-4" />
                   <span>Share</span>
                 </button>
+
+                {(activeViewer.text_content || activeViewer.caption) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const txt = activeViewer.text_content || activeViewer.caption || '';
+                        toggleStarMessage(currentUser.id, {
+                          id: `status-${activeViewer.id}`,
+                          conversationId: '',
+                          chatTitle: 'Status Quote',
+                          senderName: activeViewer.profile?.full_name || 'Student',
+                          body: txt,
+                          messageType: 'text',
+                          createdAt: activeViewer.created_at,
+                        });
+                        showTimedViewerNotice('Saved to Bookmarks Vault!');
+                      }}
+                      className="min-h-[40px] px-3.5 rounded-full bg-white/15 hover:bg-white/25 text-white font-bold text-xs inline-flex items-center gap-1.5 backdrop-blur-xs cursor-pointer active:scale-95"
+                    >
+                      <Bookmark className="w-4 h-4" />
+                      <span>Save</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const txt = activeViewer.text_content || activeViewer.caption || '';
+                        try {
+                          await navigator.clipboard?.writeText(txt);
+                          showTimedViewerNotice('Status text copied!');
+                        } catch {
+                          showTimedViewerNotice('Copy unavailable.');
+                        }
+                      }}
+                      aria-label="Copy status text"
+                      className="min-h-[40px] px-3 rounded-full bg-white/15 hover:bg-white/25 text-white font-bold text-xs inline-flex items-center gap-1 backdrop-blur-xs cursor-pointer active:scale-95"
+                    >
+                      <Copy className="w-4 h-4" />
+                    </button>
+                  </>
+                )}
               </div>
 
               {activeViewer.user_id === currentUser.id ? (

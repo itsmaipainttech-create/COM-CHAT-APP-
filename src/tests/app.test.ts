@@ -128,6 +128,40 @@ import {
   validateGroupForm,
   validatePhoneInput,
 } from '../lib/validation';
+import migration006Sql from '../../supabase/migrations/006_strict_isolation_and_super_group_admins.sql?raw';
+import migration007Sql from '../../supabase/migrations/007_fix_signup_trigger_and_profiles.sql?raw';
+import {
+  addScheduledMessage,
+  buildQrMatrix,
+  calculateGpaSummary,
+  deleteDeadline,
+  deleteQuickReply,
+  deleteTimetableEntry,
+  encodeSilentBody,
+  formatDeadlineCountdown,
+  getDueScheduledMessages,
+  getNextUpcomingLecture,
+  isChatLocked,
+  loadDeadlines,
+  loadQuickReplies,
+  loadScheduledMessages,
+  loadStarredMessages,
+  loadTimetableEntries,
+  lockChatWithPin,
+  parseSilentBody,
+  removeChatLock,
+  removeScheduledMessage,
+  saveCustomQuickReply,
+  saveDeadline,
+  saveTimetableEntry,
+  toggleDeadlineDone,
+  toggleStarMessage,
+  verifyChatLockPin,
+} from '../lib/plusFeatures';
+import { ChatsPanel } from '../components/ChatsPanel';
+import { StudentToolsModal } from '../components/StudentToolsModal';
+import { StudentIdCardModal } from '../components/StudentIdCardModal';
+import type { ConversationSummary, Profile } from '../types/database';
 
 describe('ZACAST STUDENT CONNECT Core Functionality', () => {
   beforeEach(() => {
@@ -1421,6 +1455,439 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       });
       signUpSpy.mockRestore();
       fromSpy.mockRestore();
+    });
+    it('maps Database error saving new user into actionable SQL migration guidance', () => {
+      const msg = extractSupabaseErrorMessage({ message: 'Database error saving new user' });
+      expect(msg).toMatch(/007_fix_signup_trigger_and_profiles\.sql/i);
+      expect(msg).toMatch(/Supabase SQL Editor/i);
+    });
+
+    it('reproduces and verifies ND 2 blank Admission Number signup, Admission-first order, and DB trigger error handling', async () => {
+      saveDepartmentSelection({
+        departmentId: '55b7c1d2-776b-4dab-965e-2ab0195a464b',
+        departmentName: 'Computer Science',
+        departmentCode: 'CS',
+        departmentLogoUrl: '/zacast-logo.png',
+        programmeLevel: 'ND 2',
+      });
+
+      const fromSpy = vi.spyOn(supabase, 'from').mockReturnValue({
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        order: vi.fn().mockResolvedValue({
+          data: [
+            {
+              id: '55b7c1d2-776b-4dab-965e-2ab0195a464b',
+              name: 'Computer Science',
+              code: 'CS',
+              logo_url: '/zacast-logo.png',
+              is_active: true,
+            },
+          ],
+          error: null,
+        }),
+      } as never);
+
+      const signUpSpy = vi
+        .spyOn(supabase.auth, 'signUp')
+        .mockResolvedValueOnce({
+          data: { user: null, session: null },
+          error: { message: 'Database error saving new user' } as never,
+        })
+        .mockResolvedValueOnce({
+          data: { user: null, session: null },
+          error: { message: 'User already registered' } as never,
+        })
+        .mockResolvedValueOnce({
+          data: { user: { id: 'stu-nd2-shamsu' } as never, session: { access_token: 'tok-nd2' } as never },
+          error: null,
+        });
+
+      const signInSpy = vi.spyOn(supabase.auth, 'signInWithPassword').mockResolvedValueOnce({
+        data: { user: { id: 'stu-nd2-shamsu' } as never, session: { access_token: 'tok-recovered' } as never },
+        error: null,
+      });
+
+      const onSignedIn = vi.fn();
+      const { unmount } = render(React.createElement(AuthScreen, { onSignedIn }));
+
+      await vi.waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Create Account' })).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Create Account' }));
+      expect(screen.getByText('Create ND 2 account')).toBeInTheDocument();
+
+      const admInput = screen.getByPlaceholderText(/leave blank if you don't have one/i);
+      const nameInput = screen.getByPlaceholderText(/Enter your full name \(no admission no\. needed\)/i);
+      // Verify Admission Number appears BEFORE Full Name in DOM
+      expect(
+        Boolean(admInput.compareDocumentPosition(nameInput) & Node.DOCUMENT_POSITION_FOLLOWING)
+      ).toBe(true);
+
+      fireEvent.change(nameInput, { target: { value: 'SHAMSU EXAMPLE' } });
+      fireEvent.change(screen.getByPlaceholderText('08012345678'), {
+        target: { value: '09030472282' },
+      });
+      fireEvent.change(screen.getByPlaceholderText('yourname@gmail.com'), {
+        target: { value: 'maipainthafsat@gmail.com' },
+      });
+      fireEvent.change(screen.getByPlaceholderText('Create a strong password'), {
+        target: { value: 'Cs123456' },
+      });
+
+      const submitBtn = () => {
+        const btns = screen.getAllByRole('button', { name: 'Create Account' });
+        return btns[btns.length - 1];
+      };
+
+      // 1st attempt: simulates unpatched Supabase trigger error -> shows SQL migration guidance
+      fireEvent.click(submitBtn());
+      await vi.waitFor(() => {
+        expect(screen.getByText(/007_fix_signup_trigger_and_profiles\.sql/i)).toBeInTheDocument();
+      });
+
+      // 2nd attempt: simulates "already registered" -> auto-recovers via signInWithPassword
+      fireEvent.click(submitBtn());
+      await vi.waitFor(() => {
+        expect(signInSpy).toHaveBeenCalledTimes(1);
+        expect(onSignedIn).toHaveBeenCalledTimes(1);
+      });
+
+      // 3rd attempt: clean signup success with blank admission_number
+      fireEvent.click(submitBtn());
+      await vi.waitFor(() => {
+        expect(signUpSpy).toHaveBeenCalledTimes(3);
+        expect(onSignedIn).toHaveBeenCalledTimes(2);
+      });
+
+      const lastCallArgs = signUpSpy.mock.calls[2][0] as {
+        email?: string;
+        options?: { data?: Record<string, unknown> };
+      };
+      expect(lastCallArgs.email).toBe('maipainthafsat@gmail.com');
+      expect(lastCallArgs.options?.data).toEqual(
+        expect.objectContaining({
+          full_name: 'SHAMSU EXAMPLE',
+          phone_number: '09030472282',
+          programme_level: 'ND 2',
+          department: 'Computer Science',
+          contact_email: 'maipainthafsat@gmail.com',
+        })
+      );
+      expect(lastCallArgs.options?.data).not.toHaveProperty('admission_number');
+
+      unmount();
+      signUpSpy.mockRestore();
+      signInSpy.mockRestore();
+      fromSpy.mockRestore();
+    });
+
+    it('keeps migrations 006 and 007 free of unassigned PL/pgSQL record field accesses', () => {
+      for (const rawSql of [migration006Sql, migration007Sql]) {
+        const sql = rawSql
+          .split('\n')
+          .filter((line) => !line.trim().startsWith('--'))
+          .join('\n');
+        expect(sql).not.toContain('roster_rec record;');
+        expect(sql).not.toContain('roster_rec.');
+        expect(sql).not.toContain('grp.is_announcement_group');
+        expect(sql).not.toContain('if grp.id is null');
+        expect(sql).not.toContain('if g.id is null');
+        expect(sql).not.toContain('if inv.id is not null');
+      }
+      expect(migration007Sql).toContain('create or replace function public.handle_new_user()');
+      expect(migration007Sql).toContain('create or replace function public.update_my_admission_number(');
+      expect(migration007Sql).toContain('create or replace function public.enforce_group_announcement_posting()');
+      expect(migration007Sql).toContain('create or replace function public.join_group_by_invite_code(');
+      expect(migration007Sql).toContain('on_auth_user_created');
+    });
+  });
+
+  describe('10 Essential Features Beyond WhatsApp (Productivity, Privacy & Study Tools)', () => {
+    const mockStudent: Profile = {
+      id: 'student-plus-1',
+      full_name: 'USMAN ABUBAKAR MAI FENTI',
+      admission_number: '36201',
+      serial_number: 41,
+      phone_number: '09133584293',
+      about: 'CS ND 2',
+      avatar_url: null,
+      department: 'Computer Science',
+      department_id: 'dept-cs',
+      programme_level: 'ND 2',
+      account_status: 'active',
+      is_verified: true,
+      is_online: true,
+      last_seen_at: null,
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+    };
+
+    it('queues, detects due items, and removes scheduled messages', () => {
+      const uid = mockStudent.id;
+      const pastIso = new Date(Date.now() - 10_000).toISOString();
+      const futureIso = new Date(Date.now() + 3_600_000).toISOString();
+
+      const item1 = addScheduledMessage({
+        userId: uid,
+        conversationId: 'conv-1',
+        body: 'Good morning class!',
+        sendAt: pastIso,
+        silent: true,
+      });
+      addScheduledMessage({
+        userId: uid,
+        conversationId: 'conv-1',
+        body: 'Afternoon reminder',
+        sendAt: futureIso,
+      });
+
+      expect(loadScheduledMessages(uid, 'conv-1')).toHaveLength(2);
+      const due = getDueScheduledMessages(uid);
+      expect(due).toHaveLength(1);
+      expect(due[0].id).toBe(item1.id);
+      expect(due[0].silent).toBe(true);
+
+      removeScheduledMessage(uid, item1.id);
+      expect(loadScheduledMessages(uid, 'conv-1')).toHaveLength(1);
+    });
+
+    it('bookmarks and unstars important messages cleanly', () => {
+      const uid = mockStudent.id;
+      const toggledOn = toggleStarMessage(uid, {
+        id: 'msg-star-1',
+        conversationId: 'conv-1',
+        chatTitle: 'CS ND 2 Official',
+        senderName: 'Mal. Bello',
+        body: 'Exam starts Monday 8:00 AM in Hall A',
+        messageType: 'text',
+        createdAt: '2026-05-01T08:00:00.000Z',
+      });
+      expect(toggledOn.starred).toBe(true);
+      expect(loadStarredMessages(uid)).toHaveLength(1);
+
+      const toggledOff = toggleStarMessage(uid, toggledOn.items[0]);
+      expect(toggledOff.starred).toBe(false);
+      expect(loadStarredMessages(uid)).toHaveLength(0);
+    });
+
+    it('locks and unlocks private chats and masks previews in ChatsPanel with smart folders', () => {
+      const uid = mockStudent.id;
+      expect(lockChatWithPin(uid, 'conv-secret', '2580')).toBe(true);
+      expect(isChatLocked(uid, 'conv-secret')).toBe(true);
+      expect(verifyChatLockPin(uid, 'conv-secret', '9999')).toBe(false);
+      expect(verifyChatLockPin(uid, 'conv-secret', '2580')).toBe(true);
+
+      const peer: Profile = {
+        ...mockStudent,
+        id: 'peer-1',
+        full_name: 'AISHA BELLO',
+        admission_number: '36202',
+      };
+
+      const conversations: ConversationSummary[] = [
+        {
+          id: 'conv-secret',
+          conversation_type: 'direct',
+          title: null,
+          avatar_url: null,
+          last_message_id: 'm1',
+          last_message_at: '2026-05-01T10:00:00.000Z',
+          created_at: '2026-05-01T09:00:00.000Z',
+          other_user: peer,
+          unread_count: 2,
+          last_message: {
+            id: 'm1',
+            conversation_id: 'conv-secret',
+            sender_id: peer.id,
+            message_type: 'text',
+            body: 'Private study secret password',
+            reply_to_message_id: null,
+            forwarded_from_message_id: null,
+            is_edited: false,
+            edited_at: null,
+            is_deleted_for_everyone: false,
+            deleted_at: null,
+            created_at: '2026-05-01T10:00:00.000Z',
+          },
+        },
+        {
+          id: 'conv-group',
+          conversation_type: 'group',
+          title: 'CS ND 2 General',
+          avatar_url: null,
+          last_message_id: 'm2',
+          last_message_at: '2026-05-01T11:00:00.000Z',
+          created_at: '2026-05-01T09:00:00.000Z',
+          group: {
+            id: 'grp-1',
+            conversation_id: 'conv-group',
+            name: 'CS ND 2 General',
+            description: 'General class group',
+            avatar_url: null,
+            join_approval_required: false,
+            is_announcement_group: false,
+            is_active: true,
+            invite_code: null,
+            pinned_message_id: null,
+            created_by: uid,
+            created_at: '2026-05-01T09:00:00.000Z',
+          },
+          unread_count: 1,
+        },
+      ];
+
+      const onSelectConversation = vi.fn();
+      const { unmount } = render(
+        React.createElement(ChatsPanel, {
+          conversations,
+          selectedConversationId: null,
+          currentUser: mockStudent,
+          allProfiles: [mockStudent, peer],
+          loading: false,
+          onSelectConversation,
+          onRefresh: vi.fn(),
+        })
+      );
+
+      // Masked preview hides actual message text
+      expect(screen.queryByText('Private study secret password')).not.toBeInTheDocument();
+      expect(screen.getByText('Locked chat · Tap to enter PIN')).toBeInTheDocument();
+
+      // Switch to Groups folder -> hides direct chat, keeps group chat
+      fireEvent.click(screen.getByRole('button', { name: /Groups/i }));
+      expect(screen.queryByText('AISHA BELLO')).not.toBeInTheDocument();
+      expect(screen.getByText('CS ND 2 General')).toBeInTheDocument();
+
+      // Switch to Direct folder -> unlocks AISHA BELLO via PIN
+      fireEvent.click(screen.getByRole('button', { name: /Direct/i }));
+      fireEvent.click(screen.getByText('AISHA BELLO'));
+      expect(screen.getByText('Unlock Protected Chat')).toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText('4-digit chat PIN'), { target: { value: '2580' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Unlock Chat' }));
+      expect(onSelectConversation).toHaveBeenCalledWith(expect.objectContaining({ id: 'conv-secret' }));
+
+      removeChatLock(uid, 'conv-secret');
+      expect(isChatLocked(uid, 'conv-secret')).toBe(false);
+      unmount();
+    });
+
+    it('manages custom quick reply templates and silent send message tags', () => {
+      const uid = mockStudent.id;
+      const defaults = loadQuickReplies(uid);
+      expect(defaults.length).toBeGreaterThanOrEqual(5);
+
+      const added = saveCustomQuickReply(uid, {
+        shortcut: 'lab2',
+        label: 'Lab Venue',
+        text: 'Meet at CS Hardware Lab 2 at 10 AM.',
+      });
+      const created = added.find((q) => q.shortcut === '/lab2');
+      expect(created).toBeDefined();
+
+      const afterDelete = deleteQuickReply(uid, created!.id);
+      expect(afterDelete.some((q) => q.id === created!.id)).toBe(false);
+
+      const encodedSilent = encodeSilentBody('Quiet late night note', true);
+      expect(parseSilentBody(encodedSilent)).toEqual({
+        isSilent: true,
+        displayBody: 'Quiet late night note',
+      });
+      expect(parseSilentBody('Normal hello')).toEqual({
+        isSilent: false,
+        displayBody: 'Normal hello',
+      });
+    });
+
+    it('calculates NBTE 4.0 and 5.0 CGPA, weekly timetable next lecture, and assignment deadlines accurately', () => {
+      const uid = mockStudent.id;
+      const gpa4 = calculateGpaSummary(
+        [
+          { id: '1', code: 'COM 221', title: 'Fortran', units: 3, grade: 'A' },
+          { id: '2', code: 'COM 222', title: 'Systems', units: 3, grade: 'B' },
+        ],
+        '4.0'
+      );
+      expect(gpa4.gpa).toBe(3.5);
+      expect(gpa4.classification).toBe('Distinction');
+
+      const gpa5 = calculateGpaSummary(
+        [
+          { id: '1', code: 'COM 221', title: 'Fortran', units: 3, grade: 'A' },
+          { id: '2', code: 'COM 222', title: 'Systems', units: 2, grade: 'B' },
+        ],
+        '5.0'
+      );
+      expect(gpa5.gpa).toBe(4.6);
+      expect(gpa5.classification).toBe('First Class');
+
+      const entries = saveTimetableEntry(uid, {
+        day: 'Mon',
+        startTime: '10:00',
+        endTime: '12:00',
+        courseCode: 'COM 221',
+        courseTitle: 'Basic Fortran',
+        venue: 'Lab 1',
+        lecturer: 'Mal. Ahmad',
+      });
+      expect(loadTimetableEntries(uid)).toHaveLength(1);
+      // Mock Monday 9:30 AM -> Next lecture should say Today · In 30m
+      const mondayMorning = new Date(2026, 4, 4, 9, 30, 0); // May 4 2026 is Monday
+      const next = getNextUpcomingLecture(entries, mondayMorning);
+      expect(next?.statusLabel).toBe('Today · In 30m');
+      expect(deleteTimetableEntry(uid, entries[0].id)).toHaveLength(0);
+
+      const dls = saveDeadline(uid, {
+        courseCode: 'COM 224',
+        title: 'Submit Project Proposal',
+        kind: 'assignment',
+        dueDate: new Date(Date.now() + 2 * 3600 * 1000).toISOString(),
+      });
+      expect(loadDeadlines(uid)).toHaveLength(1);
+      expect(formatDeadlineCountdown(dls[0].dueDate, false).urgent).toBe(true);
+      const completed = toggleDeadlineDone(uid, dls[0].id);
+      expect(completed[0].completed).toBe(true);
+      expect(deleteDeadline(uid, dls[0].id)).toHaveLength(0);
+    });
+
+    it('renders StudentToolsModal tabs and offline Digital Student ID QR Card accurately', () => {
+      const onOpenId = vi.fn();
+      const { unmount: unmountTools } = render(
+        React.createElement(StudentToolsModal, {
+          open: true,
+          initialTab: 'cgpa',
+          currentUser: mockStudent,
+          onClose: vi.fn(),
+          onOpenStudentIdCard: onOpenId,
+        })
+      );
+
+      expect(screen.getByText('ZACAST Student Hub')).toBeInTheDocument();
+      expect(screen.getByText(/Calculated GPA \(4\.0 Scale\)/i)).toBeInTheDocument();
+      fireEvent.change(screen.getByPlaceholderText('Course e.g. COM 211'), {
+        target: { value: 'COM 225' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /Add Course to GPA/i }));
+      expect(screen.getByText('COM 225')).toBeInTheDocument();
+      unmountTools();
+
+      const matrix = buildQrMatrix('ZACAST:36201');
+      expect(matrix).toHaveLength(21);
+      expect(matrix[0]).toHaveLength(21);
+
+      const { unmount: unmountId } = render(
+        React.createElement(StudentIdCardModal, {
+          open: true,
+          profile: mockStudent,
+          onClose: vi.fn(),
+        })
+      );
+      expect(screen.getByText('ZACAST Digital ID')).toBeInTheDocument();
+      expect(screen.getByText('Adm No: 36201')).toBeInTheDocument();
+      expect(screen.getByRole('img', { name: 'Student Verification QR Code' })).toBeInTheDocument();
+      unmountId();
     });
   });
 });

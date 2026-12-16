@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import {
+  CalendarClock,
   Camera,
   Download,
   ExternalLink,
   Fingerprint,
+  IdCard,
   KeyRound,
   Lock,
   LogOut,
@@ -61,6 +63,8 @@ interface ProfileSettingsPanelProps {
   onProfileUpdated: () => void;
   onLockNow: () => void;
   onAppLockChanged: () => void;
+  onOpenIdCard?: () => void;
+  onOpenTools?: () => void;
   onSignOut: () => void;
 }
 
@@ -73,6 +77,8 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
   onProfileUpdated,
   onLockNow,
   onAppLockChanged,
+  onOpenIdCard,
+  onOpenTools,
   onSignOut,
 }) => {
   const [fullName, setFullName] = useState(currentUser.full_name);
@@ -358,6 +364,49 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
           </div>
           <PWAInstallButton compact />
         </div>
+
+        {(onOpenIdCard || onOpenTools) && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {onOpenIdCard && (
+              <button
+                type="button"
+                onClick={onOpenIdCard}
+                className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 flex items-center gap-3 text-left hover:bg-emerald-50/40 dark:hover:bg-[#202C33] transition-colors cursor-pointer"
+              >
+                <div className="w-10 h-10 rounded-xl bg-[#E6F4EC] dark:bg-[#005C4B] text-[#087A45] dark:text-[#00A884] flex items-center justify-center shrink-0">
+                  <IdCard className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">
+                    Digital Student ID &amp; QR
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-[#8696A0] truncate">
+                    Offline QR verification &amp; shareable ID card
+                  </p>
+                </div>
+              </button>
+            )}
+            {onOpenTools && (
+              <button
+                type="button"
+                onClick={onOpenTools}
+                className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 flex items-center gap-3 text-left hover:bg-emerald-50/40 dark:hover:bg-[#202C33] transition-colors cursor-pointer"
+              >
+                <div className="w-10 h-10 rounded-xl bg-[#E6F4EC] dark:bg-[#005C4B] text-[#087A45] dark:text-[#00A884] flex items-center justify-center shrink-0">
+                  <CalendarClock className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF]">
+                    ZACAST Student Hub
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-[#8696A0] truncate">
+                    Timetable · Deadlines · CGPA · Bookmarks
+                  </p>
+                </div>
+              </button>
+            )}
+          </div>
+        )}
 
         {statusMsg && (
           <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 px-4 py-2.5 text-xs text-[#087A45] dark:text-emerald-300">

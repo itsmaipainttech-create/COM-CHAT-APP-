@@ -76,6 +76,10 @@ export function extractSupabaseErrorMessage(err: unknown, fallback = 'Operation 
     return 'Unable to reach ZACAST servers (weak or interrupted internet connection). Please check your network and try again.';
   }
 
+  if (lower.includes('database error saving new user')) {
+    return 'Database signup trigger error: Run supabase/migrations/007_fix_signup_trigger_and_profiles.sql in Supabase SQL Editor, then try creating your account again.';
+  }
+
   return msg || fallback;
 }
 
