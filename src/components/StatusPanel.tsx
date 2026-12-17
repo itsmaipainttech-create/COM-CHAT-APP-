@@ -42,6 +42,7 @@ import {
 } from '../lib/mediaSpeed';
 import { QUICK_REACTION_EMOJIS } from '../lib/emojiCatalog';
 import { toggleStarMessage } from '../lib/plusFeatures';
+import { encodeStatusReplyPayload } from '../lib/richMessageCodec';
 import type { AppRole, Profile, StatusPrivacy, StatusRecord } from '../types/database';
 import { Avatar } from './Avatar';
 
@@ -825,9 +826,16 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
       const snippetRaw =
         activeViewer.status_type === 'text'
           ? activeViewer.text_content || 'Text status'
-          : activeViewer.caption || `${activeViewer.status_type.toUpperCase()} status`;
-      const snippet = snippetRaw.trim().slice(0, 72);
-      const body = `Status reply ("${snippet}${snippetRaw.length > 72 ? '...' : ''}"):\n${text}`;
+          : activeViewer.caption || `${activeViewer.status_type === 'video' ? 'Video' : 'Photo'} status`;
+      const snippet = snippetRaw.trim().slice(0, 120);
+      const body = encodeStatusReplyPayload({
+        statusId: activeViewer.id,
+        statusOwnerId: activeViewer.user_id,
+        statusOwnerName: activeViewer.profile?.full_name || 'Classmate',
+        statusType: activeViewer.status_type,
+        statusExcerpt: snippet,
+        replyText: text,
+      });
 
       const { error: msgErr } = await supabase.from('messages').insert({
         conversation_id: convId,
@@ -982,7 +990,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
       {showMyStatusView ? (
         /* WhatsApp-style "My status" management screen */
         <div className="relative flex flex-col h-full w-full max-w-full overflow-hidden">
-          <div className="h-14 px-2.5 sm:px-4 bg-[#0B2348] dark:bg-[#202C33] text-white flex items-center justify-between gap-2 shrink-0 border-b border-white/10 dark:border-[#2A3942]">
+          <div className="pt-safe min-h-14 px-2.5 sm:px-4 py-1 bg-[#0B2348] dark:bg-[#202C33] text-white flex items-center justify-between gap-2 shrink-0 border-b border-white/10 dark:border-[#2A3942]">
             <div className="flex items-center gap-2.5 min-w-0">
               <button
                 type="button"

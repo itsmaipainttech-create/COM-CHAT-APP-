@@ -14,6 +14,7 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { formatDisplayAdmission } from '../data/nd2StudentsRoster';
 import { formatTimeShort, supabase } from '../lib/supabase';
+import { resolveDisplayUsername } from '../lib/usernameHelper';
 import { extractSupabaseErrorMessage } from '../lib/validation';
 import type { Profile } from '../types/database';
 import { Avatar } from './Avatar';
@@ -22,6 +23,7 @@ interface UserProfileModalProps {
   profile: Profile | null;
   currentUserId: string;
   hasActiveStatus?: boolean;
+  isOnlineOverride?: boolean;
   isBlocked?: boolean;
   onClose: () => void;
   onMessage?: (profile: Profile) => void;
@@ -33,6 +35,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   profile,
   currentUserId,
   hasActiveStatus = false,
+  isOnlineOverride = false,
   isBlocked = false,
   onClose,
   onMessage,
@@ -44,6 +47,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [reportOpen, setReportOpen] = useState(false);
   const [reportReason, setReportReason] = useState('Inappropriate behaviour or spam');
+
+  const isOnlineLive = Boolean(profile?.is_online || isOnlineOverride);
 
   const isSelf = profile ? profile.id === currentUserId : false;
   const displayAdm = profile ? formatDisplayAdmission(profile.admission_number) : '';
@@ -150,7 +155,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                     src={profile.avatar_url}
                     name={profile.full_name}
                     size="xl"
-                    isOnline={profile.is_online}
+                    isOnline={isOnlineLive}
                     showOnline
                     hasActiveStatus={hasActiveStatus}
                   />
@@ -164,6 +169,11 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                     <BadgeCheck className="w-4 h-4 text-[#087A45] dark:text-[#00A884] shrink-0" aria-label="Verified" />
                   )}
                 </h4>
+                {resolveDisplayUsername(profile) && (
+                  <p className="text-xs font-medium text-slate-500 dark:text-[#8696A0] mt-0.5">
+                    ~{resolveDisplayUsername(profile)}
+                  </p>
+                )}
                 {profile.is_lecturer && (
                   <div className="mt-1">
                     <span className="inline-block px-2.5 py-0.5 rounded-md bg-[#E6F4EC] dark:bg-[#005C4B] text-[#087A45] dark:text-[#00A884] text-[10px] font-bold">
@@ -180,7 +190,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                       : 'Admission No. Not Assigned'}
                 </p>
                 <p className="text-xs text-[#087A45] dark:text-[#00A884] font-semibold mt-1">
-                  {profile.is_online
+                  {isOnlineLive
                     ? 'Online now'
                     : profile.last_seen_at
                       ? `Last seen ${formatTimeShort(profile.last_seen_at)}`

@@ -1,8 +1,22 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, BellRing, CheckCheck, Info, Send, Trash2 } from 'lucide-react';
+import {
+  AtSign,
+  Bell,
+  BellRing,
+  CheckCheck,
+  FileText,
+  Info,
+  Megaphone,
+  MessageSquare,
+  Phone,
+  Send,
+  Trash2,
+  Users,
+} from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { motion } from 'motion/react';
 import { formatTimeShort, supabase, VAPID_PUBLIC_KEY } from '../lib/supabase';
+import { formatMessagePreview } from '../lib/pollCodec';
 import { extractSupabaseErrorMessage } from '../lib/validation';
 import type { NotificationRecord, Profile } from '../types/database';
 
@@ -361,26 +375,54 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
             </div>
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
-              {notifications.map((n) => (
+              {notifications.map((n) => {
+                const cleanBody = formatMessagePreview(n.body);
+                const iconMeta = (() => {
+                  switch (n.notification_type) {
+                    case 'call':
+                      return { Icon: Phone, cls: 'bg-sky-50 text-sky-600 dark:bg-sky-950/50 dark:text-sky-300' };
+                    case 'announcement':
+                      return { Icon: Megaphone, cls: 'bg-amber-50 text-amber-600 dark:bg-amber-950/50 dark:text-amber-300' };
+                    case 'document':
+                      return { Icon: FileText, cls: 'bg-purple-50 text-purple-600 dark:bg-purple-950/50 dark:text-purple-300' };
+                    case 'group_message':
+                    case 'group_invite':
+                      return { Icon: Users, cls: 'bg-emerald-50 text-[#087A45] dark:bg-emerald-950/50 dark:text-emerald-300' };
+                    case 'mention':
+                      return { Icon: AtSign, cls: 'bg-indigo-50 text-indigo-600 dark:bg-indigo-950/50 dark:text-indigo-300' };
+                    default:
+                      return { Icon: MessageSquare, cls: 'bg-[#E6F4EC] text-[#087A45] dark:bg-emerald-950/40 dark:text-[#00A884]' };
+                  }
+                })();
+                const NotifIcon = iconMeta.Icon;
+
+                return (
                 <motion.div
                   key={n.id}
                   layout
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
-                  className={`px-4 py-3.5 flex items-start justify-between gap-2.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 ${
+                  className={`px-4 py-3.5 flex items-start justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 ${
                     !n.is_read ? 'bg-[#E6F4EC]/50 dark:bg-emerald-950/20' : ''
                   }`}
                 >
                   <button
                     type="button"
                     onClick={() => void handleTapNotification(n)}
-                    className="min-w-0 flex-1 text-left cursor-pointer"
+                    className="min-w-0 flex-1 flex items-start gap-3 text-left cursor-pointer"
                   >
-                    <div className="flex items-center gap-2">
-                      {!n.is_read && <span className="w-2 h-2 rounded-full bg-[#087A45] shrink-0" />}
-                      <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">{n.title}</p>
+                    <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${iconMeta.cls}`}>
+                      <NotifIcon className="w-4 h-4" />
                     </div>
-                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 line-clamp-2">{n.body}</p>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        {!n.is_read && <span className="w-2 h-2 rounded-full bg-[#087A45] shrink-0" />}
+                        <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">{n.title}</p>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 line-clamp-2 break-words">
+                        {cleanBody}
+                      </p>
+                    </div>
                   </button>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <span className="text-[11px] text-slate-500 tabular-nums">
@@ -396,7 +438,8 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
                     </button>
                   </div>
                 </motion.div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

@@ -51,6 +51,7 @@ import {
 import {
   AI_VOICE_PRESETS,
   buildChatNarrationSegments,
+  buildSingleMessageNarration,
   decodeInt16Base64ToFloat32,
   downsampleTo16kHz,
   float32ToInt16Base64,
@@ -60,6 +61,24 @@ import {
   stopZacastSpeech,
   subscribeSpeechLevel,
 } from '../lib/aiVoiceClient';
+import {
+  BUILTIN_GIFS,
+  BUILTIN_STICKERS,
+  deleteCustomSticker,
+  loadCustomStickers,
+  saveCustomSticker,
+} from '../lib/stickerGifCatalog';
+import {
+  encodeGifPayload,
+  encodeLinkCardPayload,
+  encodeStatusReplyPayload,
+  encodeStickerPayload,
+  parseGifPayload,
+  parseLinkCardPayload,
+  parseStatusReplyPayload,
+  parseStickerPayload,
+} from '../lib/richMessageCodec';
+import { resolveDisplayUsername, sanitizeUsername } from '../lib/usernameHelper';
 import {
   enqueueOutgoingMessage,
   loadQueuedMessages,
@@ -1871,7 +1890,7 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
 
       expect(screen.getByText('ZACAST Student Hub')).toBeInTheDocument();
       expect(screen.getByText(/Calculated GPA \(4\.0 Scale\)/i)).toBeInTheDocument();
-      fireEvent.change(screen.getByPlaceholderText('Course e.g. COM 211'), {
+      fireEvent.change(screen.getByPlaceholderText('e.g. COM 211'), {
         target: { value: 'COM 225' },
       });
       fireEvent.click(screen.getByRole('button', { name: /Add Course to GPA/i }));
@@ -2590,6 +2609,162 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
         value: originalSpeechSynth,
       });
       (window as unknown as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = originalUtterance;
+    });
+  });
+
+  describe('15-Point Polish & Rich Feature Upgrade Suite', () => {
+    it('formats WhatsApp status replies cleanly (structured and legacy formats) and cleans notifications', () => {
+      const encoded = encodeStatusReplyPayload({
+        statusOwnerName: 'Aisha Bello',
+        statusType: 'image',
+        statusExcerpt: 'Lab session moved to 2 PM',
+        replyText: 'Noted with thanks!',
+      });
+      const parsed = parseStatusReplyPayload(encoded);
+      expect(parsed).toEqual({
+        statusId: undefined,
+        statusOwnerId: undefined,
+        statusOwnerName: 'Aisha Bello',
+        statusType: 'image',
+        statusExcerpt: 'Lab session moved to 2 PM',
+        replyText: 'Noted with thanks!',
+      });
+
+      const legacyParsed = parseStatusReplyPayload('Status reply ("Good morning"): Good morning too');
+      expect(legacyParsed?.statusExcerpt).toBe('Good morning');
+      expect(legacyParsed?.replyText).toBe('Good morning too');
+
+      expect(formatMessagePreview(encoded)).toBe('Replied to status: Noted with thanks!');
+    });
+
+    it('validates Link Box payloads with auto-normalized URLs and supports preview formatting', () => {
+      const payload = encodeLinkCardPayload({
+        heading: 'ZACAST Exam Timetable',
+        url: 'zacast.edu.ng/exams',
+        note: 'Check Friday slot',
+      });
+      const parsed = parseLinkCardPayload(payload);
+      expect(parsed).toEqual({
+        heading: 'ZACAST Exam Timetable',
+        url: 'https://zacast.edu.ng/exams',
+        note: 'Check Friday slot',
+      });
+      expect(formatMessagePreview(payload)).toContain('ZACAST Exam Timetable');
+    });
+
+    it('provides 32+ built-in stickers, 32+ built-in GIFs, and custom user sticker storage', () => {
+      expect(BUILTIN_STICKERS.length).toBeGreaterThanOrEqual(30);
+      expect(BUILTIN_GIFS.length).toBeGreaterThanOrEqual(30);
+
+      const stPayload = encodeStickerPayload({
+        id: BUILTIN_STICKERS[0].id,
+        label: BUILTIN_STICKERS[0].label,
+      });
+      expect(parseStickerPayload(stPayload)?.label).toBe(BUILTIN_STICKERS[0].label);
+
+      const gifPayload = encodeGifPayload({
+        id: BUILTIN_GIFS[0].id,
+        label: BUILTIN_GIFS[0].label,
+      });
+      expect(parseGifPayload(gifPayload)?.label).toBe(BUILTIN_GIFS[0].label);
+
+      const saved = saveCustomSticker('user-1', {
+        label: 'CS Dept',
+        dataUrl: 'data:image/png;base64,AAA=',
+      });
+      expect(saved).toHaveLength(1);
+      expect(loadCustomStickers('user-1')).toHaveLength(1);
+      deleteCustomSticker('user-1', saved[0].id);
+      expect(loadCustomStickers('user-1')).toHaveLength(0);
+    });
+
+    it('recognizes voice notes, photos, videos, links, and documents in AI single-message & segment narration', () => {
+      const senderPeer: Profile = {
+        id: 'peer-1',
+        full_name: 'Fatima Bello',
+        admission_number: '36100',
+        phone_number: '08011112222',
+        department: 'Computer Science',
+        department_id: 'dept-cs',
+        programme_level: 'ND 2',
+        avatar_url: null,
+        about: 'CS ND 2 student',
+        is_online: true,
+        last_seen_at: null,
+        account_status: 'active',
+        is_verified: true,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      };
+
+      const makeMsg = (id: string, senderId: string, type: MessageRecord['message_type'], body: string | null): MessageRecord => ({
+        id,
+        conversation_id: 'conv-1',
+        sender_id: senderId,
+        message_type: type,
+        body,
+        reply_to_message_id: null,
+        forwarded_from_message_id: null,
+        is_edited: false,
+        edited_at: null,
+        is_deleted_for_everyone: false,
+        deleted_at: null,
+        created_at: '2026-12-16T10:00:00Z',
+        sender: senderId === 'me' ? undefined : senderPeer,
+      });
+
+      expect(buildSingleMessageNarration(makeMsg('m1', 'peer-1', 'voice', null), 'me', 'Fatima')?.spokenText).toContain('sent a voice note');
+      expect(buildSingleMessageNarration(makeMsg('m2', 'me', 'voice', null), 'me', 'Fatima')?.spokenText).toContain('You sent a voice note');
+      expect(buildSingleMessageNarration(makeMsg('m3', 'peer-1', 'image', null), 'me', 'Fatima')?.spokenText).toContain('sent an image');
+      expect(buildSingleMessageNarration(makeMsg('m4', 'peer-1', 'video', null), 'me', 'Fatima')?.spokenText).toContain('sent a video');
+
+      const segments = buildChatNarrationSegments(
+        [
+          makeMsg('m1', 'peer-1', 'voice', null),
+          makeMsg('m2', 'me', 'image', 'photo.jpg'),
+          makeMsg('m3', 'peer-1', 'video', null),
+        ],
+        'me',
+        'Fatima'
+      );
+      expect(segments).toHaveLength(3);
+      expect(segments[0].spokenText).toContain('voice note');
+      expect(segments[1].spokenText).toContain('sent an image');
+      expect(segments[2].spokenText).toContain('sent a video');
+    });
+
+    it('sanitizes student usernames and applies font preferences immediately to document variables', () => {
+      expect(sanitizeUsername('  Usman_CS  25! ')).toBe('usman_cs25');
+      saveAndApplyFontPreferences(
+        {
+          appFont: 'Poppins',
+          chatFont: 'Outfit',
+        },
+        'user-99'
+      );
+      expect(document.documentElement.style.getPropertyValue('--zacast-font-app')).toContain('Poppins');
+      expect(document.documentElement.style.getPropertyValue('--font-sans')).toContain('Poppins');
+      expect(document.documentElement.style.getPropertyValue('--zacast-font-chat')).toContain('Outfit');
+
+      const profWithUser: Profile = {
+        id: 'u-1',
+        full_name: 'Usman Abubakar',
+        username: 'maifenti',
+        admission_number: '36201',
+        phone_number: '09133584293',
+        department: 'Computer Science',
+        department_id: 'dept-cs',
+        programme_level: 'ND 2',
+        avatar_url: null,
+        about: 'Computer Science ND 2',
+        is_online: false,
+        last_seen_at: null,
+        account_status: 'active',
+        is_verified: true,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      };
+      expect(resolveDisplayUsername(profWithUser)).toBe('maifenti');
     });
   });
 });

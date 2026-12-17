@@ -111,12 +111,54 @@ async function synthesizeZacastSpeech(
   if (!cleanText) return null;
 
   const validVoice = normalizeAiVoice(voiceName);
-  const candidateTtsModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+  const interactionsTtsModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
 
-  for (const ttsModel of candidateTtsModels) {
+  for (const ttsModel of interactionsTtsModels) {
+    try {
+      const interaction = await (liveAi as unknown as {
+        interactions: {
+          create: (params: Record<string, unknown>) => Promise<{
+            output_audio?: { data?: string; mime_type?: string };
+            outputs?: Array<{ type?: string; data?: string; mime_type?: string }>;
+          }>;
+        };
+      }).interactions.create({
+        model: ttsModel,
+        input: cleanText,
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'en-US',
+              voice: validVoice,
+            },
+          ],
+        },
+        store: false,
+      });
+
+      if (interaction?.output_audio?.data) {
+        return ensureWavBufferBase64(
+          interaction.output_audio.data,
+          interaction.output_audio.mime_type || 'audio/wav'
+        );
+      }
+
+      const audioOut = (interaction?.outputs || []).find((o) => o?.type === 'audio' && o?.data);
+      if (audioOut?.data) {
+        return ensureWavBufferBase64(audioOut.data, audioOut.mime_type || 'audio/wav');
+      }
+    } catch (err) {
+      console.warn(`[ZACAST TTS interactions ${ttsModel}]`, err instanceof Error ? err.message : err);
+    }
+  }
+
+  // Fallback to Gemini 2.5 Flash Preview TTS via generateContent if 3.8 Interactions TTS is momentarily unavailable
+  const fallbackTtsModels = ['gemini-2.5-flash-preview-tts'];
+  for (const fallbackModel of fallbackTtsModels) {
     try {
       const response = await liveAi.models.generateContent({
-        model: ttsModel,
+        model: fallbackModel,
         contents: [{ role: 'user', parts: [{ text: cleanText }] }],
         config: {
           responseModalities: [Modality.AUDIO],
@@ -134,16 +176,10 @@ async function synthesizeZacastSpeech(
         }
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isRetryable =
-        /NOT_FOUND|not found|404|503|429|UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED/i.test(
-          msg
-        );
-      if (!isRetryable) {
-        throw err;
-      }
+      console.warn(`[ZACAST TTS fallback ${fallbackModel}]`, err instanceof Error ? err.message : err);
     }
   }
+
   return null;
 }
 
@@ -643,35 +679,46 @@ async function createServer() {
 
     try {
       let transcript = '';
-      const transcribeModels = ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite'];
-      for (const modelName of transcribeModels) {
+      const liveAi = getLiveGeminiClient();
+      if (liveAi) {
         try {
-          const transRes = await ai.models.generateContent({
-            model: modelName,
-            contents: [
+          const interaction = await (liveAi as unknown as {
+            interactions: {
+              create: (params: Record<string, unknown>) => Promise<{ output_text?: string }>;
+            };
+          }).interactions.create({
+            model: 'gemini-3.5-transcribe',
+            input: [
+              { type: 'audio', data: audioBase64, mime_type: mimeType },
               {
-                role: 'user',
-                parts: [
-                  { inlineData: { mimeType, data: audioBase64 } },
-                  {
-                    text: 'Transcribe this speech accurately in its original language (Hausa, English, Arabic, French, or Nigerian Pidgin). Return only the spoken words.',
-                  },
-                ],
+                type: 'text',
+                text: 'Transcribe this speech accurately in its original language (Hausa, English, Arabic, French, or Nigerian Pidgin). Return only the spoken words.',
               },
             ],
+            store: false,
           });
-          transcript = (transRes.text || '').trim();
-          if (transcript) break;
+          transcript = (interaction?.output_text || '').trim();
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const isRetryable =
-            /NOT_FOUND|not found|404|503|429|UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED/i.test(
-              msg
-            );
-          if (!isRetryable) {
-            throw err;
-          }
+          console.warn('[ZACAST Transcribe 3.5]', err instanceof Error ? err.message : err);
         }
+      }
+
+      if (!transcript) {
+        const transRes = await ai.models.generateContent({
+          model: 'gemini-3.5-flash-lite',
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { inlineData: { mimeType, data: audioBase64 } },
+                {
+                  text: 'Transcribe this speech accurately in its original language (Hausa, English, Arabic, French, or Nigerian Pidgin). Return only the spoken words.',
+                },
+              ],
+            },
+          ],
+        });
+        transcript = (transRes.text || '').trim();
       }
 
       if (!transcript) {

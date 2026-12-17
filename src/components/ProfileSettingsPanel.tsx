@@ -38,6 +38,11 @@ import {
   ZACAST_FONT_OPTIONS,
   type ZACASTFontName,
 } from '../lib/fontPreferences';
+import {
+  resolveDisplayUsername,
+  sanitizeUsername,
+  saveLocalUsername,
+} from '../lib/usernameHelper';
 import { extractSupabaseErrorMessage, validateFullNameInput, validatePhoneInput } from '../lib/validation';
 import { compressImageForFastUpload, triggerFastDownloadLink } from '../lib/mediaSpeed';
 import {
@@ -82,6 +87,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
   onSignOut,
 }) => {
   const [fullName, setFullName] = useState(currentUser.full_name);
+  const [username, setUsername] = useState(() => resolveDisplayUsername(currentUser) || '');
   const [phone, setPhone] = useState(currentUser.phone_number);
   const [about, setAbout] = useState(currentUser.about || '');
   const [level, setLevel] = useState(currentUser.programme_level || 'ND 2');
@@ -112,6 +118,7 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
 
   useEffect(() => {
     setFullName(currentUser.full_name);
+    setUsername(resolveDisplayUsername(currentUser) || '');
     setPhone(currentUser.phone_number);
     setAbout(currentUser.about || '');
     setLevel(currentUser.programme_level || 'ND 2');
@@ -247,16 +254,33 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
       setStatusMsg(phoneErr);
       return;
     }
+    const cleanUsername = sanitizeUsername(username);
+    if (cleanUsername && cleanUsername.length < 3) {
+      setStatusMsg('Username must be at least 3 characters (letters, numbers, _ or .).');
+      return;
+    }
     setSaving(true);
-    const { error } = await supabase
+    saveLocalUsername(currentUser.id, cleanUsername);
+    const basePayload = {
+      full_name: fullName.trim(),
+      phone_number: phone.trim(),
+      about: about.trim(),
+      programme_level: level,
+    };
+    let { error } = await supabase
       .from('profiles')
-      .update({
-        full_name: fullName.trim(),
-        phone_number: phone.trim(),
-        about: about.trim(),
-        programme_level: level,
-      })
+      .update({ ...basePayload, username: cleanUsername || null })
       .eq('id', currentUser.id);
+
+    // Graceful retry if SQL migration 008 (username column) has not been applied yet
+    if (error && /username|column|PGRST204/i.test(error.message || '')) {
+      const retry = await supabase
+        .from('profiles')
+        .update(basePayload)
+        .eq('id', currentUser.id);
+      error = retry.error;
+    }
+    void supabase.auth.updateUser({ data: { username: cleanUsername || null } }).catch(() => {});
     setSaving(false);
     if (error) {
       setStatusMsg(extractSupabaseErrorMessage(error, 'Failed to save profile.'));
@@ -341,6 +365,11 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
           </div>
           <div className="text-center sm:text-left flex-1 min-w-0">
             <h2 className="text-xl font-bold text-[#0B2348] dark:text-[#E9EDEF] truncate">{currentUser.full_name}</h2>
+            {resolveDisplayUsername(currentUser) && (
+              <p className="text-xs font-medium text-slate-500 dark:text-[#8696A0]">
+                ~{resolveDisplayUsername(currentUser)}
+              </p>
+            )}
             <p className="text-xs text-slate-500 font-mono mt-0.5">
               {currentUser.serial_number ? `#${currentUser.serial_number} · ` : ''}
               {formatDisplayAdmission(currentUser.admission_number)} ·{' '}
@@ -430,6 +459,20 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
                 required
                 className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
               />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Username (~handle)</label>
+              <div className="relative">
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm font-bold text-slate-400">~</span>
+                <input
+                  type="text"
+                  value={username}
+                  onChange={(e) => setUsername(sanitizeUsername(e.target.value))}
+                  placeholder="e.g. danmoyi"
+                  maxLength={24}
+                  className="w-full min-h-[42px] pl-7 pr-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+                />
+              </div>
             </div>
             <div>
               <label className="block text-xs font-semibold mb-1">Phone Number</label>

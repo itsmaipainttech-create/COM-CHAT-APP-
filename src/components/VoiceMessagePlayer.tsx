@@ -8,6 +8,8 @@ interface VoiceMessagePlayerProps {
   senderName: string;
   senderAvatarUrl?: string | null;
   isMine: boolean;
+  isPlayed?: boolean;
+  onFirstPlay?: () => void;
 }
 
 const BAR_COUNT = 28;
@@ -47,12 +49,15 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
   senderName,
   senderAvatarUrl,
   isMine,
+  isPlayed = false,
+  onFirstPlay,
 }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const notifiedPlayRef = useRef(false);
 
   const [isPlaying, setIsPlaying] = useState(false);
-  const [hasPlayed, setHasPlayed] = useState(isMine);
+  const [hasPlayed, setHasPlayed] = useState(isMine || isPlayed);
   const [duration, setDuration] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [speedIdx, setSpeedIdx] = useState(0);
@@ -88,6 +93,10 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
         await audio.play();
         setIsPlaying(true);
         setHasPlayed(true);
+        if (!notifiedPlayRef.current) {
+          notifiedPlayRef.current = true;
+          onFirstPlay?.();
+        }
       } catch {
         setIsPlaying(false);
       }

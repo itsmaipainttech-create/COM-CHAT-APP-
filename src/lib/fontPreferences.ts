@@ -77,9 +77,17 @@ export function saveAndApplyFontPreferences(
     }
   }
   if (typeof document !== 'undefined') {
+    const appStack = getFontStack(prefs.appFont);
+    const chatStack = getFontStack(prefs.chatFont);
     const root = document.documentElement;
-    root.style.setProperty('--zacast-font-app', getFontStack(prefs.appFont));
-    root.style.setProperty('--zacast-font-chat', getFontStack(prefs.chatFont));
+    root.style.setProperty('--zacast-font-app', appStack);
+    root.style.setProperty('--zacast-font-display', appStack);
+    root.style.setProperty('--font-sans', appStack);
+    root.style.setProperty('--zacast-font-chat', chatStack);
+    root.style.fontFamily = appStack;
+    if (document.body) {
+      document.body.style.fontFamily = appStack;
+    }
   }
 }
 

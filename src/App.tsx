@@ -47,6 +47,7 @@ import {
   mergeCachedAndRemoteMessages,
   saveCachedChatMessages,
 } from './lib/offlineChatCache';
+import { formatMessagePreview } from './lib/pollCodec';
 import type {
   AppRole,
   CallType,
@@ -139,6 +140,7 @@ export default function App() {
   const [profileModalTarget, setProfileModalTarget] = useState<Profile | null>(null);
   const [loadingChats, setLoadingChats] = useState(false);
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
+  const [liveOnlineUserIds, setLiveOnlineUserIds] = useState<Set<string>>(new Set());
   const [isAppLocked, setIsAppLocked] = useState(false);
   const [appLockEnabled, setAppLockEnabled] = useState(false);
   const [studentToolsOpen, setStudentToolsOpen] = useState(false);
@@ -150,6 +152,7 @@ export default function App() {
   const convDebounceRef = useRef<number | null>(null);
   const selectedConvIdRef = useRef<string | null>(null);
   const profileRef = useRef<Profile | null>(null);
+  const allProfilesRef = useRef<Profile[]>([]);
 
   useEffect(() => {
     selectedConvIdRef.current = selectedConvId;
@@ -159,10 +162,14 @@ export default function App() {
     profileRef.current = profile;
   }, [profile]);
 
+  useEffect(() => {
+    allProfilesRef.current = allProfiles;
+  }, [allProfiles]);
+
   const globalRole = useMemo(() => getHighestRole(roles), [roles]);
   const isAdmin = globalRole === 'super_admin' || globalRole === 'admin';
 
-  // Active Department Branding (dynamically switches Logo & Name based on user's Department)
+  // Active Department Branding (switches to Dept Logo only once user has a Department profile)
   const activeDepartment = useMemo(() => {
     if (!profile) return DEFAULT_CS_DEPARTMENT;
     const matched = departments.find(
@@ -173,9 +180,11 @@ export default function App() {
     return matched || DEFAULT_CS_DEPARTMENT;
   }, [departments, profile]);
 
-  const activeBrandLogo = resolveBrandLogoUrl(activeDepartment.logo_url);
+  const activeBrandLogo = profile
+    ? resolveBrandLogoUrl(activeDepartment.logo_url)
+    : getDefaultZacastLogoUrl();
   const activeBrandTitle =
-    activeDepartment.name === 'Computer Science'
+    !profile || activeDepartment.name === 'Computer Science'
       ? 'ZACAST STUDENT CONNECT'
       : `${activeDepartment.name.toUpperCase()} CONNECT`;
 
@@ -231,6 +240,7 @@ export default function App() {
     void (async () => {
       try {
         const { StatusBar, Style } = await import('@capacitor/status-bar');
+        await StatusBar.setOverlaysWebView({ overlay: false });
         await StatusBar.setBackgroundColor({ color: theme === 'dark' ? '#202C33' : '#00843D' });
         await StatusBar.setStyle({ style: Style.Dark });
       } catch {
@@ -654,6 +664,38 @@ export default function App() {
       .update({ is_online: true, last_seen_at: new Date().toISOString() })
       .eq('id', authUserId);
 
+    const presenceChannel = supabase.channel('zacast-presence', {
+      config: { presence: { key: authUserId } },
+    });
+
+    presenceChannel
+      .on('presence', { event: 'sync' }, () => {
+        const state = presenceChannel.presenceState<{ user_id?: string }>();
+        const onlineSet = new Set<string>();
+        for (const [key, presences] of Object.entries(state)) {
+          if (key) onlineSet.add(key);
+          for (const p of presences) {
+            if (p?.user_id) onlineSet.add(p.user_id);
+          }
+        }
+        setLiveOnlineUserIds(onlineSet);
+      })
+      .subscribe(async (status) => {
+        if (status === 'SUBSCRIBED') {
+          await presenceChannel.track({
+            user_id: authUserId,
+            online_at: new Date().toISOString(),
+          });
+        }
+      });
+
+    const heartbeatTimer = window.setInterval(() => {
+      void supabase
+        .from('profiles')
+        .update({ is_online: true, last_seen_at: new Date().toISOString() })
+        .eq('id', authUserId);
+    }, 60_000);
+
     const handleBeforeUnload = () => {
       void supabase
         .from('profiles')
@@ -673,6 +715,25 @@ export default function App() {
       .channel(`user-sync:${authUserId}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, scheduleConvRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'conversation_members' }, scheduleConvRefresh)
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'profiles' }, (payload) => {
+        const updated = payload.new as Partial<Profile> | null;
+        if (!updated?.id) return;
+        setAllProfiles((prev) =>
+          prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p))
+        );
+        setConversations((prev) =>
+          prev.map((c) => {
+            if (!c.other_user || c.other_user.id !== updated.id) return c;
+            const mergedUser: Profile = {
+              ...c.other_user,
+              ...updated,
+              id: c.other_user.id,
+              full_name: updated.full_name ?? c.other_user.full_name,
+            };
+            return { ...c, other_user: mergedUser };
+          })
+        );
+      })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'statuses' }, () => {
         void loadActiveStatusUsers();
       })
@@ -717,8 +778,11 @@ export default function App() {
               !isCurrentOpenConv
             ) {
               try {
+                const formattedBody = rec.body
+                  ? formatMessagePreview(rec.body)
+                  : 'New update on ZACAST STUDENT CONNECT';
                 new Notification(rec.title, {
-                  body: rec.body || 'New update on ZACAST STUDENT CONNECT',
+                  body: formattedBody,
                   icon: `${import.meta.env.BASE_URL}pwa-192x192.png`,
                   badge: `${import.meta.env.BASE_URL}pwa-192x192.png`,
                 });
@@ -735,22 +799,79 @@ export default function App() {
       .channel(`incoming-calls:${authUserId}`)
       .on('broadcast', { event: 'incoming-call' }, ({ payload }) => {
         if (!payload?.callId || !payload?.caller) return;
-        setActiveCall({
-          callId: payload.callId,
-          direction: 'incoming',
-          callType: payload.callType || 'voice',
-          conversationId: payload.conversationId || null,
-          peer: payload.caller as Profile,
-          offerSdp: payload.offer,
+        setActiveCall((prev) => {
+          if (prev && prev.callId === payload.callId) {
+            return prev.offerSdp ? prev : { ...prev, offerSdp: payload.offer };
+          }
+          return {
+            callId: payload.callId,
+            direction: 'incoming',
+            callType: payload.callType || 'voice',
+            conversationId: payload.conversationId || null,
+            peer: payload.caller as Profile,
+            offerSdp: payload.offer,
+          };
         });
       })
       .subscribe();
 
+    const incomingCallsDbChannel = supabase
+      .channel(`incoming-calls-db:${authUserId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'calls', filter: `callee_id=eq.${authUserId}` },
+        async (payload) => {
+          const row = payload.new as {
+            id?: string;
+            caller_id?: string;
+            call_type?: CallType;
+            call_status?: string;
+            conversation_id?: string | null;
+          } | null;
+          if (!row?.id || !row.caller_id) return;
+
+          if (row.call_status === 'ringing' || row.call_status === 'initiated') {
+            let callerProfile =
+              allProfilesRef.current.find((p) => p.id === row.caller_id) || null;
+            if (!callerProfile) {
+              const { data: profData } = await supabase
+                .from('profiles')
+                .select('*')
+                .eq('id', row.caller_id)
+                .maybeSingle();
+              if (profData) callerProfile = profData as Profile;
+            }
+            if (!callerProfile) return;
+            setActiveCall((prev) => {
+              if (prev && prev.callId === row.id) return prev;
+              return {
+                callId: row.id!,
+                direction: 'incoming',
+                callType: row.call_type || 'voice',
+                conversationId: row.conversation_id || null,
+                peer: callerProfile!,
+              };
+            });
+          } else if (
+            row.call_status === 'ended' ||
+            row.call_status === 'missed' ||
+            row.call_status === 'rejected' ||
+            row.call_status === 'failed'
+          ) {
+            setActiveCall((prev) => (prev && prev.callId === row.id ? null : prev));
+          }
+        }
+      )
+      .subscribe();
+
     return () => {
+      window.clearInterval(heartbeatTimer);
       if (convDebounceRef.current) window.clearTimeout(convDebounceRef.current);
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      void supabase.removeChannel(presenceChannel);
       void supabase.removeChannel(convChannel);
       void supabase.removeChannel(incomingCallsChannel);
+      void supabase.removeChannel(incomingCallsDbChannel);
     };
   }, [authUserId, globalRole, isOnline, loadActiveStatusUsers, loadConversations, loadNotifications]);
 
@@ -1038,7 +1159,7 @@ export default function App() {
           <header
             className={`${
               hideMobileChrome ? 'hidden lg:flex' : 'flex'
-            } items-center justify-between gap-1.5 sm:gap-2 px-2.5 sm:px-4 min-h-14 py-1.5 w-full max-w-full bg-gradient-to-r from-[#007A33] to-[#00843D] dark:from-[#202C33] dark:to-[#202C33] text-white dark:text-[#E9EDEF] shrink-0 border-b border-white/15 dark:border-[#222D34]`}
+            } pt-safe items-center justify-between gap-1.5 sm:gap-2 px-2.5 sm:px-4 min-h-14 py-1.5 w-full max-w-full bg-gradient-to-r from-[#007A33] to-[#00843D] dark:from-[#202C33] dark:to-[#202C33] text-white dark:text-[#E9EDEF] shrink-0 border-b border-white/15 dark:border-[#222D34]`}
           >
             <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
               <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-white p-0.5 flex items-center justify-center shrink-0 shadow-2xs overflow-hidden">
@@ -1273,6 +1394,7 @@ export default function App() {
                             currentUser={profile}
                             allProfiles={scopedProfiles}
                             activeStatusUserIds={activeStatusUserIds}
+                            onlineUserIds={liveOnlineUserIds}
                             loading={loadingChats}
                             isAIOpen={aiChatOpen && !selectedConversation}
                             onSelectConversation={(conv) => handleSelectConversation(conv.id)}
@@ -1300,6 +1422,7 @@ export default function App() {
                               currentUser={profile}
                               globalRole={globalRole}
                               isOnline={isOnline}
+                              onlineUserIds={liveOnlineUserIds}
                               conversations={conversations}
                               activeStatusUserIds={activeStatusUserIds}
                               onBack={() => setSelectedConvId(null)}
@@ -1508,6 +1631,7 @@ export default function App() {
               profile={profileModalTarget}
               currentUserId={profile.id}
               hasActiveStatus={activeStatusUserIds.has(profileModalTarget.id)}
+              isOnlineOverride={liveOnlineUserIds.has(profileModalTarget.id)}
               isBlocked={blockedUserIds.has(profileModalTarget.id)}
               onClose={() => setProfileModalTarget(null)}
               onMessage={(t) => {

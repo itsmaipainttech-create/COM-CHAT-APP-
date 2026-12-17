@@ -1,5 +1,9 @@
 import type { MessageReaction } from '../types/database';
 
+import { formatRichMessagePreview } from './richMessageCodec';
+import { parseLectureAnnouncementMessage } from './announcementCodec';
+import { parseSilentBody } from './plusFeatures';
+
 export const POLL_PREFIX = '__ZACAST_POLL__:';
 export const POLL_REACTION_PREFIX = 'poll:';
 
@@ -220,11 +224,14 @@ export function formatMessagePreview(
   body: string | null | undefined,
   messageType?: string
 ): string {
-  const poll = parsePollPayload(body);
+  const { displayBody } = parseSilentBody(body || '');
+  const cleanBody = displayBody || body || '';
+
+  const poll = parsePollPayload(cleanBody);
   if (poll) {
     return `📊 Poll: ${poll.question}`;
   }
-  const callLog = parseCallLogPayload(body);
+  const callLog = parseCallLogPayload(cleanBody);
   if (callLog) {
     const typeLabel = callLog.callType === 'video' ? 'Video call' : 'Voice call';
     if (callLog.outcome === 'no_answer') return `📞 ${typeLabel} · No answer`;
@@ -233,9 +240,26 @@ export function formatMessagePreview(
     const dur = formatCallDurationLabel(callLog.durationSeconds);
     return `📞 ${typeLabel}${dur ? ` · ${dur}` : ''}`;
   }
-  if (body && body.trim().length > 0) {
-    return body;
+  const lecture = parseLectureAnnouncementMessage(cleanBody);
+  if (lecture) {
+    const first = lecture.lectures[0];
+    return first
+      ? `📢 Lecture: ${first.courseCode} (${first.time} · ${first.venue})`
+      : '📢 Lecture Announcement';
   }
+  const richPreview = formatRichMessagePreview(cleanBody);
+  if (richPreview) {
+    return richPreview;
+  }
+  if (cleanBody.trim().length > 0) {
+    return cleanBody.trim();
+  }
+  if (messageType === 'voice') return '🎤 Voice message';
+  if (messageType === 'audio') return '🎵 Audio';
+  if (messageType === 'image') return '📷 Photo';
+  if (messageType === 'video') return '🎥 Video';
+  if (messageType === 'document') return '📄 Document';
+  if (messageType === 'location') return '📍 Location';
   if (messageType) {
     return `[${messageType}]`;
   }

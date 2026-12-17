@@ -14,11 +14,16 @@ import {
   Clock,
   Code,
   Copy,
+  Download,
   Edit3,
+  ExternalLink,
   FileText,
   Forward,
+  Globe,
   Image as ImageIcon,
+  Info,
   Italic,
+  Link2,
   Lock,
   Mic,
   MoreVertical,
@@ -49,8 +54,8 @@ import {
   X,
   Zap,
   AlertCircle,
-  Download,
   Megaphone,
+  Palette,
   RefreshCw,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
@@ -125,12 +130,33 @@ import {
 import {
   AI_VOICE_PRESETS,
   buildChatNarrationSegments,
+  buildSingleMessageNarration,
   loadSavedAIVoice,
   playZacastSpeech,
   saveAIVoice,
   stopZacastSpeech,
   type AIVoicePreset,
 } from '../lib/aiVoiceClient';
+import {
+  BUILTIN_GIFS,
+  BUILTIN_STICKERS,
+  deleteCustomSticker,
+  loadCustomStickers,
+  saveCustomSticker,
+  type CatalogGif,
+  type CatalogSticker,
+  type CustomStickerItem,
+} from '../lib/stickerGifCatalog';
+import {
+  encodeGifPayload,
+  encodeLinkCardPayload,
+  encodeStickerPayload,
+  isStickerMessageBody,
+  parseGifPayload,
+  parseLinkCardPayload,
+  parseStatusReplyPayload,
+  parseStickerPayload,
+} from '../lib/richMessageCodec';
 import type {
   AppRole,
   ConversationSummary,
@@ -146,6 +172,7 @@ interface ChatRoomProps {
   currentUser: Profile;
   globalRole: AppRole;
   isOnline: boolean;
+  onlineUserIds?: Set<string>;
   conversations: ConversationSummary[];
   activeStatusUserIds?: Set<string>;
   onBack?: () => void;
@@ -169,6 +196,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   currentUser,
   globalRole,
   isOnline,
+  onlineUserIds,
   conversations,
   activeStatusUserIds,
   onBack,
@@ -258,6 +286,34 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [voicePickerOpen, setVoicePickerOpen] = useState(false);
   const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
 
+  // Rich Composer Drawer (Emoji | GIF | Sticker), Custom Sticker Studio, Link Modal, Editing, Message Info
+  const [composerDrawerTab, setComposerDrawerTab] = useState<'emoji' | 'gif' | 'sticker'>('emoji');
+  const [pickerSearch, setPickerSearch] = useState('');
+  const [customStickers, setCustomStickers] = useState<CustomStickerItem[]>(() =>
+    loadCustomStickers(currentUser.id)
+  );
+  const [customStickerModalOpen, setCustomStickerModalOpen] = useState(false);
+  const [stickerEmoji, setStickerEmoji] = useState('🎓');
+  const [stickerText, setStickerText] = useState('');
+  const [stickerBg, setStickerBg] = useState('#087A45');
+  const [stickerShape, setStickerShape] = useState<'circle' | 'rounded' | 'badge'>('rounded');
+  const [stickerImageUrl, setStickerImageUrl] = useState<string | null>(null);
+  const [linkModalOpen, setLinkModalOpen] = useState(false);
+  const [linkHeading, setLinkHeading] = useState('');
+  const [linkUrl, setLinkUrl] = useState('');
+  const [linkNote, setLinkNote] = useState('');
+  const [editingLinkMsg, setEditingLinkMsg] = useState<MessageRecord | null>(null);
+  const [editingAnnouncementMsg, setEditingAnnouncementMsg] = useState<MessageRecord | null>(null);
+  const [messageInfoTarget, setMessageInfoTarget] = useState<MessageRecord | null>(null);
+  const [playedVoiceIds, setPlayedVoiceIds] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('zacast_voice_played_v1');
+      return new Set(raw ? (JSON.parse(raw) as string[]) : []);
+    } catch {
+      return new Set();
+    }
+  });
+
   const readerSessionRef = useRef(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
@@ -270,6 +326,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const stickerFileInputRef = useRef<HTMLInputElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const typingChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
 
@@ -278,12 +335,66 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     ? conversation.group?.name || conversation.title || 'Group Chat'
     : conversation.other_user?.full_name || 'Student';
 
+  const isOtherOnline = useMemo(
+    () =>
+      Boolean(
+        !isGroup &&
+          conversation.other_user &&
+          (conversation.other_user.is_online || onlineUserIds?.has(conversation.other_user.id))
+      ),
+    [conversation.other_user, isGroup, onlineUserIds]
+  );
+
+  const markVoicePlayed = useCallback((messageId: string) => {
+    setPlayedVoiceIds((prev) => {
+      if (prev.has(messageId)) return prev;
+      const next = new Set(prev);
+      next.add(messageId);
+      try {
+        localStorage.setItem('zacast_voice_played_v1', JSON.stringify(Array.from(next).slice(-300)));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
   const stopAllAiReading = useCallback(() => {
     readerSessionRef.current += 1;
     stopZacastSpeech();
     setChatReaderActive(false);
     setSpeakingMsgId(null);
   }, []);
+
+  const speakSingleMessage = useCallback(
+    (msg: MessageRecord) => {
+      if (speakingMsgId === msg.id && !chatReaderActive) {
+        stopAllAiReading();
+        return;
+      }
+      const narration = buildSingleMessageNarration(msg, currentUser.id, chatTitle);
+      if (!narration) {
+        setErrorMsg('No readable content in this message.');
+        return;
+      }
+      readerSessionRef.current += 1;
+      const sid = readerSessionRef.current;
+      setErrorMsg(null);
+      setChatReaderActive(false);
+      setVoicePickerOpen(true);
+      setSpeakingMsgId(msg.id);
+      void playZacastSpeech(narration.spokenText, selectedAiVoice)
+        .catch(() => {
+          // Ignore playback interruptions
+        })
+        .finally(() => {
+          if (readerSessionRef.current === sid) {
+            setSpeakingMsgId(null);
+          }
+        });
+    },
+    [chatReaderActive, chatTitle, currentUser.id, selectedAiVoice, speakingMsgId, stopAllAiReading]
+  );
 
   const startChatReader = useCallback(
     async (startIdx = 0, overrideVoice?: AIVoicePreset) => {
@@ -321,6 +432,19 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       }
     },
     [chatTitle, currentUser.id, messages, selectedAiVoice]
+  );
+
+  const startChatReaderFromMessage = useCallback(
+    (msg: MessageRecord) => {
+      const segments = buildChatNarrationSegments(messages, currentUser.id, chatTitle);
+      const foundIdx = segments.findIndex((s) => s.messageId === msg.id);
+      if (foundIdx >= 0) {
+        void startChatReader(foundIdx);
+      } else {
+        speakSingleMessage(msg);
+      }
+    },
+    [chatTitle, currentUser.id, messages, speakSingleMessage, startChatReader]
   );
 
   const handleSelectAiVoice = useCallback(
@@ -461,6 +585,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     () => mentionCandidates.map((m) => m.full_name).filter(Boolean),
     [mentionCandidates]
   );
+
+  const groupOnlineCount = useMemo(() => {
+    if (!isGroup) return 0;
+    let count = isOnline ? 1 : 0;
+    for (const member of mentionCandidates) {
+      if (member.is_online || onlineUserIds?.has(member.id)) count += 1;
+    }
+    return count;
+  }, [isGroup, isOnline, mentionCandidates, onlineUserIds]);
 
   const filteredMentionOptions = useMemo(() => {
     if (!mentionTrigger) return [];
@@ -1119,22 +1252,25 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
     if (editingMsg) {
       const targetId = editingMsg.id;
+      const wasSilent = parseSilentBody(editingMsg.body).isSilent;
+      const editedBody = encodeSilentBody(trimmed, wasSilent);
       const editedAt = new Date().toISOString();
       setEditingMsg(null);
       setComposerText('');
       setMessages((prev) =>
         prev.map((m) =>
-          m.id === targetId ? { ...m, body: trimmed, is_edited: true, edited_at: editedAt } : m
+          m.id === targetId ? { ...m, body: editedBody, is_edited: true, edited_at: editedAt } : m
         )
       );
       const { error } = await supabase
         .from('messages')
-        .update({ body: trimmed, is_edited: true, edited_at: editedAt })
-        .eq('id', targetId)
-        .eq('sender_id', currentUser.id);
+        .update({ body: editedBody, is_edited: true, edited_at: editedAt })
+        .eq('id', targetId);
       if (error) {
         setErrorMsg(error.message);
         void loadMessages();
+      } else {
+        debouncedRefreshConversations();
       }
       return;
     }
@@ -1306,6 +1442,35 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       announcedBy: announcedBy.trim() || currentUser.full_name,
     });
 
+    if (editingAnnouncementMsg) {
+      const targetId = editingAnnouncementMsg.id;
+      const editedAt = new Date().toISOString();
+      setEditingAnnouncementMsg(null);
+      setLectureModalOpen(false);
+      setLectureSlots([{ courseCode: '', courseTitle: '', lecturer: '', time: '', venue: '' }]);
+      setShowAttachMenu(false);
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === targetId
+            ? { ...m, body: formattedBody, is_edited: true, edited_at: editedAt }
+            : m
+        )
+      );
+
+      const { error } = await supabase
+        .from('messages')
+        .update({ body: formattedBody, is_edited: true, edited_at: editedAt })
+        .eq('id', targetId);
+      if (error) {
+        setErrorMsg(extractSupabaseErrorMessage(error, 'Could not save announcement update.'));
+        void loadMessages();
+      } else {
+        debouncedRefreshConversations();
+      }
+      return;
+    }
+
     const clientMsgId = crypto.randomUUID();
     const nowIso = new Date().toISOString();
     setLectureModalOpen(false);
@@ -1399,6 +1564,179 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       setMessages((prev) =>
         prev.map((m) => (m.id === clientMsgId ? { ...m, local_status: 'failed' } : m))
       );
+    }
+  };
+
+  const handleSendLinkCard = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canPost) return;
+    let payload = '';
+    try {
+      payload = encodeLinkCardPayload({
+        heading: linkHeading,
+        url: linkUrl,
+        note: linkNote,
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Enter a valid link heading and URL.');
+      return;
+    }
+
+    if (editingLinkMsg) {
+      const targetId = editingLinkMsg.id;
+      const editedAt = new Date().toISOString();
+      setEditingLinkMsg(null);
+      setLinkModalOpen(false);
+      setLinkHeading('');
+      setLinkUrl('');
+      setLinkNote('');
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === targetId ? { ...m, body: payload, is_edited: true, edited_at: editedAt } : m
+        )
+      );
+      const { error } = await supabase
+        .from('messages')
+        .update({ body: payload, is_edited: true, edited_at: editedAt })
+        .eq('id', targetId);
+      if (error) {
+        setErrorMsg(error.message);
+        void loadMessages();
+      } else {
+        debouncedRefreshConversations();
+      }
+      return;
+    }
+
+    const currentReply = replyTo;
+    setLinkModalOpen(false);
+    setLinkHeading('');
+    setLinkUrl('');
+    setLinkNote('');
+    setReplyTo(null);
+    setShowAttachMenu(false);
+    await dispatchTextMessage(payload, {
+      silent: silentMode,
+      replyToId: currentReply?.id || null,
+    });
+    setSilentMode(false);
+  };
+
+  const handleSendSticker = async (sticker: CatalogSticker | CustomStickerItem) => {
+    if (!canPost) return;
+    const payload = encodeStickerPayload({
+      id: sticker.id,
+      label: sticker.label,
+      dataUrl: 'dataUrl' in sticker ? sticker.dataUrl : undefined,
+    });
+    const currentReply = replyTo;
+    setReplyTo(null);
+    setShowEmojiPicker(false);
+    await dispatchTextMessage(payload, {
+      silent: silentMode,
+      replyToId: currentReply?.id || null,
+    });
+  };
+
+  const handleSendGif = async (gif: CatalogGif) => {
+    if (!canPost) return;
+    const payload = encodeGifPayload({
+      id: gif.id,
+      label: gif.label,
+    });
+    const currentReply = replyTo;
+    setReplyTo(null);
+    setShowEmojiPicker(false);
+    await dispatchTextMessage(payload, {
+      silent: silentMode,
+      replyToId: currentReply?.id || null,
+    });
+  };
+
+  const handleSaveCustomSticker = async (sendImmediately: boolean) => {
+    try {
+      const size = 256;
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      ctx.clearRect(0, 0, size, size);
+      ctx.save();
+
+      // Clip shape
+      ctx.beginPath();
+      if (stickerShape === 'circle') {
+        ctx.arc(size / 2, size / 2, size / 2 - 8, 0, Math.PI * 2);
+      } else {
+        const radius = stickerShape === 'badge' ? 56 : 38;
+        ctx.roundRect(8, 8, size - 16, size - 16, radius);
+      }
+      ctx.clip();
+
+      if (stickerImageUrl) {
+        await new Promise<void>((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            const scale = Math.max(size / img.width, size / img.height);
+            const dw = img.width * scale;
+            const dh = img.height * scale;
+            ctx.drawImage(img, (size - dw) / 2, (size - dh) / 2, dw, dh);
+            resolve();
+          };
+          img.onerror = () => resolve();
+          img.src = stickerImageUrl;
+        });
+      } else {
+        ctx.fillStyle = stickerBg;
+        ctx.fillRect(0, 0, size, size);
+        ctx.font = stickerText.trim() ? '118px sans-serif' : '142px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(stickerEmoji || '🎓', size / 2, stickerText.trim() ? size * 0.42 : size * 0.52);
+      }
+
+      if (stickerText.trim()) {
+        ctx.fillStyle = 'rgba(0,0,0,0.55)';
+        ctx.fillRect(0, size - 60, size, 60);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = 'bold 26px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(stickerText.trim().slice(0, 18), size / 2, size - 30);
+      }
+
+      ctx.restore();
+
+      // White sticker border
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 8;
+      ctx.beginPath();
+      if (stickerShape === 'circle') {
+        ctx.arc(size / 2, size / 2, size / 2 - 8, 0, Math.PI * 2);
+      } else {
+        const radius = stickerShape === 'badge' ? 56 : 38;
+        ctx.roundRect(8, 8, size - 16, size - 16, radius);
+      }
+      ctx.stroke();
+
+      const dataUrl = canvas.toDataURL('image/png');
+      const updated = saveCustomSticker(currentUser.id, {
+        label: stickerText.trim() || 'Custom Sticker',
+        dataUrl,
+      });
+      setCustomStickers(updated);
+      setCustomStickerModalOpen(false);
+      setStickerText('');
+      setStickerImageUrl(null);
+      setComposerDrawerTab('sticker');
+
+      if (sendImmediately && updated[0]) {
+        await handleSendSticker(updated[0]);
+      }
+    } catch {
+      setErrorMsg('Could not create custom sticker.');
     }
   };
 
@@ -1996,7 +2334,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
       {/* Chat Header OR WhatsApp Contextual Selection Bar */}
       {inSelectionMode ? (
-        <header className="relative z-30 flex items-center justify-between gap-2 px-2 sm:px-4 h-14 w-full max-w-full bg-[#0B2348] dark:bg-[#202C33] text-white shrink-0 shadow-xs">
+        <header className="relative z-30 pt-safe flex items-center justify-between gap-2 px-2 sm:px-4 min-h-14 py-1 w-full max-w-full bg-[#0B2348] dark:bg-[#202C33] text-white shrink-0 shadow-xs">
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
@@ -2020,7 +2358,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 }}
                 aria-label="Reply"
                 title="Reply"
-                className="p-2 rounded-full hover:bg-white/10 w-10 h-10 flex items-center justify-center cursor-pointer"
+                className="p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
               >
                 <Reply className="w-4.5 h-4.5" />
               </button>
@@ -2045,7 +2383,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 }}
                 aria-label={starredIdSet.has(singleSelectedMsg.id) ? 'Unstar message' : 'Star message'}
                 title={starredIdSet.has(singleSelectedMsg.id) ? 'Unstar message' : 'Bookmark message'}
-                className="p-2 rounded-full hover:bg-white/10 w-10 h-10 flex items-center justify-center cursor-pointer"
+                className="p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
               >
                 <Star
                   className={`w-4.5 h-4.5 ${
@@ -2055,38 +2393,50 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               </button>
             )}
 
-            {singleSelectedMsg &&
-              singleSelectedMsg.body &&
-              !singleSelectedMsg.is_deleted_for_everyone && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (speakingMsgId === singleSelectedMsg.id) {
-                      stopAllAiReading();
-                    } else {
-                      const clean = formatMessagePreview(
-                        parseSilentBody(singleSelectedMsg.body).displayBody,
-                        singleSelectedMsg.message_type
-                      );
-                      readerSessionRef.current += 1;
-                      const sid = readerSessionRef.current;
-                      setChatReaderActive(false);
-                      setSpeakingMsgId(singleSelectedMsg.id);
-                      void playZacastSpeech(clean, selectedAiVoice).finally(() => {
-                        if (readerSessionRef.current === sid) {
-                          setSpeakingMsgId(null);
-                        }
-                      });
-                    }
-                    clearSelection();
-                  }}
-                  aria-label="Listen aloud"
-                  title={`Listen aloud (${selectedAiVoice})`}
-                  className="p-2 rounded-full hover:bg-white/10 w-10 h-10 flex items-center justify-center cursor-pointer"
-                >
-                  <Volume2 className="w-4.5 h-4.5" />
-                </button>
-              )}
+            {singleSelectedMsg && !singleSelectedMsg.is_deleted_for_everyone && (
+              <button
+                type="button"
+                onClick={() => {
+                  speakSingleMessage(singleSelectedMsg);
+                  clearSelection();
+                }}
+                aria-label="Listen to this message"
+                title={`Listen to this message (${selectedAiVoice})`}
+                className="p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
+              >
+                <Volume2 className="w-4.5 h-4.5" />
+              </button>
+            )}
+
+            {singleSelectedMsg && !singleSelectedMsg.is_deleted_for_everyone && (
+              <button
+                type="button"
+                onClick={() => {
+                  startChatReaderFromMessage(singleSelectedMsg);
+                  clearSelection();
+                }}
+                aria-label="Read chat from this message"
+                title="Read from this message"
+                className="p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
+              >
+                <AudioLines className="w-4.5 h-4.5" />
+              </button>
+            )}
+
+            {singleSelectedMsg && !singleSelectedMsg.local_status && !singleSelectedMsg.is_deleted_for_everyone && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMessageInfoTarget(singleSelectedMsg);
+                  clearSelection();
+                }}
+                aria-label="Message info"
+                title="Message info (Read & Seen)"
+                className="p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
+              >
+                <Info className="w-4.5 h-4.5" />
+              </button>
+            )}
 
             {singleSelectedMsg && canPinOrModerate && !singleSelectedMsg.is_deleted_for_everyone && (
               <button
@@ -2094,7 +2444,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 onClick={() => void handlePinMessage(singleSelectedMsg.id)}
                 aria-label="Pin message"
                 title="Pin message"
-                className="p-2 rounded-full hover:bg-white/10 w-10 h-10 flex items-center justify-center cursor-pointer"
+                className="p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
               >
                 <Pin className="w-4.5 h-4.5" />
               </button>
@@ -2105,7 +2455,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               onClick={() => setDeleteModalMsgs(selectedMessages)}
               aria-label="Delete selected messages"
               title="Delete"
-              className="p-2 rounded-full hover:bg-white/10 w-10 h-10 flex items-center justify-center cursor-pointer"
+              className="p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
             >
               <Trash2 className="w-4.5 h-4.5" />
             </button>
@@ -2119,7 +2469,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 }}
                 aria-label="Forward message"
                 title="Forward"
-                className="p-2 rounded-full hover:bg-white/10 w-10 h-10 flex items-center justify-center cursor-pointer"
+                className="p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
               >
                 <Forward className="w-4.5 h-4.5" />
               </button>
@@ -2130,7 +2480,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 type="button"
                 onClick={() => setShowSelectionMore((s) => !s)}
                 aria-label="More message actions"
-                className="p-2 rounded-full hover:bg-white/10 w-10 h-10 flex items-center justify-center cursor-pointer"
+                className="p-2 rounded-full hover:bg-white/10 w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center cursor-pointer"
               >
                 <MoreVertical className="w-4.5 h-4.5" />
               </button>
@@ -2141,40 +2491,113 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     className="fixed inset-0 z-30"
                     onClick={() => setShowSelectionMore(false)}
                   />
-                  <div className="fixed top-14 right-2 w-52 max-w-[calc(100vw-1rem)] rounded-xl bg-white dark:bg-[#233138] text-slate-800 dark:text-[#E9EDEF] border border-slate-200 dark:border-[#2A3942] shadow-xl py-1.5 z-40 text-xs">
-                    {singleSelectedMsg?.body && !parsePollPayload(singleSelectedMsg.body) && (
+                  <div className="fixed top-16 right-2 w-56 max-w-[calc(100vw-1rem)] rounded-xl bg-white dark:bg-[#233138] text-slate-800 dark:text-[#E9EDEF] border border-slate-200 dark:border-[#2A3942] shadow-xl py-1.5 z-40 text-xs">
+                    {singleSelectedMsg && !singleSelectedMsg.local_status && (
                       <button
                         type="button"
                         onClick={() => {
-                          void navigator.clipboard?.writeText(
-                            parseSilentBody(singleSelectedMsg.body).displayBody
-                          );
+                          setMessageInfoTarget(singleSelectedMsg);
                           clearSelection();
                         }}
-                        className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
+                        className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer font-semibold text-[#087A45] dark:text-[#00A884]"
                       >
-                        <Copy className="w-3.5 h-3.5" /> Copy text
+                        <Info className="w-3.5 h-3.5" /> Info · Who read &amp; saw this
                       </button>
                     )}
 
-                    {singleSelectedMsg &&
-                      singleSelectedMsg.sender_id === currentUser.id &&
-                      singleSelectedMsg.message_type === 'text' &&
-                      !singleSelectedMsg.is_deleted_for_everyone &&
-                      !parsePollPayload(singleSelectedMsg.body) && (
+                    {singleSelectedMsg?.body &&
+                      !parsePollPayload(singleSelectedMsg.body) &&
+                      !isStickerMessageBody(singleSelectedMsg.body) && (
                         <button
                           type="button"
                           onClick={() => {
-                            setReplyTo(null);
-                            setEditingMsg(singleSelectedMsg);
-                            setComposerText(parseSilentBody(singleSelectedMsg.body).displayBody);
+                            void navigator.clipboard?.writeText(
+                              formatMessagePreview(
+                                parseSilentBody(singleSelectedMsg.body).displayBody,
+                                singleSelectedMsg.message_type
+                              )
+                            );
                             clearSelection();
                           }}
                           className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
                         >
-                          <Edit3 className="w-3.5 h-3.5" /> Edit message
+                          <Copy className="w-3.5 h-3.5" /> Copy text
                         </button>
                       )}
+
+                    {singleSelectedMsg &&
+                      !singleSelectedMsg.is_deleted_for_everyone &&
+                      (() => {
+                        const lec = parseLectureAnnouncementMessage(singleSelectedMsg.body);
+                        const linkCard = parseLinkCardPayload(singleSelectedMsg.body);
+                        const isEditableAdminAnn =
+                          lec &&
+                          (singleSelectedMsg.sender_id === currentUser.id || canPinOrModerate);
+                        const isEditableOwn =
+                          singleSelectedMsg.sender_id === currentUser.id &&
+                          singleSelectedMsg.message_type === 'text' &&
+                          !parsePollPayload(singleSelectedMsg.body) &&
+                          !isStickerMessageBody(singleSelectedMsg.body) &&
+                          !parseGifPayload(singleSelectedMsg.body) &&
+                          !parseStatusReplyPayload(singleSelectedMsg.body);
+
+                        if (isEditableAdminAnn) {
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingAnnouncementMsg(singleSelectedMsg);
+                                setLectureSlots(
+                                  lec.lectures.length > 0
+                                    ? lec.lectures
+                                    : [{ courseCode: '', courseTitle: '', lecturer: '', time: '', venue: '' }]
+                                );
+                                setAnnouncedBy(lec.announcedBy || currentUser.full_name);
+                                setLectureModalOpen(true);
+                                clearSelection();
+                              }}
+                              className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer font-semibold text-[#087A45] dark:text-[#00A884]"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" /> Edit announcement
+                            </button>
+                          );
+                        }
+                        if (linkCard && singleSelectedMsg.sender_id === currentUser.id) {
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingLinkMsg(singleSelectedMsg);
+                                setLinkHeading(linkCard.heading);
+                                setLinkUrl(linkCard.url);
+                                setLinkNote(linkCard.note || '');
+                                setLinkModalOpen(true);
+                                clearSelection();
+                              }}
+                              className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" /> Edit link
+                            </button>
+                          );
+                        }
+                        if (isEditableOwn) {
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReplyTo(null);
+                                setEditingMsg(singleSelectedMsg);
+                                setComposerText(parseSilentBody(singleSelectedMsg.body).displayBody);
+                                clearSelection();
+                              }}
+                              className="w-full px-3.5 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" /> Edit message
+                            </button>
+                          );
+                        }
+                        return null;
+                      })()}
 
                     {onAskAI &&
                       singleSelectedMsg?.body &&
@@ -2183,7 +2606,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            const txt = parseSilentBody(singleSelectedMsg.body).displayBody;
+                            const txt = formatMessagePreview(
+                              parseSilentBody(singleSelectedMsg.body).displayBody,
+                              singleSelectedMsg.message_type
+                            );
                             clearSelection();
                             onAskAI(txt);
                           }}
@@ -2199,7 +2625,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           </div>
         </header>
       ) : (
-        <header className="relative z-20 flex items-center justify-between gap-1.5 sm:gap-2 px-2 sm:px-4 h-14 w-full max-w-full bg-[#087A45] dark:bg-[#202C33] text-white shrink-0 border-b border-transparent dark:border-[#222E35]">
+        <header className="relative z-20 pt-safe flex items-center justify-between gap-1.5 sm:gap-2 px-2 sm:px-4 min-h-14 py-1 w-full max-w-full bg-[#087A45] dark:bg-[#202C33] text-white shrink-0 border-b border-transparent dark:border-[#222E35]">
           <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0 flex-1">
             {onBack && (
               <button
@@ -2226,7 +2652,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 src={isGroup ? conversation.group?.avatar_url : conversation.other_user?.avatar_url}
                 name={chatTitle}
                 size="sm"
-                isOnline={conversation.other_user?.is_online}
+                isOnline={isOtherOnline}
                 showOnline={!isGroup}
                 hasActiveStatus={Boolean(!isGroup && conversation.other_user?.id && activeStatusUserIds?.has(conversation.other_user.id))}
               />
@@ -2241,10 +2667,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   {typingUsers.length > 0
                     ? `${typingUsers[0]} is typing...`
                     : isGroup
-                      ? `${conversation.group?.member_count ?? 1} members${
-                          conversation.group?.is_announcement_group ? ' · Announcements' : ''
-                        }`
-                      : conversation.other_user?.is_online
+                      ? `${conversation.group?.member_count ?? Math.max(1, mentionCandidates.length + 1)} members${
+                          groupOnlineCount > 0 ? ` · ${groupOnlineCount} online` : ''
+                        }${conversation.group?.is_announcement_group ? ' · Announcements' : ''}`
+                      : isOtherOnline
                         ? 'Online · Tap for profile'
                         : conversation.other_user?.last_seen_at
                           ? `Last seen ${formatTimeShort(conversation.other_user.last_seen_at)}`
@@ -2745,6 +3171,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               msg.receipts &&
               msg.receipts.some((r) => r.user_id !== currentUser.id && r.delivered_at);
 
+            const isSticker =
+              !msg.is_deleted_for_everyone &&
+              msg.message_type === 'text' &&
+              isStickerMessageBody(parseSilentBody(msg.body).displayBody);
+            const isSpeakingThis = speakingMsgId === msg.id;
+
             return (
               <React.Fragment key={msg.id}>
                 {showDateSep && (
@@ -2796,16 +3228,20 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   className={`flex transition-colors rounded-xl px-1 py-0.5 ${
                     selectedMsgIds.includes(msg.id)
                       ? 'bg-[#087A45]/15 dark:bg-emerald-500/20'
-                      : ''
+                      : isSpeakingThis
+                        ? 'bg-emerald-500/15 ring-1 ring-emerald-500/40'
+                        : ''
                   } ${isMine ? 'justify-end' : 'justify-start'}`}
                 >
                   <div
-                    className={`group relative max-w-[85%] sm:max-w-[70%] rounded-2xl px-3.5 py-2 shadow-2xs transition-opacity ${
+                    className={`group relative max-w-[85%] sm:max-w-[70%] rounded-2xl transition-opacity ${
                       msg.local_status === 'sending' ? 'opacity-90' : ''
                     } ${
-                      isMine
-                        ? 'bg-[#D9FDD3] dark:bg-[#005C4B] text-slate-900 dark:text-[#E9EDEF] rounded-tr-xs'
-                        : 'bg-white dark:bg-[#202C33] text-slate-900 dark:text-[#E9EDEF] rounded-tl-xs'
+                      isSticker
+                        ? 'px-1.5 py-1 bg-transparent shadow-none text-slate-900 dark:text-[#E9EDEF]'
+                        : isMine
+                          ? 'px-3.5 py-2 shadow-2xs bg-[#D9FDD3] dark:bg-[#005C4B] text-slate-900 dark:text-[#E9EDEF] rounded-tr-xs'
+                          : 'px-3.5 py-2 shadow-2xs bg-white dark:bg-[#202C33] text-slate-900 dark:text-[#E9EDEF] rounded-tl-xs'
                     }`}
                   >
                     {/* Sender Name in Groups */}
@@ -2827,16 +3263,27 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       </p>
                     )}
 
-                    {/* Reply preview */}
+                    {/* WhatsApp-style Quoted Reply Preview */}
                     {replyTarget && (
-                      <div className="mb-1.5 rounded-lg bg-black/5 dark:bg-white/10 px-2.5 py-1.5 text-xs">
-                        <p className="font-semibold text-[#0B2348] dark:text-emerald-300 text-[11px]">
-                          {replyTarget.sender?.full_name || 'Reply'}
+                      <div className="mb-1.5 rounded-lg border-l-4 border-[#00A884] bg-black/[0.06] dark:bg-black/25 px-2.5 py-1.5 text-xs">
+                        <p className="font-bold text-[#087A45] dark:text-[#4ADE80] text-[11px] truncate">
+                          {replyTarget.sender_id === currentUser.id
+                            ? 'You'
+                            : replyTarget.sender?.full_name || 'Reply'}
                         </p>
-                        <p className="truncate text-slate-600 dark:text-slate-300">
-                          {replyTarget.is_deleted_for_everyone
-                            ? 'Deleted message'
-                            : formatMessagePreview(replyTarget.body, replyTarget.message_type)}
+                        <p className="truncate text-slate-600 dark:text-slate-300 inline-flex items-center gap-1 max-w-full">
+                          {replyTarget.message_type === 'voice' && <Mic className="w-3 h-3 shrink-0 text-[#087A45]" />}
+                          {replyTarget.message_type === 'image' && <ImageIcon className="w-3 h-3 shrink-0 text-[#087A45]" />}
+                          {replyTarget.message_type === 'video' && <Video className="w-3 h-3 shrink-0 text-[#087A45]" />}
+                          {replyTarget.message_type === 'document' && <FileText className="w-3 h-3 shrink-0 text-[#087A45]" />}
+                          <span className="truncate">
+                            {replyTarget.is_deleted_for_everyone
+                              ? 'Deleted message'
+                              : formatMessagePreview(
+                                  parseSilentBody(replyTarget.body).displayBody,
+                                  replyTarget.message_type
+                                )}
+                          </span>
                         </p>
                       </div>
                     )}
@@ -2868,6 +3315,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                             );
                           }
                           if ((att.mime_type?.startsWith('audio/') || msg.message_type === 'voice') && url) {
+                            const hasAnyRead = Boolean(
+                              msg.receipts && msg.receipts.some((r) => r.user_id !== currentUser.id && r.read_at)
+                            );
                             return (
                               <VoiceMessagePlayer
                                 key={att.id}
@@ -2876,6 +3326,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                                 senderName={msg.sender?.full_name || (isMine ? currentUser.full_name : chatTitle)}
                                 senderAvatarUrl={msg.sender?.avatar_url || (isMine ? currentUser.avatar_url : conversation.other_user?.avatar_url)}
                                 isMine={isMine}
+                                isPlayed={playedVoiceIds.has(msg.id) || (isMine && hasAnyRead)}
+                                onFirstPlay={() => markVoicePlayed(msg.id)}
                               />
                             );
                           }
@@ -3142,6 +3594,129 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
                           const { displayBody } = parseSilentBody(msg.body);
                           if (displayBody && msg.message_type !== 'voice') {
+                            const stickerPayload = parseStickerPayload(displayBody);
+                            if (stickerPayload) {
+                              if (stickerPayload.dataUrl) {
+                                return (
+                                  <img
+                                    src={stickerPayload.dataUrl}
+                                    alt={stickerPayload.label}
+                                    className="w-32 h-32 object-contain drop-shadow-md select-none"
+                                  />
+                                );
+                              }
+                              const builtinSt = BUILTIN_STICKERS.find((s) => s.id === stickerPayload.id);
+                              return (
+                                <div
+                                  className="w-32 h-32 rounded-3xl flex flex-col items-center justify-center p-2.5 shadow-md border-2 border-white/90 select-none"
+                                  style={{
+                                    background: `linear-gradient(135deg, ${builtinSt?.bgFrom || '#006B31'}, ${builtinSt?.bgTo || '#087A45'})`,
+                                  }}
+                                >
+                                  <span className="text-5xl leading-none drop-shadow-xs">
+                                    {builtinSt?.emoji || '✨'}
+                                  </span>
+                                  <span className="mt-1.5 px-2 py-0.5 rounded-full bg-black/40 text-white text-[10px] font-extrabold tracking-tight text-center truncate max-w-full">
+                                    {stickerPayload.label}
+                                  </span>
+                                </div>
+                              );
+                            }
+
+                            const gifPayload = parseGifPayload(displayBody);
+                            if (gifPayload) {
+                              const builtinGif = BUILTIN_GIFS.find((g) => g.id === gifPayload.id);
+                              return (
+                                <div
+                                  className="w-56 sm:w-64 rounded-xl overflow-hidden shadow-xs relative p-3.5 text-white text-center select-none"
+                                  style={{
+                                    background: `linear-gradient(135deg, ${builtinGif?.bgFrom || '#059669'}, ${builtinGif?.bgTo || '#10B981'})`,
+                                  }}
+                                >
+                                  <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/45 text-[9px] font-black tracking-wider uppercase">
+                                    GIF
+                                  </span>
+                                  <div className={`text-4xl py-2 gif-anim-${builtinGif?.anim || 'bounce'}`}>
+                                    {builtinGif?.emoji || '🎬'}
+                                  </div>
+                                  <p className="font-display text-xs font-extrabold tracking-wide drop-shadow-xs">
+                                    {builtinGif?.caption || gifPayload.label}
+                                  </p>
+                                </div>
+                              );
+                            }
+
+                            const statusReply = parseStatusReplyPayload(displayBody);
+                            if (statusReply) {
+                              return (
+                                <div className="space-y-1.5 min-w-[200px]">
+                                  <div className="rounded-lg border-l-4 border-[#00A884] bg-black/[0.06] dark:bg-black/25 px-2.5 py-1.5 text-xs">
+                                    <p className="font-bold text-[#087A45] dark:text-[#4ADE80] text-[11px] flex items-center gap-1">
+                                      <span>{statusReply.statusOwnerName || 'Status'} · Status</span>
+                                    </p>
+                                    <p className="text-slate-600 dark:text-slate-300 text-xs truncate flex items-center gap-1 mt-0.5">
+                                      {statusReply.statusType === 'image' && (
+                                        <ImageIcon className="w-3 h-3 shrink-0 text-[#087A45]" />
+                                      )}
+                                      {statusReply.statusType === 'video' && (
+                                        <Video className="w-3 h-3 shrink-0 text-[#087A45]" />
+                                      )}
+                                      <span className="truncate">{statusReply.statusExcerpt}</span>
+                                    </p>
+                                  </div>
+                                  <p className="chat-message-text whitespace-pre-wrap break-words">
+                                    <FormattedMessageText text={statusReply.replyText} mentionNames={mentionNames} />
+                                  </p>
+                                </div>
+                              );
+                            }
+
+                            const linkCard = parseLinkCardPayload(displayBody);
+                            if (linkCard) {
+                              let hostname = linkCard.url;
+                              try {
+                                hostname = new URL(linkCard.url).hostname.replace(/^www\./, '');
+                              } catch {
+                                // Keep raw string
+                              }
+                              return (
+                                <div className="space-y-1.5 min-w-[215px] max-w-xs">
+                                  <a
+                                    href={linkCard.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="block rounded-xl border border-[#087A45]/25 dark:border-[#00A884]/35 bg-white/85 dark:bg-black/30 hover:bg-white dark:hover:bg-black/45 p-3 transition-colors shadow-2xs"
+                                  >
+                                    <div className="flex items-start justify-between gap-2">
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <span className="w-8 h-8 rounded-lg bg-[#E6F4EC] dark:bg-[#005C4B] text-[#087A45] dark:text-[#4ADE80] flex items-center justify-center shrink-0">
+                                          <Globe className="w-4 h-4" />
+                                        </span>
+                                        <div className="min-w-0">
+                                          <p className="text-xs font-extrabold text-[#0B2348] dark:text-white leading-snug break-words">
+                                            {linkCard.heading}
+                                          </p>
+                                          <p className="text-[10px] font-mono text-[#087A45] dark:text-emerald-300 truncate mt-0.5">
+                                            {hostname}
+                                          </p>
+                                        </div>
+                                      </div>
+                                      <ExternalLink className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
+                                    </div>
+                                    <p className="mt-2 text-[11px] text-[#087A45] dark:text-emerald-300 underline break-all line-clamp-2">
+                                      {linkCard.url}
+                                    </p>
+                                  </a>
+                                  {linkCard.note && (
+                                    <p className="chat-message-text whitespace-pre-wrap break-words">
+                                      <FormattedMessageText text={linkCard.note} mentionNames={mentionNames} />
+                                    </p>
+                                  )}
+                                </div>
+                              );
+                            }
+
                             const emojiCount = getStandaloneEmojiCount(displayBody);
                             if (emojiCount > 0) {
                               return (
@@ -3187,8 +3762,14 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                         </div>
                       )}
 
-                    {/* Footer: starred, silent, edited, time, delivery ticks, select trigger */}
-                    <div className="mt-1 flex items-center justify-end gap-1.5 text-[10px] text-slate-500 dark:text-slate-400">
+                    {/* Footer: starred, silent, edited, speaker, time, delivery ticks, select trigger */}
+                    <div
+                      className={`mt-1 flex items-center justify-end gap-1.5 text-[10px] ${
+                        isSticker
+                          ? 'px-2 py-0.5 rounded-full bg-white/85 dark:bg-slate-900/80 shadow-2xs w-fit ml-auto text-slate-600 dark:text-slate-300'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
                       {parseSilentBody(msg.body).isSilent && (
                         <BellOff className="w-3 h-3 text-slate-400" aria-label="Sent silently" />
                       )}
@@ -3196,6 +3777,22 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                         <Star className="w-3 h-3 text-amber-500 fill-amber-500" aria-label="Starred" />
                       )}
                       {msg.is_edited && <span>Edited</span>}
+                      {!msg.is_deleted_for_everyone && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            speakSingleMessage(msg);
+                          }}
+                          aria-label="Read this message aloud"
+                          title="Read this message aloud with ZACAST AI"
+                          className={`p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer ${
+                            isSpeakingThis ? 'text-[#087A45] dark:text-emerald-300' : ''
+                          }`}
+                        >
+                          <Volume2 className={`w-3 h-3 ${isSpeakingThis ? 'animate-pulse' : ''}`} />
+                        </button>
+                      )}
                       <span>{formatTimeShort(msg.created_at)}</span>
 
                       {isMine && msg.local_status === 'sending' && (
@@ -3286,7 +3883,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Rich Categorized Emoji Picker */}
+      {/* 3-Tab Emoji, GIF (32+) & Sticker (32+ & Custom Studio) Picker */}
       <AnimatePresence>
         {showEmojiPicker && (
           <motion.div
@@ -3296,47 +3893,180 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             transition={{ duration: 0.15 }}
             className="relative z-20 w-full max-w-full bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 px-3 py-2.5 space-y-2"
           >
-            <div className="flex items-center justify-between gap-1 overflow-x-auto pb-1 border-b border-slate-100 dark:border-slate-800">
-              <div className="flex items-center gap-1 min-w-0">
-                {EMOJI_CATEGORIES.map((cat) => (
+            {/* Top Tab Switcher: Emoji | GIFs | Stickers */}
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
+                {(
+                  [
+                    { id: 'emoji', label: 'Emoji' },
+                    { id: 'gif', label: `GIFs (${BUILTIN_GIFS.length})` },
+                    { id: 'sticker', label: `Stickers (${BUILTIN_STICKERS.length + customStickers.length})` },
+                  ] as const
+                ).map((t) => (
                   <button
-                    key={cat.id}
+                    key={t.id}
                     type="button"
-                    onClick={() => setActiveEmojiCat(cat.id)}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                      activeEmojiCat === cat.id
-                        ? 'bg-[#E6F4EC] dark:bg-emerald-950/60 text-[#087A45] dark:text-emerald-300'
-                        : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    onClick={() => {
+                      setComposerDrawerTab(t.id);
+                      setPickerSearch('');
+                    }}
+                    className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                      composerDrawerTab === t.id
+                        ? 'bg-white dark:bg-slate-900 text-[#087A45] dark:text-[#00A884] shadow-2xs'
+                        : 'text-slate-600 dark:text-slate-300'
                     }`}
                   >
-                    <span>{cat.icon}</span>
-                    <span className="hidden sm:inline">{cat.label}</span>
+                    {t.label}
                   </button>
                 ))}
               </div>
               <button
                 type="button"
                 onClick={() => setShowEmojiPicker(false)}
-                aria-label="Close emoji picker"
+                aria-label="Close picker"
                 className="p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="grid grid-cols-6 sm:grid-cols-8 gap-1.5 max-h-52 overflow-y-auto scroll-smooth-touch">
-              {(EMOJI_CATEGORIES.find((c) => c.id === activeEmojiCat) || EMOJI_CATEGORIES[0]).emojis.map(
-                (em) => (
+
+            {composerDrawerTab === 'emoji' ? (
+              <>
+                <div className="flex items-center gap-1 overflow-x-auto pb-1">
+                  {EMOJI_CATEGORIES.map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setActiveEmojiCat(cat.id)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                        activeEmojiCat === cat.id
+                          ? 'bg-[#E6F4EC] dark:bg-emerald-950/60 text-[#087A45] dark:text-emerald-300'
+                          : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span>{cat.icon}</span>
+                      <span className="hidden sm:inline">{cat.label}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-6 sm:grid-cols-8 gap-1.5 max-h-52 overflow-y-auto scroll-smooth-touch">
+                  {(EMOJI_CATEGORIES.find((c) => c.id === activeEmojiCat) || EMOJI_CATEGORIES[0]).emojis.map(
+                    (em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        onClick={() => setComposerText((t) => t + em)}
+                        className="h-12 flex items-center justify-center text-3xl leading-none rounded-xl hover:bg-slate-100 dark:hover:bg-[#202C33] active:scale-95 transition-transform cursor-pointer"
+                      >
+                        {em}
+                      </button>
+                    )
+                  )}
+                </div>
+              </>
+            ) : composerDrawerTab === 'gif' ? (
+              <div className="space-y-2">
+                <input
+                  type="text"
+                  value={pickerSearch}
+                  onChange={(e) => setPickerSearch(e.target.value)}
+                  placeholder="Search GIFs (hello, congrats, study, funny...)"
+                  className="w-full min-h-[36px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+                />
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 max-h-56 overflow-y-auto scroll-smooth-touch pr-1">
+                  {BUILTIN_GIFS.filter((g) => {
+                    const q = pickerSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      g.caption.toLowerCase().includes(q) ||
+                      g.label.toLowerCase().includes(q)
+                    );
+                  }).map((gif) => (
+                    <button
+                      key={gif.id}
+                      type="button"
+                      onClick={() => void handleSendGif(gif)}
+                      className="relative rounded-xl p-2.5 text-white text-center cursor-pointer active:scale-95 transition-transform shadow-xs overflow-hidden"
+                      style={{
+                        background: `linear-gradient(135deg, ${gif.bgFrom}, ${gif.bgTo})`,
+                      }}
+                    >
+                      <span className="absolute top-1.5 left-1.5 px-1 py-0.2 rounded bg-black/45 text-[8px] font-black uppercase">
+                        GIF
+                      </span>
+                      <div className={`text-2xl py-1 gif-anim-${gif.anim}`}>{gif.emoji}</div>
+                      <p className="text-[11px] font-extrabold truncate">{gif.caption}</p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={pickerSearch}
+                    onChange={(e) => setPickerSearch(e.target.value)}
+                    placeholder="Search stickers..."
+                    className="flex-1 min-h-[36px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+                  />
                   <button
-                    key={em}
                     type="button"
-                    onClick={() => setComposerText((t) => t + em)}
-                    className="h-12 flex items-center justify-center text-3xl leading-none rounded-xl hover:bg-slate-100 dark:hover:bg-[#202C33] active:scale-95 transition-transform cursor-pointer"
+                    onClick={() => setCustomStickerModalOpen(true)}
+                    className="min-h-[36px] px-3 rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
                   >
-                    {em}
+                    <Plus className="w-3.5 h-3.5" /> Create Sticker
                   </button>
-                )
-              )}
-            </div>
+                </div>
+
+                <div className="grid grid-cols-4 sm:grid-cols-6 gap-2 max-h-56 overflow-y-auto scroll-smooth-touch pr-1">
+                  {customStickers.map((st) => (
+                    <div key={st.id} className="relative group">
+                      <button
+                        type="button"
+                        onClick={() => void handleSendSticker(st)}
+                        className="w-full aspect-square rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-1.5 flex items-center justify-center hover:scale-105 transition-transform cursor-pointer"
+                      >
+                        <img src={st.dataUrl} alt={st.label} className="w-full h-full object-contain" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCustomStickers(deleteCustomSticker(currentUser.id, st.id))}
+                        aria-label="Delete custom sticker"
+                        className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-red-600 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+
+                  {BUILTIN_STICKERS.filter((s) => {
+                    const q = pickerSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      s.label.toLowerCase().includes(q) ||
+                      (s.subtitle || '').toLowerCase().includes(q) ||
+                      s.category.toLowerCase().includes(q)
+                    );
+                  }).map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => void handleSendSticker(st)}
+                      className="rounded-2xl p-2 flex flex-col items-center justify-center text-white shadow-xs hover:scale-105 active:scale-95 transition-transform cursor-pointer"
+                      style={{
+                        background: `linear-gradient(135deg, ${st.bgFrom}, ${st.bgTo})`,
+                      }}
+                    >
+                      <span className="text-3xl leading-none">{st.emoji}</span>
+                      <span className="mt-1 text-[9px] font-extrabold tracking-tight text-center truncate w-full bg-black/25 rounded-full px-1">
+                        {st.label}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -3739,7 +4469,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       ? 'Message'
                       : 'Message (offline)'
                 }
-                className="flex-1 min-w-0 resize-none bg-transparent text-sm leading-5 py-2 px-1 text-slate-900 dark:text-[#E9EDEF] placeholder-slate-400 dark:placeholder-[#8696A0] focus:outline-none max-h-32 overflow-y-auto break-words"
+                className="chat-message-text flex-1 min-w-0 resize-none bg-transparent text-sm leading-5 py-2 px-1 text-slate-900 dark:text-[#E9EDEF] placeholder-slate-400 dark:placeholder-[#8696A0] focus:outline-none max-h-32 overflow-y-auto break-words"
               />
 
               <button
@@ -3841,6 +4571,20 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   type="button"
                   onClick={() => {
                     setShowAttachMenu(false);
+                    setEditingLinkMsg(null);
+                    setLinkHeading('');
+                    setLinkUrl('');
+                    setLinkNote('');
+                    setLinkModalOpen(true);
+                  }}
+                  className="w-full px-4 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
+                >
+                  <Link2 className="w-4 h-4 text-sky-600 dark:text-sky-400" /> Add Link
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAttachMenu(false);
                     setPollModalOpen(true);
                   }}
                   className="w-full px-4 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
@@ -3852,6 +4596,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     type="button"
                     onClick={() => {
                       setShowAttachMenu(false);
+                      setEditingAnnouncementMsg(null);
+                      setLectureSlots([{ courseCode: '', courseTitle: '', lecturer: '', time: '', venue: '' }]);
                       setAnnouncedBy(currentUser.full_name || '');
                       setLectureModalOpen(true);
                     }}
@@ -4136,7 +4882,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Lecture Announcement Modal (Admin / Super Admin / Lecturer) */}
+      {/* Lecture Announcement Modal (Admin / Super Admin / Lecturer — supports Creating & Editing) */}
       <AnimatePresence>
         {lectureModalOpen && (
           <motion.div
@@ -4159,16 +4905,21 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   <span aria-hidden="true" className="text-xl">📢📣</span>
                   <div>
                     <h3 className="text-sm sm:text-base font-black text-[#007A33] dark:text-[#4ADE80] uppercase leading-tight">
-                      {LECTURE_ANNOUNCEMENT_HEADING}
+                      {editingAnnouncementMsg ? 'Edit Lecture Announcement' : LECTURE_ANNOUNCEMENT_HEADING}
                     </h3>
                     <p className="text-[11px] font-semibold text-slate-500 mt-0.5">
-                      Announce 1 or 2 lectures at once — published in bold to the chat
+                      {editingAnnouncementMsg
+                        ? 'Update lecture details and save changes cleanly'
+                        : 'Announce 1 or 2 lectures at once — published in bold to the chat'}
                     </p>
                   </div>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setLectureModalOpen(false)}
+                  onClick={() => {
+                    setLectureModalOpen(false);
+                    setEditingAnnouncementMsg(null);
+                  }}
                   className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
                 >
                   <X className="w-4 h-4" />
@@ -4324,11 +5075,440 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 type="submit"
                 className="w-full min-h-[46px] rounded-xl bg-gradient-to-r from-[#007A33] to-[#00843D] hover:from-[#00662A] hover:to-[#007032] text-white text-sm font-black inline-flex items-center justify-center gap-2 cursor-pointer shadow-sm"
               >
-                <Megaphone className="w-4 h-4 text-[#FACC15]" /> Send Bold Lecture Announcement
+                <Megaphone className="w-4 h-4 text-[#FACC15]" />
+                {editingAnnouncementMsg ? 'Save Updated Announcement' : 'Send Bold Lecture Announcement'}
               </button>
             </motion.form>
           </motion.div>
         )}
+      </AnimatePresence>
+
+      {/* Add / Edit Link Box Modal */}
+      <AnimatePresence>
+        {linkModalOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => {
+              setLinkModalOpen(false);
+              setEditingLinkMsg(null);
+            }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+          >
+            <motion.form
+              initial={{ opacity: 0, scale: 0.96, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 10 }}
+              onClick={(e) => e.stopPropagation()}
+              onSubmit={handleSendLinkCard}
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-xl space-y-3.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-base font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
+                  <Link2 className="w-4 h-4 text-sky-600" />
+                  {editingLinkMsg ? 'Edit Link Card' : 'Share Link in Chat'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLinkModalOpen(false);
+                    setEditingLinkMsg(null);
+                  }}
+                  className="p-1.5 text-slate-400 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                  Link Heading / Title *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={linkHeading}
+                  onChange={(e) => setLinkHeading(e.target.value)}
+                  placeholder="e.g. ZACAST Portal / Lecture Slides"
+                  className="w-full min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                  URL *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={linkUrl}
+                  onChange={(e) => setLinkUrl(e.target.value)}
+                  placeholder="https://zacast.edu.ng"
+                  className="w-full min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                  Note (Optional)
+                </label>
+                <textarea
+                  rows={2}
+                  value={linkNote}
+                  onChange={(e) => setLinkNote(e.target.value)}
+                  placeholder="Add short instructions or message..."
+                  className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full min-h-[44px] rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Send className="w-4 h-4" /> {editingLinkMsg ? 'Save Updated Link' : 'Send Link Card'}
+              </button>
+            </motion.form>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Create Custom Sticker Modal */}
+      <AnimatePresence>
+        {customStickerModalOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setCustomStickerModalOpen(false)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 10 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-base font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
+                  <Palette className="w-4 h-4 text-[#087A45]" /> Create Custom Sticker
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setCustomStickerModalOpen(false)}
+                  className="p-1.5 text-slate-400 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <input
+                ref={stickerFileInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      if (typeof reader.result === 'string') setStickerImageUrl(reader.result);
+                    };
+                    reader.readAsDataURL(file);
+                  }
+                  e.target.value = '';
+                }}
+              />
+
+              {/* Live Sticker Preview */}
+              <div className="flex flex-col items-center gap-2 py-2 bg-slate-100 dark:bg-slate-800/70 rounded-2xl">
+                <div
+                  className={`w-28 h-28 flex flex-col items-center justify-center relative overflow-hidden border-4 border-white shadow-md ${
+                    stickerShape === 'circle'
+                      ? 'rounded-full'
+                      : stickerShape === 'badge'
+                        ? 'rounded-3xl'
+                        : 'rounded-2xl'
+                  }`}
+                  style={{ backgroundColor: stickerBg }}
+                >
+                  {stickerImageUrl ? (
+                    <img src={stickerImageUrl} alt="Preview" className="w-full h-full object-cover" />
+                  ) : (
+                    <span className="text-5xl leading-none">{stickerEmoji || '🎓'}</span>
+                  )}
+                  {stickerText.trim() && (
+                    <span className="absolute bottom-0 inset-x-0 bg-black/60 text-white text-[10px] font-bold text-center py-1 px-1 truncate">
+                      {stickerText.trim()}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => stickerFileInputRef.current?.click()}
+                    className="text-[11px] font-bold text-[#087A45] hover:underline cursor-pointer"
+                  >
+                    {stickerImageUrl ? 'Change Photo' : 'Pick Photo from Gallery'}
+                  </button>
+                  {stickerImageUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setStickerImageUrl(null)}
+                      className="text-[11px] font-bold text-red-600 hover:underline cursor-pointer"
+                    >
+                      Use Emoji Instead
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {!stickerImageUrl && (
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Quick Emoji &amp; Color
+                  </label>
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                    {['🎓', '🔥', '😂', '🤲🏾', '📚', '🎉', '❤️', '👑', '⚡', '💯'].map((em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        onClick={() => setStickerEmoji(em)}
+                        className={`w-9 h-9 rounded-xl text-xl flex items-center justify-center shrink-0 cursor-pointer ${
+                          stickerEmoji === em ? 'bg-[#E6F4EC] ring-2 ring-[#087A45]' : 'bg-slate-100 dark:bg-slate-800'
+                        }`}
+                      >
+                        {em}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {['#087A45', '#0B2348', '#B45309', '#9333EA', '#E11D48', '#0284C7'].map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => setStickerBg(c)}
+                        className={`w-7 h-7 rounded-full cursor-pointer border-2 ${
+                          stickerBg === c ? 'border-slate-900 dark:border-white scale-110' : 'border-transparent'
+                        }`}
+                        style={{ backgroundColor: c }}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-1.5">
+                {(['rounded', 'circle', 'badge'] as const).map((shape) => (
+                  <button
+                    key={shape}
+                    type="button"
+                    onClick={() => setStickerShape(shape)}
+                    className={`py-1.5 rounded-xl text-xs font-bold capitalize border cursor-pointer ${
+                      stickerShape === shape
+                        ? 'border-[#087A45] bg-[#E6F4EC] text-[#087A45]'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {shape}
+                  </button>
+                ))}
+              </div>
+
+              <input
+                type="text"
+                maxLength={18}
+                value={stickerText}
+                onChange={(e) => setStickerText(e.target.value)}
+                placeholder="Optional sticker text (e.g. ZACAST Pro)"
+                className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs focus:outline-none focus:ring-2 focus:ring-[#087A45]"
+              />
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleSaveCustomSticker(false)}
+                  className="min-h-[42px] rounded-xl border border-[#087A45] text-[#087A45] text-xs font-bold cursor-pointer"
+                >
+                  Save to Pack
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveCustomSticker(true)}
+                  className="min-h-[42px] rounded-xl bg-[#087A45] hover:bg-[#066337] text-white text-xs font-bold cursor-pointer"
+                >
+                  Save &amp; Send
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Long-Press Message Info Modal (Read by / Delivered / Not Seen Yet) */}
+      <AnimatePresence>
+        {messageInfoTarget && (() => {
+          const receipts = messageInfoTarget.receipts || [];
+          const peerList = isGroup
+            ? mentionCandidates
+            : conversation.other_user
+              ? [conversation.other_user]
+              : [];
+          const peerById = new Map<string, Profile>(peerList.map((p) => [p.id, p]));
+          const readReceipts = receipts.filter(
+            (r) => r.user_id !== messageInfoTarget.sender_id && Boolean(r.read_at)
+          );
+          const deliveredReceipts = receipts.filter(
+            (r) =>
+              r.user_id !== messageInfoTarget.sender_id &&
+              Boolean(r.delivered_at) &&
+              !r.read_at
+          );
+          const seenIds = new Set(readReceipts.map((r) => r.user_id));
+          const deliveredOnlyIds = new Set(deliveredReceipts.map((r) => r.user_id));
+          const unseenPeers = peerList.filter(
+            (p) => p.id !== messageInfoTarget.sender_id && !seenIds.has(p.id)
+          );
+          const isVoice = messageInfoTarget.message_type === 'voice';
+
+          return (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setMessageInfoTarget(null)}
+              className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+            >
+              <motion.div
+                initial={{ opacity: 0, scale: 0.96, y: 10 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.96, y: 10 }}
+                onClick={(e) => e.stopPropagation()}
+                className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-2xl space-y-4 max-h-[86vh] flex flex-col"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-base font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
+                    <Info className="w-4 h-4 text-[#087A45]" /> Message Info
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setMessageInfoTarget(null)}
+                    className="p-1.5 text-slate-400 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="rounded-xl bg-[#D9FDD3]/70 dark:bg-[#005C4B]/40 p-3 text-xs text-slate-800 dark:text-slate-100">
+                  <p className="font-semibold truncate">
+                    {formatMessagePreview(
+                      parseSilentBody(messageInfoTarget.body).displayBody,
+                      messageInfoTarget.message_type
+                    )}
+                  </p>
+                  <p className="text-[10px] text-slate-500 dark:text-slate-300 mt-1">
+                    Sent {formatTimeShort(messageInfoTarget.created_at)}
+                  </p>
+                </div>
+
+                <div className="flex-1 overflow-y-auto space-y-3 pr-1">
+                  <div>
+                    <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#087A45] dark:text-emerald-400 mb-1.5 flex items-center gap-1.5">
+                      <CheckCheck className="w-3.5 h-3.5" />
+                      {isVoice ? `Played / Read (${readReceipts.length})` : `Read by (${readReceipts.length})`}
+                    </p>
+                    {readReceipts.length === 0 ? (
+                      <p className="text-xs text-slate-500 italic">No one has read this message yet.</p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {readReceipts.map((r) => {
+                          const p = peerById.get(r.user_id);
+                          return (
+                            <div
+                              key={r.user_id}
+                              className="flex items-center justify-between gap-2 rounded-xl bg-slate-50 dark:bg-slate-800/70 px-3 py-2"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <Avatar
+                                  src={p?.avatar_url}
+                                  name={p?.full_name || 'Student'}
+                                  size="sm"
+                                  isOnline={Boolean(p?.is_online || onlineUserIds?.has(r.user_id))}
+                                  showOnline
+                                />
+                                <span className="text-xs font-semibold truncate">
+                                  {p?.full_name || 'Member'}
+                                </span>
+                              </div>
+                              <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                                {r.read_at ? formatTimeShort(r.read_at) : 'Seen'}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {deliveredReceipts.length > 0 && (
+                    <div>
+                      <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
+                        Delivered ({deliveredReceipts.length})
+                      </p>
+                      <div className="space-y-1.5">
+                        {deliveredReceipts.map((r) => {
+                          const p = peerById.get(r.user_id);
+                          return (
+                            <div
+                              key={r.user_id}
+                              className="flex items-center justify-between gap-2 rounded-xl bg-slate-50 dark:bg-slate-800/70 px-3 py-2"
+                            >
+                              <span className="text-xs font-semibold truncate">
+                                {p?.full_name || 'Member'}
+                              </span>
+                              <span className="text-[10px] text-slate-500 shrink-0">
+                                {r.delivered_at ? formatTimeShort(r.delivered_at) : 'Delivered'}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 mb-1.5">
+                      Not Seen Yet ({unseenPeers.length})
+                    </p>
+                    {unseenPeers.length === 0 ? (
+                      <p className="text-xs text-[#087A45] font-semibold">Everyone in this chat has seen it.</p>
+                    ) : (
+                      <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                        {unseenPeers.map((p) => (
+                          <div
+                            key={p.id}
+                            className="flex items-center justify-between gap-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 px-3 py-1.5"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Avatar
+                                src={p.avatar_url}
+                                name={p.full_name}
+                                size="sm"
+                                isOnline={Boolean(p.is_online || onlineUserIds?.has(p.id))}
+                                showOnline
+                              />
+                              <span className="text-xs font-medium truncate">{p.full_name}</span>
+                            </div>
+                            <span className="text-[10px] text-slate-400 shrink-0">
+                              {deliveredOnlyIds.has(p.id) ? 'Delivered' : 'Pending'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </motion.div>
+            </motion.div>
+          );
+        })()}
       </AnimatePresence>
 
       {/* Report Modal */}

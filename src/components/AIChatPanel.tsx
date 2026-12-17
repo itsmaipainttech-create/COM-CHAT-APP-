@@ -326,7 +326,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   return (
     <div className="flex flex-col h-full w-full max-w-full overflow-hidden bg-[#EFEAE2] dark:bg-[#0B141A]">
       {/* Header */}
-      <div className="relative z-30 h-14 px-2 sm:px-4 w-full max-w-full bg-[#007B32] text-white flex items-center justify-between gap-1.5 sm:gap-2 shrink-0 border-b border-white/10">
+      <div className="relative z-30 pt-safe min-h-14 px-2 sm:px-4 py-1 w-full max-w-full bg-[#007B32] text-white flex items-center justify-between gap-1.5 sm:gap-2 shrink-0 border-b border-white/10">
         <div className="flex items-center gap-2 min-w-0 flex-1">
           {onBack && (
             <button

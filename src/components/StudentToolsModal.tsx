@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { formatTimeShort } from '../lib/supabase';
+import { formatMessagePreview } from '../lib/pollCodec';
 import {
   WEEKDAYS,
   calculateGpaSummary,
@@ -88,6 +89,7 @@ export const StudentToolsModal: React.FC<StudentToolsModalProps> = ({
   const [gpaCode, setGpaCode] = useState('');
   const [gpaUnits, setGpaUnits] = useState('3');
   const [gpaGrade, setGpaGrade] = useState('A');
+  const [gpaError, setGpaError] = useState<string | null>(null);
 
   // Starred messages state
   const [starred, setStarred] = useState<StarredMessageItem[]>(() => loadStarredMessages(currentUser.id));
@@ -143,15 +145,24 @@ export const StudentToolsModal: React.FC<StudentToolsModalProps> = ({
 
   const handleAddGpaCourse = (e: React.FormEvent) => {
     e.preventDefault();
-    const unitsNum = Math.max(1, Math.min(12, parseInt(gpaUnits, 10) || 2));
-    if (!gpaCode.trim()) return;
+    setGpaError(null);
+    const trimmedCode = gpaCode.trim().toUpperCase();
+    if (!trimmedCode) {
+      setGpaError('Enter a course code (e.g. COM 211).');
+      return;
+    }
+    const parsedUnits = Number(gpaUnits);
+    if (!Number.isInteger(parsedUnits) || parsedUnits < 1 || parsedUnits > 12) {
+      setGpaError('Credit units must be a whole number between 1 and 12 (e.g. 2 or 3).');
+      return;
+    }
     const nextCourses: GpaCourseEntry[] = [
       ...gpaCourses,
       {
         id: crypto.randomUUID(),
-        code: gpaCode.trim().toUpperCase(),
-        title: gpaCode.trim().toUpperCase(),
-        units: unitsNum,
+        code: trimmedCode,
+        title: trimmedCode,
+        units: parsedUnits,
         grade: gpaGrade,
       },
     ];
@@ -176,7 +187,7 @@ export const StudentToolsModal: React.FC<StudentToolsModalProps> = ({
     { id: 'timetable', label: 'Timetable', icon: CalendarClock },
     { id: 'deadlines', label: 'Deadlines', icon: Clock },
     { id: 'cgpa', label: 'CGPA', icon: Calculator },
-    { id: 'saved', label: 'Saved & ID', icon: Bookmark },
+    { id: 'saved', label: 'Saved', icon: Bookmark },
   ];
 
   return (
@@ -216,9 +227,9 @@ export const StudentToolsModal: React.FC<StudentToolsModalProps> = ({
               </button>
             </div>
 
-            {/* Segmented Tab Switcher */}
+            {/* Segmented Tab Switcher (clean non-truncating scrollable bar) */}
             <div className="px-3 py-2.5 bg-white dark:bg-[#111B21] border-b border-slate-200 dark:border-[#222D34] shrink-0">
-              <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33]">
+              <div className="flex sm:grid sm:grid-cols-4 gap-1 p-1 rounded-xl bg-[#F4F6F8] dark:bg-[#202C33] overflow-x-auto">
                 {tabs.map((tab) => {
                   const Icon = tab.icon;
                   const active = activeTab === tab.id;
@@ -227,14 +238,14 @@ export const StudentToolsModal: React.FC<StudentToolsModalProps> = ({
                       key={tab.id}
                       type="button"
                       onClick={() => setActiveTab(tab.id)}
-                      className={`min-h-[40px] px-1.5 rounded-lg text-[11px] sm:text-xs font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${
+                      className={`min-h-[40px] px-3 sm:px-2 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                         active
                           ? 'bg-white dark:bg-[#111B21] text-[#007A33] dark:text-[#00A884] shadow-2xs'
                           : 'text-slate-600 dark:text-[#8696A0]'
                       }`}
                     >
                       <Icon className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">{tab.label}</span>
+                      <span>{tab.label}</span>
                     </button>
                   );
                 })}
@@ -521,39 +532,74 @@ export const StudentToolsModal: React.FC<StudentToolsModalProps> = ({
                     onSubmit={handleAddGpaCourse}
                     className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 space-y-3"
                   >
-                    <h3 className="text-xs font-bold text-[#0B2348] dark:text-[#E9EDEF]">Add Course Result</h3>
-                    <div className="grid grid-cols-3 gap-2">
-                      <input
-                        type="text"
-                        required
-                        value={gpaCode}
-                        onChange={(e) => setGpaCode(e.target.value)}
-                        placeholder="Course e.g. COM 211"
-                        className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-xs uppercase"
-                      />
-                      <input
-                        type="number"
-                        min={1}
-                        max={12}
-                        required
-                        value={gpaUnits}
-                        onChange={(e) => setGpaUnits(e.target.value)}
-                        placeholder="Units"
-                        aria-label="Credit units"
-                        className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-xs"
-                      />
-                      <select
-                        value={gpaGrade}
-                        onChange={(e) => setGpaGrade(e.target.value)}
-                        aria-label="Course grade"
-                        className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-xs font-bold"
-                      >
-                        {gradeOptions.map((g) => (
-                          <option key={g} value={g}>
-                            Grade {g}
-                          </option>
-                        ))}
-                      </select>
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-bold text-[#0B2348] dark:text-[#E9EDEF]">Add Course Result</h3>
+                      {gpaCourses.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setGpaCourses([]);
+                            saveGpaState(currentUser.id, { scale: gpaScale, courses: [] });
+                          }}
+                          className="text-[11px] font-semibold text-red-600 hover:underline cursor-pointer"
+                        >
+                          Reset All
+                        </button>
+                      )}
+                    </div>
+                    {gpaError && (
+                      <div className="rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-3 py-2 text-[11px] text-red-700 dark:text-red-300">
+                        {gpaError}
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 dark:text-[#8696A0] mb-1">
+                          Course Code *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={gpaCode}
+                          onChange={(e) => setGpaCode(e.target.value)}
+                          placeholder="e.g. COM 211"
+                          className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-xs uppercase"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 dark:text-[#8696A0] mb-1">
+                          Credit Units (1–12) *
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={12}
+                          step={1}
+                          required
+                          value={gpaUnits}
+                          onChange={(e) => setGpaUnits(e.target.value)}
+                          placeholder="e.g. 3"
+                          aria-label="Credit units"
+                          className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 dark:text-[#8696A0] mb-1">
+                          Grade
+                        </label>
+                        <select
+                          value={gpaGrade}
+                          onChange={(e) => setGpaGrade(e.target.value)}
+                          aria-label="Course grade"
+                          className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-[#2A3942] bg-slate-50 dark:bg-[#202C33] text-xs font-bold"
+                        >
+                          {gradeOptions.map((g) => (
+                            <option key={g} value={g}>
+                              Grade {g}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
                     <button
                       type="submit"
@@ -652,7 +698,7 @@ export const StudentToolsModal: React.FC<StudentToolsModalProps> = ({
                             <span className="shrink-0 tabular-nums">{formatTimeShort(m.createdAt)}</span>
                           </div>
                           <p className="text-xs text-slate-800 dark:text-[#E9EDEF] break-words line-clamp-4">
-                            {m.body}
+                            {formatMessagePreview(m.body)}
                           </p>
                           <div className="flex items-center justify-between pt-1">
                             {onOpenStarredChat ? (

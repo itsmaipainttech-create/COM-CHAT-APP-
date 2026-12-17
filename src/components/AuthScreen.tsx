@@ -792,9 +792,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
     }
   };
 
-  const activeLogoSrc = resolveBrandLogoUrl(selectedDept.logo_url);
+  const hasSelectedDeptScope = setupStep !== 'department';
+  const activeLogoSrc = hasSelectedDeptScope
+    ? resolveBrandLogoUrl(selectedDept.logo_url)
+    : getDefaultZacastLogoUrl();
   const activeAppTitle =
-    selectedDept.name === 'Computer Science'
+    !hasSelectedDeptScope || selectedDept.name === 'Computer Science'
       ? 'ZACAST STUDENT CONNECT'
       : `${selectedDept.name.toUpperCase()} CONNECT`;
 
@@ -865,7 +868,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
       </div>
 
       {/* Right Auth / Onboarding Column */}
-      <div className="flex-1 flex flex-col justify-between p-4 sm:p-8 lg:p-12 overflow-y-auto">
+      <div className="flex-1 flex flex-col justify-between p-4 pt-safe sm:p-8 lg:p-12 overflow-y-auto">
         <div className="flex items-center justify-between lg:justify-end">
           <div className="flex items-center gap-3 lg:hidden min-w-0">
             <img src={activeLogoSrc} alt="ZACAST Logo" className="w-10 h-10 object-contain shrink-0" />
@@ -874,7 +877,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
                 {activeAppTitle}
               </span>
               <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                {selectedDept.name} · {programmeLevel}
+                {hasSelectedDeptScope ? `${selectedDept.name} · ${programmeLevel}` : 'Zamfara College of Arts, Science & Tech'}
               </span>
             </div>
           </div>

@@ -42,6 +42,7 @@ interface ChatsPanelProps {
   loading: boolean;
   isAIOpen?: boolean;
   activeStatusUserIds?: Set<string>;
+  onlineUserIds?: Set<string>;
   onSelectConversation: (conv: ConversationSummary) => void;
   onViewProfile?: (profile: Profile) => void;
   onOpenAI?: () => void;
@@ -59,6 +60,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
   loading,
   isAIOpen = false,
   activeStatusUserIds,
+  onlineUserIds,
   onSelectConversation,
   onViewProfile,
   onOpenAI,
@@ -456,7 +458,10 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
                     src={avatar}
                     name={title}
                     size="md"
-                    isOnline={conv.other_user?.is_online}
+                    isOnline={Boolean(
+                      conv.other_user?.is_online ||
+                        (conv.other_user?.id && onlineUserIds?.has(conv.other_user.id))
+                    )}
                     showOnline={!isGroup}
                     hasActiveStatus={hasStatus}
                   />
@@ -651,7 +656,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
                             src={u.avatar_url}
                             name={u.full_name}
                             size="sm"
-                            isOnline={u.is_online}
+                            isOnline={Boolean(u.is_online || onlineUserIds?.has(u.id))}
                             showOnline
                             hasActiveStatus={Boolean(activeStatusUserIds?.has(u.id))}
                           />

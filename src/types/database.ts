@@ -20,6 +20,7 @@ export interface DepartmentRecord {
 export interface Profile {
   id: string;
   full_name: string;
+  username?: string | null;
   admission_number: string;
   admission_number_normalized?: string;
   serial_number?: number | null;

@@ -97,16 +97,64 @@ async function synthesizeSpeech(
   if (!clean) return null;
 
   const validVoice = normalizeVoice(voiceName);
-  const ttsModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
+  const interactionsModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
 
-  for (let i = 0; i < ttsModels.length; i++) {
-    const modelName = ttsModels[i];
+  for (const modelName of interactionsModels) {
     try {
-      if (i === 2) {
-        await new Promise((r) => setTimeout(r, 350));
-      }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 11000);
+      const timer = setTimeout(() => controller.abort(), 14000);
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/interactions?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'aistudio-build',
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            model: modelName,
+            input: clean,
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [
+                {
+                  language: 'en-US',
+                  voice: validVoice,
+                },
+              ],
+            },
+            store: false,
+          }),
+        }
+      );
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        continue;
+      }
+
+      const data = await res.json().catch(() => null);
+      if (data?.output_audio?.data) {
+        return ensureWavBase64(data.output_audio.data, data.output_audio.mime_type || 'audio/wav');
+      }
+      const audioOutput = Array.isArray(data?.outputs)
+        ? data.outputs.find((o: { type?: string; data?: string }) => o?.type === 'audio' && o?.data)
+        : null;
+      if (audioOutput?.data) {
+        return ensureWavBase64(audioOutput.data, audioOutput.mime_type || 'audio/wav');
+      }
+    } catch {
+      // Try next TTS model
+    }
+  }
+
+  // Fallback to Gemini 2.5 Flash Preview TTS via generateContent
+  const fallbackModels = ['gemini-2.5-flash-preview-tts'];
+  for (const modelName of fallbackModels) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
@@ -131,17 +179,7 @@ async function synthesizeSpeech(
       );
       clearTimeout(timer);
 
-      if (!res.ok) {
-        if (
-          res.status === 404 ||
-          res.status === 400 ||
-          res.status === 429 ||
-          res.status >= 500
-        ) {
-          continue;
-        }
-        break;
-      }
+      if (!res.ok) continue;
 
       const data = await res.json().catch(() => null);
       const parts = data?.candidates?.[0]?.content?.parts || [];
@@ -151,7 +189,7 @@ async function synthesizeSpeech(
         }
       }
     } catch {
-      // Try next fallback model
+      // Ignore and continue
     }
   }
   return null;

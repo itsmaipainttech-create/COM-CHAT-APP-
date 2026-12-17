@@ -92,6 +92,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const channelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
   const channelReadyPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const sentIceCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+  const latestOfferRef = useRef<RTCSessionDescriptionInit | undefined>(session.offerSdp);
+  const answerSetRef = useRef(false);
+  const offerRetryTimerRef = useRef<number | null>(null);
   const ringCtrlRef = useRef<RingController | null>(null);
   const callLoggedRef = useRef(false);
   const closedRef = useRef(false);
@@ -129,6 +133,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   const cleanupMedia = useCallback(() => {
     stopRinging();
+    if (offerRetryTimerRef.current !== null) {
+      window.clearInterval(offerRetryTimerRef.current);
+      offerRetryTimerRef.current = null;
+    }
     localStreamRef.current?.getTracks().forEach((t) => t.stop());
     localStreamRef.current = null;
     remoteStreamRef.current = null;
@@ -144,6 +152,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       channelRef.current = null;
     }
     pendingIceRef.current = [];
+    sentIceCandidatesRef.current = [];
+    answerSetRef.current = false;
   }, [stopRinging]);
 
   const persistCallLogToChat = useCallback(
@@ -308,13 +318,18 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
 
       pc.ontrack = (ev) => {
-        const remoteStream = ev.streams[0];
-        if (!remoteStream) return;
+        const remoteStream = ev.streams[0] || remoteStreamRef.current || new MediaStream([ev.track]);
+        if (!remoteStream.getTracks().includes(ev.track)) {
+          remoteStream.addTrack(ev.track);
+        }
         remoteStreamRef.current = remoteStream;
         if (remoteVideoRef.current) {
           remoteVideoRef.current.srcObject = remoteStream;
+          void remoteVideoRef.current.play().catch(() => {});
         }
         if (remoteAudioRef.current) {
+          remoteAudioRef.current.muted = false;
+          remoteAudioRef.current.volume = speakerOn ? 1 : 0.75;
           remoteAudioRef.current.srcObject = remoteStream;
           void remoteAudioRef.current.play().catch(() => {});
         }
@@ -323,11 +338,13 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       pc.onicecandidate = (ev) => {
         const candidate = ev.candidate;
         if (candidate) {
+          const jsonCandidate = candidate.toJSON();
+          sentIceCandidatesRef.current.push(jsonCandidate);
           void channelReadyPromiseRef.current.then(() =>
             channelRef.current?.send({
               type: 'broadcast',
               event: 'signal',
-              payload: { type: 'ice', candidate: candidate.toJSON(), from: currentUser.id },
+              payload: { type: 'ice', candidate: jsonCandidate, from: currentUser.id },
             })
           );
         }
@@ -339,6 +356,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           setIsConnected(true);
           setStatusText('Connected');
           setErrorMsg(null);
+          if (offerRetryTimerRef.current !== null) {
+            window.clearInterval(offerRetryTimerRef.current);
+            offerRetryTimerRef.current = null;
+          }
         } else if (st === 'connecting') {
           setStatusText('Connecting...');
         } else if (st === 'disconnected') {
@@ -363,41 +384,88 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           offerToReceiveVideo: session.callType === 'video',
         });
         await pc.setLocalDescription(offer);
+        latestOfferRef.current = offer;
         setStatusText('Ringing...');
 
-        const peerInviteChannel = supabase.channel(`incoming-calls:${session.peer.id}`);
-        await new Promise<void>((resolve) => {
-          const timer = window.setTimeout(resolve, 2500);
-          peerInviteChannel.subscribe((status) => {
-            if (status === 'SUBSCRIBED') {
-              window.clearTimeout(timer);
-              resolve();
-            }
+        const sendCallerInvite = async () => {
+          if (closedRef.current || answerSetRef.current) return;
+          try {
+            const peerInviteChannel = supabase.channel(`incoming-calls:${session.peer.id}`);
+            await new Promise<void>((resolve) => {
+              const timer = window.setTimeout(resolve, 2000);
+              peerInviteChannel.subscribe((status) => {
+                if (status === 'SUBSCRIBED') {
+                  window.clearTimeout(timer);
+                  resolve();
+                }
+              });
+            });
+            await peerInviteChannel.send({
+              type: 'broadcast',
+              event: 'incoming-call',
+              payload: {
+                callId: session.callId,
+                callType: session.callType,
+                conversationId: session.conversationId || null,
+                caller: currentUser,
+                offer,
+              },
+            });
+            void supabase.removeChannel(peerInviteChannel);
+          } catch {
+            // Fallback polling handles invite delivery
+          }
+          void channelRef.current?.send({
+            type: 'broadcast',
+            event: 'signal',
+            payload: { type: 'offer', offer, from: currentUser.id },
           });
-        });
+        };
 
-        await peerInviteChannel.send({
-          type: 'broadcast',
-          event: 'incoming-call',
-          payload: {
-            callId: session.callId,
-            callType: session.callType,
-            conversationId: session.conversationId || null,
-            caller: currentUser,
-            offer,
-          },
-        });
-        void supabase.removeChannel(peerInviteChannel);
-      } else if (offerSdp) {
-        await pc.setRemoteDescription(new RTCSessionDescription(offerSdp));
-        await flushPendingIce(pc);
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        await channelRef.current?.send({
-          type: 'broadcast',
-          event: 'signal',
-          payload: { type: 'answer', answer, from: currentUser.id },
-        });
+        await sendCallerInvite();
+        if (offerRetryTimerRef.current === null) {
+          let attempts = 0;
+          offerRetryTimerRef.current = window.setInterval(() => {
+            attempts += 1;
+            if (closedRef.current || answerSetRef.current || attempts >= 8) {
+              if (offerRetryTimerRef.current !== null) {
+                window.clearInterval(offerRetryTimerRef.current);
+                offerRetryTimerRef.current = null;
+              }
+              return;
+            }
+            void sendCallerInvite();
+          }, 2200);
+        }
+      } else {
+        // Wait briefly for offer if incoming screen opened via DB notification before broadcast arrived
+        let activeOffer = offerSdp || latestOfferRef.current;
+        if (!activeOffer) {
+          void channelRef.current?.send({
+            type: 'broadcast',
+            event: 'signal',
+            payload: { type: 'need-offer', from: currentUser.id },
+          });
+          const waitStart = Date.now();
+          while (!latestOfferRef.current && Date.now() - waitStart < 6000 && !closedRef.current) {
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          activeOffer = latestOfferRef.current;
+        }
+        if (activeOffer) {
+          await pc.setRemoteDescription(new RTCSessionDescription(activeOffer));
+          await flushPendingIce(pc);
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          await channelRef.current?.send({
+            type: 'broadcast',
+            event: 'signal',
+            payload: { type: 'answer', answer, from: currentUser.id },
+          });
+        } else {
+          setErrorMsg('Caller connection timed out. Please call back.');
+          setStatusText('Connection unavailable');
+        }
       }
     } catch (err) {
       stopRinging();
@@ -419,10 +487,32 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       channel
         .on('broadcast', { event: 'signal' }, async ({ payload }) => {
           if (payload.from === currentUser.id) return;
-          if (payload.type === 'answer' && pcRef.current && payload.answer) {
-            await pcRef.current.setRemoteDescription(new RTCSessionDescription(payload.answer));
-            await flushPendingIce(pcRef.current);
-            setStatusText('Connecting media...');
+          if (payload.type === 'offer' && payload.offer) {
+            latestOfferRef.current = payload.offer as RTCSessionDescriptionInit;
+          } else if (payload.type === 'need-offer' && session.direction === 'outgoing' && latestOfferRef.current) {
+            void channelRef.current?.send({
+              type: 'broadcast',
+              event: 'signal',
+              payload: { type: 'offer', offer: latestOfferRef.current, from: currentUser.id },
+            });
+            for (const c of sentIceCandidatesRef.current) {
+              void channelRef.current?.send({
+                type: 'broadcast',
+                event: 'signal',
+                payload: { type: 'ice', candidate: c, from: currentUser.id },
+              });
+            }
+          } else if (payload.type === 'answer' && pcRef.current && payload.answer) {
+            if (!answerSetRef.current) {
+              answerSetRef.current = true;
+              if (offerRetryTimerRef.current !== null) {
+                window.clearInterval(offerRetryTimerRef.current);
+                offerRetryTimerRef.current = null;
+              }
+              await pcRef.current.setRemoteDescription(new RTCSessionDescription(payload.answer));
+              await flushPendingIce(pcRef.current);
+              setStatusText('Connecting media...');
+            }
           } else if (payload.type === 'ice' && payload.candidate) {
             if (pcRef.current && pcRef.current.remoteDescription) {
               try {
@@ -445,6 +535,13 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           if (status === 'SUBSCRIBED') {
             window.clearTimeout(timeout);
             resolve();
+            if (session.direction === 'incoming' && !latestOfferRef.current) {
+              void channel.send({
+                type: 'broadcast',
+                event: 'signal',
+                payload: { type: 'need-offer', from: currentUser.id },
+              });
+            }
           }
         });
     });
@@ -463,11 +560,16 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     stopRinging();
     setAccepted(true);
     setStatusText('Connecting...');
+    if (remoteAudioRef.current) {
+      // Prime audio element on direct user tap so mobile WebViews never block voice playback
+      remoteAudioRef.current.muted = false;
+      void remoteAudioRef.current.play().catch(() => {});
+    }
     await supabase
       .from('calls')
       .update({ call_status: 'accepted', started_at: new Date().toISOString() })
       .eq('id', session.callId);
-    await startPeerConnection('callee', session.offerSdp);
+    await startPeerConnection('callee', latestOfferRef.current || session.offerSdp);
   };
 
   const toggleMute = () => {

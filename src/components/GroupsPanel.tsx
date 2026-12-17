@@ -872,7 +872,21 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
               >
                 ← Back to Groups
               </button>
-              {selectedGroup.conversation_id && (
+              {!selectedGroup.my_group_role && !selectedGroup.is_private && !isGlobalAdmin ? (
+                <button
+                  type="button"
+                  disabled={joiningGroupId === selectedGroup.id}
+                  onClick={() => void handleJoinPublicGroup(selectedGroup)}
+                  className="ml-auto px-4 py-2 rounded-xl bg-[#087A45] text-white text-xs font-bold hover:bg-[#066337] cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <UserPlus className="w-4 h-4" />
+                  {joiningGroupId === selectedGroup.id
+                    ? 'Joining Group...'
+                    : selectedGroup.join_approval_required
+                      ? 'Request to Join Group'
+                      : 'Join Group'}
+                </button>
+              ) : selectedGroup.conversation_id && (selectedGroup.my_group_role || isGlobalAdmin) ? (
                 <button
                   type="button"
                   onClick={() => onOpenGroupChat(selectedGroup.conversation_id!)}
@@ -880,7 +894,7 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
                 >
                   Open Group Chat
                 </button>
-              )}
+              ) : null}
             </div>
 
             {feedback && (

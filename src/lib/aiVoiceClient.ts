@@ -4,6 +4,12 @@ import type { AIChatMessage } from './aiAssistant';
 import { parseLectureAnnouncementMessage } from './announcementCodec';
 import { parseSilentBody } from './plusFeatures';
 import { parseCallLogPayload, parsePollPayload } from './pollCodec';
+import {
+  parseGifPayload,
+  parseLinkCardPayload,
+  parseStatusReplyPayload,
+  parseStickerPayload,
+} from './richMessageCodec';
 import { stripMarkdownMarkers } from './textFormatter';
 import type { MessageRecord } from '../types/database';
 
@@ -346,67 +352,50 @@ function cleanSpeechText(text: string): string {
 export function playAudioBase64(audioBase64: string, mimeType = 'audio/wav'): Promise<void> {
   return new Promise((resolve, reject) => {
     stopZacastSpeech();
-    const audio = new Audio(`data:${mimeType};base64,${audioBase64}`);
+
+    let objectUrl: string | null = null;
+    let srcUrl = `data:${mimeType};base64,${audioBase64}`;
+    try {
+      const binary = atob(audioBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: mimeType || 'audio/wav' });
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        objectUrl = URL.createObjectURL(blob);
+        srcUrl = objectUrl;
+      }
+    } catch {
+      // Fallback to data URI directly
+    }
+
+    const cleanupObjectUrl = () => {
+      if (objectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch {
+          // Ignore
+        }
+        objectUrl = null;
+      }
+    };
+
+    const audio = new Audio(srcUrl);
     activeAudioElement = audio;
 
     const startAudioMeter = () => {
       if (typeof window === 'undefined') return;
-      let ctx: AudioContext | null = null;
-      let timerId: number | null = null;
-      let analyser: AnalyserNode | null = null;
-      let source: MediaElementAudioSourceNode | null = null;
-      try {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtx) {
-          ctx = new AudioCtx();
-          if (ctx.state === 'suspended') {
-            void ctx.resume().catch(() => {});
-          }
-          if (typeof ctx.createMediaElementSource === 'function' && typeof ctx.createAnalyser === 'function') {
-            source = ctx.createMediaElementSource(audio);
-            analyser = ctx.createAnalyser();
-            analyser.fftSize = 256;
-            analyser.smoothingTimeConstant = 0.4;
-            source.connect(analyser);
-            analyser.connect(ctx.destination);
-          }
-        }
-      } catch {
-        analyser = null;
-      }
-
-      const data = analyser ? new Uint8Array(analyser.fftSize) : null;
-      timerId = window.setInterval(() => {
+      const timerId = window.setInterval(() => {
         if (activeAudioElement !== audio || audio.paused || audio.ended) return;
-        if (analyser && data) {
-          analyser.getByteTimeDomainData(data);
-          let sumSq = 0;
-          for (let i = 0; i < data.length; i += 2) {
-            const norm = (data[i] - 128) / 128;
-            sumSq += norm * norm;
-          }
-          const rms = Math.sqrt(sumSq / Math.max(1, Math.floor(data.length / 2)));
-          emitSpeechLevel(Math.min(1, rms * 5.2));
-        } else {
-          const t = Date.now() * 0.014;
-          const level = 0.28 + Math.abs(Math.sin(t) * 0.5 + Math.sin(t * 2.1) * 0.25);
-          emitSpeechLevel(Math.min(1, level));
-        }
+        const t = Date.now() * 0.014;
+        const level = 0.28 + Math.abs(Math.sin(t) * 0.5 + Math.sin(t * 2.1) * 0.25);
+        emitSpeechLevel(Math.min(1, level));
       }, 55);
 
       activePlaybackMeterCleanup = () => {
-        if (timerId !== null) window.clearInterval(timerId);
-        try {
-          source?.disconnect();
-          analyser?.disconnect();
-        } catch {
-          // Ignore
-        }
-        if (ctx && ctx.state !== 'closed') {
-          void ctx.close().catch(() => {});
-        }
+        window.clearInterval(timerId);
+        cleanupObjectUrl();
       };
     };
 
@@ -415,16 +404,19 @@ export function playAudioBase64(audioBase64: string, mimeType = 'audio/wav'): Pr
     };
     audio.onended = () => {
       clearActivePlaybackMeter();
+      cleanupObjectUrl();
       if (activeAudioElement === audio) activeAudioElement = null;
       resolve();
     };
     audio.onerror = () => {
       clearActivePlaybackMeter();
+      cleanupObjectUrl();
       if (activeAudioElement === audio) activeAudioElement = null;
       reject(new Error('Could not play audio reply.'));
     };
     void audio.play().catch((err) => {
       clearActivePlaybackMeter();
+      cleanupObjectUrl();
       if (activeAudioElement === audio) activeAudioElement = null;
       reject(err);
     });
@@ -711,94 +703,175 @@ export interface ChatNarrationSegment {
   spokenText: string;
 }
 
+export function buildSingleMessageNarration(
+  msg: MessageRecord,
+  currentUserId: string,
+  fallbackOtherName = 'Classmate'
+): ChatNarrationSegment | null {
+  if (!msg || msg.is_deleted_for_everyone) return null;
+
+  const isMine = msg.sender_id === currentUserId;
+  const senderLabel = isMine ? 'You' : msg.sender?.full_name?.trim() || fallbackOtherName;
+  const rawBody = msg.body || '';
+
+  const callLog = msg.message_type === 'text' ? parseCallLogPayload(rawBody) : null;
+  if (callLog) {
+    const callKind = callLog.callType === 'video' ? 'Video call' : 'Voice call';
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: `${senderLabel}: ${callKind}, ${callLog.outcome.replace('_', ' ')}.`,
+    };
+  }
+
+  const poll = msg.message_type === 'text' ? parsePollPayload(rawBody) : null;
+  if (poll) {
+    const opts = poll.options.map((o) => o.text).filter(Boolean).join(', ');
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: `${senderLabel} shared a poll: ${poll.question}. Options: ${opts}.`,
+    };
+  }
+
+  const announcement =
+    msg.message_type === 'text' ? parseLectureAnnouncementMessage(rawBody) : null;
+  if (announcement) {
+    const lectureLines = announcement.lectures
+      .map(
+        (lec, idx) =>
+          `Lecture ${idx + 1}: ${lec.courseCode}, ${lec.courseTitle}, by ${lec.lecturer}, at ${lec.time}, venue ${lec.venue}.`
+      )
+      .join(' ');
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: `Lecture announcement by ${announcement.announcedBy}. ${lectureLines}`,
+    };
+  }
+
+  const { displayBody } = parseSilentBody(rawBody);
+  const statusReply = parseStatusReplyPayload(displayBody);
+  if (statusReply) {
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: `${senderLabel} replied to ${statusReply.statusOwnerName} status (${statusReply.statusExcerpt}): ${statusReply.replyText}`,
+    };
+  }
+
+  const linkCard = parseLinkCardPayload(displayBody);
+  if (linkCard) {
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: `${senderLabel} shared a link: ${linkCard.heading}.${linkCard.note ? ` ${linkCard.note}` : ''}`,
+    };
+  }
+
+  const sticker = parseStickerPayload(displayBody);
+  if (sticker) {
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: `${senderLabel} sent a sticker: ${sticker.label}.`,
+    };
+  }
+
+  const gif = parseGifPayload(displayBody);
+  if (gif) {
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: `${senderLabel} sent a GIF: ${gif.label}.`,
+    };
+  }
+
+  const cleanedBody = stripMarkdownMarkers(displayBody)
+    .replace(/[*_`~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (msg.message_type === 'voice') {
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: isMine ? 'You sent a voice note.' : `${senderLabel} sent a voice note.`,
+    };
+  }
+
+  if (msg.message_type === 'audio') {
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: isMine ? 'You sent an audio file.' : `${senderLabel} sent an audio file.`,
+    };
+  }
+
+  if (msg.message_type === 'image') {
+    const base = isMine ? 'You sent an image' : `${senderLabel} sent an image`;
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: cleanedBody ? `${base}, with caption: ${cleanedBody}` : `${base}.`,
+    };
+  }
+
+  if (msg.message_type === 'video') {
+    const base = isMine ? 'You sent a video' : `${senderLabel} sent a video`;
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: cleanedBody ? `${base}, with caption: ${cleanedBody}` : `${base}.`,
+    };
+  }
+
+  if (msg.message_type === 'document') {
+    const fileName = msg.attachments?.[0]?.file_name || 'a document';
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: `${senderLabel} sent ${fileName}.`,
+    };
+  }
+
+  if (msg.message_type === 'location') {
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: `${senderLabel} shared a location.${cleanedBody ? ` ${cleanedBody}` : ''}`,
+    };
+  }
+
+  if (cleanedBody) {
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: isMine ? `You wrote: ${cleanedBody}` : `${senderLabel} wrote: ${cleanedBody}`,
+    };
+  }
+
+  if (msg.attachments && msg.attachments.length > 0) {
+    const firstName = msg.attachments[0].file_name || 'an attachment';
+    return {
+      messageId: msg.id,
+      senderLabel,
+      spokenText: `${senderLabel} sent ${firstName}.`,
+    };
+  }
+
+  return null;
+}
+
 export function buildChatNarrationSegments(
   messages: MessageRecord[],
   currentUserId: string,
   fallbackOtherName = 'Classmate'
 ): ChatNarrationSegment[] {
   const segments: ChatNarrationSegment[] = [];
-
   for (const msg of messages) {
-    if (!msg || msg.is_deleted_for_everyone) continue;
-
-    const senderLabel =
-      msg.sender_id === currentUserId
-        ? 'You'
-        : msg.sender?.full_name?.trim() || fallbackOtherName;
-
-    const rawBody = msg.body || '';
-    const callLog = msg.message_type === 'text' ? parseCallLogPayload(rawBody) : null;
-    if (callLog) {
-      const callKind = callLog.callType === 'video' ? 'Video call' : 'Voice call';
-      segments.push({
-        messageId: msg.id,
-        senderLabel,
-        spokenText: `${senderLabel}: ${callKind}, ${callLog.outcome.replace('_', ' ')}.`,
-      });
-      continue;
-    }
-
-    const poll = msg.message_type === 'text' ? parsePollPayload(rawBody) : null;
-    if (poll) {
-      const opts = poll.options.map((o) => o.text).filter(Boolean).join(', ');
-      segments.push({
-        messageId: msg.id,
-        senderLabel,
-        spokenText: `${senderLabel} shared a poll: ${poll.question}. Options: ${opts}.`,
-      });
-      continue;
-    }
-
-    const announcement =
-      msg.message_type === 'text' ? parseLectureAnnouncementMessage(rawBody) : null;
-    if (announcement) {
-      const lectureLines = announcement.lectures
-        .map(
-          (lec, idx) =>
-            `Lecture ${idx + 1}: ${lec.courseCode}, ${lec.courseTitle}, by ${lec.lecturer}, at ${lec.time}, venue ${lec.venue}.`
-        )
-        .join(' ');
-      segments.push({
-        messageId: msg.id,
-        senderLabel,
-        spokenText: `Lecture announcement by ${announcement.announcedBy}. ${lectureLines}`,
-      });
-      continue;
-    }
-
-    const { displayBody } = parseSilentBody(rawBody);
-    const cleanedBody = stripMarkdownMarkers(displayBody)
-      .replace(/[*_`~]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    if (msg.message_type === 'voice') {
-      segments.push({
-        messageId: msg.id,
-        senderLabel,
-        spokenText: `${senderLabel} sent a voice note.`,
-      });
-      continue;
-    }
-
-    if (cleanedBody) {
-      segments.push({
-        messageId: msg.id,
-        senderLabel,
-        spokenText: `${senderLabel} wrote: ${cleanedBody}`,
-      });
-      continue;
-    }
-
-    if (msg.attachments && msg.attachments.length > 0) {
-      const firstName = msg.attachments[0].file_name || 'an attachment';
-      segments.push({
-        messageId: msg.id,
-        senderLabel,
-        spokenText: `${senderLabel} sent ${firstName}.`,
-      });
-    }
+    const seg = buildSingleMessageNarration(msg, currentUserId, fallbackOtherName);
+    if (seg) segments.push(seg);
   }
-
   return segments;
 }
