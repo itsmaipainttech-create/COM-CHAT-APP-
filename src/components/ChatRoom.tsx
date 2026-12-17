@@ -133,6 +133,7 @@ import {
   buildSingleMessageNarration,
   loadSavedAIVoice,
   playZacastSpeech,
+  prefetchZacastSpeech,
   saveAIVoice,
   stopZacastSpeech,
   type AIVoicePreset,
@@ -420,6 +421,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           setChatReaderIndex(idx);
           setChatReaderSender(seg.senderLabel);
           setSpeakingMsgId(seg.messageId);
+          if (idx + 1 < segments.length) {
+            prefetchZacastSpeech(segments[idx + 1].spokenText, voiceToUse);
+          }
           await playZacastSpeech(seg.spokenText, voiceToUse);
         }
       } catch {

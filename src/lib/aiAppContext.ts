@@ -1,3 +1,12 @@
+import { formatMessagePreview } from './pollCodec';
+import {
+  calculateGpaSummary,
+  loadDeadlines,
+  loadGpaState,
+  loadStarredMessages,
+  loadTimetableEntries,
+} from './plusFeatures';
+import { resolveDisplayUsername } from './usernameHelper';
 import {
   isEntityVisibleToUser,
   isProfileInUserScope,
@@ -19,7 +28,7 @@ import type {
 } from '../types/database';
 
 const AI_USER_MEMORY_PREFIX = 'zacast_ai_user_memory_v1_';
-const MAX_APP_CONTEXT_CHARS = 7500;
+const MAX_APP_CONTEXT_CHARS = 8000;
 
 interface AIUserMemory {
   preferredName?: string;
@@ -163,9 +172,10 @@ export async function buildReadOnlyAppContext(params: {
     profileNameMap.set(p.id, p.full_name);
   }
 
+  const displayHandle = resolveDisplayUsername(currentUser);
   const lines: string[] = [
     '[READ-ONLY APP DATA SNAPSHOT — VIEW ONLY; NEVER DELETE OR MODIFY DATA]',
-    `Current User Profile: Full Name="${currentUser.full_name}", Preferred Name="${effectiveName}", Role="${
+    `Current User Profile: Full Name="${currentUser.full_name}", Preferred Name="${effectiveName}"${displayHandle ? `, Username="~${displayHandle}"` : ''}, Role="${
       globalRole === 'super_admin'
         ? 'Super Admin'
         : currentUser.is_lecturer
@@ -177,6 +187,49 @@ export async function buildReadOnlyAppContext(params: {
       currentUser.staff_code || currentUser.admission_number || 'Not set'
     }"${currentUser.courses_taught?.length ? `, Courses Taught="${currentUser.courses_taught.join(', ')}"` : ''}.`,
   ];
+
+  // Read-only Student Hub snapshot (Timetable, Deadlines, CGPA, Saved Messages)
+  try {
+    const tt = loadTimetableEntries(currentUser.id);
+    if (tt.length > 0) {
+      lines.push(
+        `Student Timetable (${tt.length} classes): ${tt
+          .slice(0, 10)
+          .map((e) => `${e.day} ${e.startTime}-${e.endTime}: ${e.courseCode}${e.venue ? ` @ ${e.venue}` : ''}`)
+          .join('; ')}.`
+      );
+    }
+    const dl = loadDeadlines(currentUser.id).filter((d) => !d.completed);
+    if (dl.length > 0) {
+      lines.push(
+        `Pending Deadlines (${dl.length}): ${dl
+          .slice(0, 8)
+          .map((d) => `${d.courseCode} ${d.kind} "${d.title}" due ${d.dueDate}`)
+          .join('; ')}.`
+      );
+    }
+    const gpa = loadGpaState(currentUser.id);
+    if (gpa.courses.length > 0) {
+      const summary = calculateGpaSummary(gpa.courses, gpa.scale);
+      lines.push(
+        `CGPA Calculator (${gpa.scale} scale): GPA=${summary.gpa.toFixed(2)} (${summary.classification}), ${summary.totalUnits} total units across ${gpa.courses
+          .slice(0, 8)
+          .map((c) => `${c.code}:${c.grade}(${c.units}u)`)
+          .join(', ')}.`
+      );
+    }
+    const saved = loadStarredMessages(currentUser.id);
+    if (saved.length > 0) {
+      lines.push(
+        `Saved/Starred Messages (${saved.length}): ${saved
+          .slice(0, 5)
+          .map((s) => `${s.senderName}: "${compactText(formatMessagePreview(s.body || '', s.messageType), 65)}"`)
+          .join('; ')}.`
+      );
+    }
+  } catch {
+    // Ignore localStorage unavailability in test/sandbox environments
+  }
 
   if (departments.length > 0) {
     lines.push(
@@ -325,7 +378,8 @@ export async function buildReadOnlyAppContext(params: {
         .map((m) => {
           const chatName = convTitleMap.get(m.conversation_id) || 'Chat';
           const senderName = profileNameMap.get(m.sender_id) || 'Member';
-          const content = compactText(m.body || `[${m.message_type}]`, 160);
+          const formatted = formatMessagePreview(m.body || '', m.message_type);
+          const content = compactText(formatted || `[${m.message_type}]`, 180);
           return `- [${chatName} · ${formatDateBrief(m.created_at)}] ${senderName}: ${content}`;
         })
         .join('\n')}`

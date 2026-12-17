@@ -52,11 +52,13 @@ import {
   AI_VOICE_PRESETS,
   buildChatNarrationSegments,
   buildSingleMessageNarration,
+  clearTtsClientCache,
   decodeInt16Base64ToFloat32,
   downsampleTo16kHz,
   float32ToInt16Base64,
   getVoiceGender,
   loadSavedAIVoice,
+  resolveNeuralTtsClip,
   sendAIVoiceTurn,
   stopZacastSpeech,
   subscribeSpeechLevel,
@@ -593,12 +595,12 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       expect(screen.queryByRole('button', { name: 'To Hausa' })).not.toBeInTheDocument();
 
       fireEvent.click(langMenuBtn);
-      expect(screen.getByText('Select Language & Mode (6)')).toBeInTheDocument();
+      expect(screen.getByText('AI Mode & Languages (9)')).toBeInTheDocument();
       expect(screen.getByRole('button', { name: /^To Hausa/i })).toBeInTheDocument();
       expect(screen.getByRole('button', { name: /^To English/i })).toBeInTheDocument();
 
       fireEvent.click(screen.getByRole('button', { name: /^To Hausa/i }));
-      expect(screen.queryByText('Select Language & Mode (6)')).not.toBeInTheDocument();
+      expect(screen.queryByText('AI Mode & Languages (9)')).not.toBeInTheDocument();
       expect(screen.getByText('Hausa')).toBeInTheDocument();
       expect(screen.getByText(/Translate to Hausa/i)).toBeInTheDocument();
     });
@@ -1018,9 +1020,10 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       const voiceMenuBtn = screen.getByRole('button', { name: /choose zacast ai voice/i });
       fireEvent.click(voiceMenuBtn);
 
-      expect(screen.getByText('Select AI Voice (5)')).toBeInTheDocument();
+      const voiceDialog = screen.getByRole('dialog', { name: /zacast ai voice chat/i });
+      expect(within(voiceDialog).getByText('Select AI Voice (5)')).toBeInTheDocument();
       for (const preset of AI_VOICE_PRESETS) {
-        expect(screen.getByText(preset.label)).toBeInTheDocument();
+        expect(within(voiceDialog).getByText(preset.label)).toBeInTheDocument();
       }
       fireEvent.click(screen.getByRole('button', { name: /back to text chat/i }));
     });
@@ -2765,6 +2768,97 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
         updated_at: '2026-01-01T00:00:00Z',
       };
       expect(resolveDisplayUsername(profWithUser)).toBe('maifenti');
+    });
+
+    it('resolves and caches neural TTS clips across all 5 voices and supports AI Study/Quiz modes with file attachments', async () => {
+      clearTtsClientCache();
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url.includes('/api/ai/tts')) {
+          const parsed = JSON.parse(String(init?.body || '{}')) as { voiceName?: string };
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              audioBase64: `bW9ja19hdWRpb18=${parsed.voiceName || 'Kore'}`,
+              mimeType: 'audio/wav',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes('/api/ai/chat')) {
+          const parsed = JSON.parse(String(init?.body || '{}')) as {
+            mode?: string;
+            attachment?: { name?: string };
+          };
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              reply: `Mode=${parsed.mode}, Attachment=${parsed.attachment?.name || 'none'}`,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(null, { status: 404 });
+      });
+
+      try {
+        for (const preset of AI_VOICE_PRESETS) {
+          const clip = await resolveNeuralTtsClip('Welcome to ZACAST', preset.id);
+          expect(clip?.mimeType).toBe('audio/wav');
+          expect(clip?.audioBase64).toContain(preset.id);
+        }
+        const callsAfterFive = fetchSpy.mock.calls.filter((c) => String(c[0]).includes('/api/ai/tts')).length;
+        expect(callsAfterFive).toBe(5);
+
+        // Cached second call for Kore should NOT trigger another network fetch
+        const cachedKore = await resolveNeuralTtsClip('Welcome to ZACAST', 'Kore');
+        expect(cachedKore?.audioBase64).toContain('Kore');
+        const callsAfterCache = fetchSpy.mock.calls.filter((c) => String(c[0]).includes('/api/ai/tts')).length;
+        expect(callsAfterCache).toBe(5);
+
+        const aiReply = await askZacastAI({
+          message: 'Quiz me on OS scheduling',
+          history: [],
+          mode: 'quiz',
+          attachment: { name: 'os-notes.txt', mimeType: 'text/plain', textContent: 'Round Robin' },
+        });
+        expect(aiReply).toBe('Mode=quiz, Attachment=os-notes.txt');
+
+        const studentUser: Profile = {
+          id: 'ai-power-u1',
+          full_name: 'USMAN ABUBAKAR',
+          admission_number: '36201',
+          phone_number: '09133584293',
+          department: 'Computer Science',
+          department_id: 'dept-cs',
+          programme_level: 'ND 2',
+          avatar_url: null,
+          about: 'CS ND 2',
+          is_online: true,
+          last_seen_at: null,
+          account_status: 'active',
+          is_verified: true,
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-01T00:00:00Z',
+        };
+        const { unmount } = render(
+          React.createElement(AIChatPanel, {
+            currentUser: studentUser,
+            departmentName: 'Computer Science',
+          })
+        );
+        expect(screen.getByLabelText('Attach photo or notes for AI')).toBeInTheDocument();
+        fireEvent.click(screen.getByLabelText('Choose AI voice'));
+        expect(screen.getByText('ZACAST AI Voices (5)')).toBeInTheDocument();
+        expect(screen.getByLabelText('Test Kore voice')).toBeInTheDocument();
+        expect(screen.getByLabelText('Test Fenrir voice')).toBeInTheDocument();
+        fireEvent.click(screen.getByLabelText('Choose AI language and mode'));
+        expect(screen.getAllByText('Study Tutor').length).toBeGreaterThanOrEqual(1);
+        expect(screen.getAllByText('Exam Quiz Prep').length).toBeGreaterThanOrEqual(1);
+        unmount();
+      } finally {
+        fetchSpy.mockRestore();
+      }
     });
   });
 });

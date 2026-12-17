@@ -1,13 +1,21 @@
 import { Capacitor } from '@capacitor/core';
 import { supabase } from './supabase';
 
-export type AIMode = 'chat' | 'translate' | 'summarize' | 'study';
-export type AITargetLanguage = 'Auto' | 'Hausa' | 'English' | 'Arabic' | 'French' | 'Yoruba';
+export type AIMode = 'chat' | 'study' | 'quiz' | 'translate' | 'summarize';
+export type AITargetLanguage = 'Auto' | 'Hausa' | 'English' | 'Arabic' | 'French' | 'Yoruba' | 'Pidgin';
+
+export interface AIAttachmentPayload {
+  name: string;
+  mimeType: string;
+  data?: string;
+  textContent?: string;
+}
 
 export interface AIChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  attachmentName?: string;
   createdAt: string;
   error?: boolean;
 }
@@ -96,6 +104,7 @@ export async function askZacastAI(params: {
   programmeLevel?: string;
   userName?: string;
   appContext?: string;
+  attachment?: AIAttachmentPayload | null;
 }): Promise<string> {
   const payload = {
     message: params.message,
@@ -105,9 +114,10 @@ export async function askZacastAI(params: {
     programmeLevel: params.programmeLevel || '',
     userName: params.userName || '',
     appContext: params.appContext || '',
+    attachment: params.attachment || null,
     history: params.history
       .filter((m) => !m.error)
-      .slice(-10)
+      .slice(-12)
       .map((m) => ({ role: m.role, text: m.text })),
   };
 

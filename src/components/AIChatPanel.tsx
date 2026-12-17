@@ -5,13 +5,17 @@ import {
   Check,
   ChevronDown,
   Copy,
+  FileText,
+  Image as ImageIcon,
   Languages,
+  Paperclip,
   RefreshCw,
   Send,
   Sparkles,
   Square,
   Trash2,
   Volume2,
+  X,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import {
@@ -19,6 +23,7 @@ import {
   clearAIChatHistory,
   loadAIChatHistory,
   saveAIChatHistory,
+  type AIAttachmentPayload,
   type AIChatMessage,
   type AIMode,
   type AITargetLanguage,
@@ -30,6 +35,7 @@ import {
   saveRememberedUserName,
 } from '../lib/aiAppContext';
 import {
+  AI_VOICE_PRESETS,
   getVoiceGender,
   loadSavedAIVoice,
   playZacastSpeech,
@@ -73,12 +79,15 @@ const QUICK_MODES: Array<{
   mode: AIMode;
   lang: AITargetLanguage;
 }> = [
-  { id: 'ask', label: 'Ask Anything', shortLabel: 'Ask', hint: 'General Q&A & app lookup', mode: 'chat', lang: 'Auto' },
+  { id: 'ask', label: 'Ask Anything', shortLabel: 'Ask', hint: 'General Q&A, CGPA & app lookup', mode: 'chat', lang: 'Auto' },
+  { id: 'study', label: 'Study Tutor', shortLabel: 'Tutor', hint: 'Deep step-by-step teaching & code help', mode: 'study', lang: 'Auto' },
+  { id: 'quiz', label: 'Exam Quiz Prep', shortLabel: 'Quiz', hint: '5 practice questions + answer key', mode: 'quiz', lang: 'Auto' },
+  { id: 'summarize', label: 'Summarize Notes', shortLabel: 'Summary', hint: 'Key points, formulas & takeaways', mode: 'summarize', lang: 'Auto' },
   { id: 'hausa', label: 'To Hausa', shortLabel: 'Hausa', hint: 'Translate to Hausa', mode: 'translate', lang: 'Hausa' },
   { id: 'english', label: 'To English', shortLabel: 'English', hint: 'Translate to English', mode: 'translate', lang: 'English' },
   { id: 'arabic', label: 'To Arabic', shortLabel: 'Arabic', hint: 'Translate to Arabic', mode: 'translate', lang: 'Arabic' },
   { id: 'french', label: 'To French', shortLabel: 'French', hint: 'Translate to French', mode: 'translate', lang: 'French' },
-  { id: 'summarize', label: 'Summarize', shortLabel: 'Summary', hint: 'Bullet-point summary', mode: 'summarize', lang: 'Auto' },
+  { id: 'pidgin', label: 'To Pidgin', shortLabel: 'Pidgin', hint: 'Translate to Nigerian Pidgin', mode: 'translate', lang: 'Pidgin' },
 ];
 
 export const AIChatPanel: React.FC<AIChatPanelProps> = ({
@@ -110,20 +119,20 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
       lang: 'Hausa',
     },
     {
-      label: `${programmeLevel} Study Help`,
-      prompt: `Explain a core topic in ${departmentName} (${programmeLevel}) with simple real-life examples.`,
+      label: `${programmeLevel} Study Tutor`,
+      prompt: `Explain a core topic in ${departmentName} (${programmeLevel}) step-by-step with real-life examples.`,
       mode: 'study',
       lang: 'Auto',
     },
     {
-      label: 'Check App Updates',
-      prompt: 'Summarize my latest unread chats, groups, documents, and notices in the app.',
-      mode: 'chat',
+      label: 'Exam Quiz Prep',
+      prompt: `Quiz me with 5 likely ${programmeLevel} ${departmentName} exam questions and show answers at the end.`,
+      mode: 'quiz',
       lang: 'Auto',
     },
     {
-      label: 'Draft Class Notice',
-      prompt: `Write a short polite announcement reminding ${programmeLevel} ${departmentName} students to submit their assignment by Friday.`,
+      label: 'Timetable & Updates',
+      prompt: 'Check my timetable, pending deadlines, unread chats, and latest notices in ZACAST.',
       mode: 'chat',
       lang: 'Auto',
     },
@@ -136,6 +145,9 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   const [mode, setMode] = useState<AIMode>('chat');
   const [targetLang, setTargetLang] = useState<AITargetLanguage>('Auto');
   const [langMenuOpen, setLangMenuOpen] = useState(false);
+  const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
+  const [pendingAttachment, setPendingAttachment] = useState<AIAttachmentPayload | null>(null);
+  const [attachError, setAttachError] = useState<string | null>(null);
   const [thinking, setThinking] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [voiceOpen, setVoiceOpen] = useState(false);
@@ -144,6 +156,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   const [speechLevel, setSpeechLevel] = useState(0);
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setMessages(loadAIChatHistory(currentUser.id));
@@ -189,10 +202,56 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
     [allProfiles, conversations, currentUser, departments, globalRole, notifications, rememberedName]
   );
 
+  const handleSelectAttachment = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setAttachError(null);
+    if (file.size > 6 * 1024 * 1024) {
+      setAttachError('File is too large (max 6 MB for AI analysis).');
+      return;
+    }
+    const mime = (file.type || '').toLowerCase();
+    const isTextLike =
+      mime.startsWith('text/') ||
+      /\.(txt|md|csv|json|js|ts|py|java|c|cpp|html|css|sql)$/i.test(file.name);
+
+    try {
+      if (isTextLike) {
+        const textContent = (await file.text()).slice(0, 16000);
+        setPendingAttachment({
+          name: file.name,
+          mimeType: mime || 'text/plain',
+          textContent,
+        });
+      } else if (mime.startsWith('image/') || mime === 'application/pdf') {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('Could not read file'));
+          reader.readAsDataURL(file);
+        });
+        const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+        setPendingAttachment({
+          name: file.name,
+          mimeType: mime,
+          data: base64,
+        });
+      } else {
+        setAttachError('Attach an image, PDF, code, or text/CSV note for AI analysis.');
+      }
+    } catch {
+      setAttachError('Could not read selected file.');
+    }
+  };
+
   const sendMessage = async (overrideText?: string, overrideMode?: AIMode, overrideLang?: AITargetLanguage) => {
-    const text = (overrideText ?? draft).trim();
-    if (!text || thinking) return;
+    const attachmentToSend = overrideText ? null : pendingAttachment;
+    const text = (overrideText ?? draft).trim() || (attachmentToSend ? `Analyze and explain ${attachmentToSend.name}` : '');
+    if ((!text && !attachmentToSend) || thinking) return;
     setLangMenuOpen(false);
+    setVoiceMenuOpen(false);
+    setAttachError(null);
 
     const detectedName = extractPreferredNameFromMessage(text);
     let effectiveUserName = rememberedName;
@@ -213,6 +272,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         activeMode === 'translate' && activeLang !== 'Auto'
           ? `[Translate → ${activeLang}] ${text}`
           : text,
+      attachmentName: attachmentToSend?.name,
       createdAt: new Date().toISOString(),
     };
 
@@ -220,6 +280,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
     setMessages(nextHistory);
     if (!overrideText) {
       setDraft('');
+      setPendingAttachment(null);
       if (textareaRef.current) textareaRef.current.style.height = 'auto';
     }
     setThinking(true);
@@ -235,6 +296,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         programmeLevel,
         userName: effectiveUserName,
         appContext,
+        attachment: attachmentToSend,
       });
       setMessages((prev) => [
         ...prev,
@@ -360,19 +422,22 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {/* Single Language & Mode Dropdown Button (matching Voices menu) */}
+        <div className="flex items-center gap-1 shrink-0">
+          {/* Single Language & Mode Dropdown Button */}
           <div className="relative shrink-0">
             <button
               type="button"
-              onClick={() => setLangMenuOpen((prev) => !prev)}
+              onClick={() => {
+                setVoiceMenuOpen(false);
+                setLangMenuOpen((prev) => !prev);
+              }}
               aria-label="Choose AI language and mode"
               aria-expanded={langMenuOpen}
               title="Select Language & AI Mode"
-              className="min-h-[36px] px-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+              className="min-h-[36px] px-2 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
             >
               <Languages className="w-3.5 h-3.5 shrink-0" />
-              <span className="max-w-[76px] truncate">{activeModeItem.shortLabel}</span>
+              <span className="max-w-[66px] truncate">{activeModeItem.shortLabel}</span>
               <ChevronDown
                 className={`w-3.5 h-3.5 shrink-0 transition-transform ${
                   langMenuOpen ? 'rotate-180' : ''
@@ -381,11 +446,11 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
             </button>
 
             {langMenuOpen && (
-              <div className="absolute right-0 mt-2 w-60 rounded-2xl bg-white dark:bg-[#233138] text-slate-900 dark:text-slate-100 shadow-2xl border border-emerald-100 dark:border-slate-700 py-1.5 z-50">
+              <div className="absolute right-0 mt-2 w-64 max-h-[70vh] overflow-y-auto rounded-2xl bg-white dark:bg-[#233138] text-slate-900 dark:text-slate-100 shadow-2xl border border-emerald-100 dark:border-slate-700 py-1.5 z-50">
                 <div className="px-3.5 py-1.5 border-b border-slate-100 dark:border-slate-700 flex items-center gap-1.5">
                   <Languages className="w-3.5 h-3.5 text-[#00843D] dark:text-emerald-400" />
                   <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#006B2E] dark:text-emerald-300">
-                    Select Language & Mode (6)
+                    AI Mode & Languages ({QUICK_MODES.length})
                   </span>
                 </div>
                 {QUICK_MODES.map((item) => {
@@ -399,7 +464,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
                         setTargetLang(item.lang);
                         setLangMenuOpen(false);
                       }}
-                      className={`w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-2 text-xs hover:bg-emerald-50 dark:hover:bg-slate-700/60 cursor-pointer ${
+                      className={`w-full px-3.5 py-2 text-left flex items-center justify-between gap-2 text-xs hover:bg-emerald-50 dark:hover:bg-slate-700/60 cursor-pointer ${
                         active
                           ? 'bg-emerald-50/80 dark:bg-emerald-950/40 text-[#007A33] dark:text-emerald-300 font-bold'
                           : 'text-slate-700 dark:text-slate-200 font-medium'
@@ -419,17 +484,102 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
             )}
           </div>
 
+          {/* Single AI Voices Dropdown Button (choose & preview any of the 5 neural voices) */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setLangMenuOpen(false);
+                setVoiceMenuOpen((prev) => !prev);
+              }}
+              aria-label="Choose AI voice"
+              aria-expanded={voiceMenuOpen}
+              title={`AI Voice: ${voicePreset}`}
+              className="min-h-[36px] px-2 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+            >
+              <Volume2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline max-w-[56px] truncate">{voicePreset}</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 shrink-0 transition-transform ${
+                  voiceMenuOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {voiceMenuOpen && (
+              <div className="absolute right-0 mt-2 w-60 rounded-2xl bg-white dark:bg-[#233138] text-slate-900 dark:text-slate-100 shadow-2xl border border-emerald-100 dark:border-slate-700 py-1.5 z-50">
+                <div className="px-3.5 py-1.5 border-b border-slate-100 dark:border-slate-700 flex items-center gap-1.5">
+                  <Volume2 className="w-3.5 h-3.5 text-[#00843D] dark:text-emerald-400" />
+                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#006B2E] dark:text-emerald-300">
+                    ZACAST AI Voices (5)
+                  </span>
+                </div>
+                {AI_VOICE_PRESETS.map((preset) => {
+                  const active = voicePreset === preset.id;
+                  const sampleId = `preview-${preset.id}`;
+                  return (
+                    <div
+                      key={preset.id}
+                      className={`px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-emerald-50 dark:hover:bg-slate-700/60 ${
+                        active
+                          ? 'bg-emerald-50/80 dark:bg-emerald-950/40 text-[#007A33] dark:text-emerald-300 font-bold'
+                          : 'text-slate-700 dark:text-slate-200 font-medium'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVoicePreset(preset.id);
+                          saveAIVoice(currentUser.id, preset.id);
+                          setVoiceMenuOpen(false);
+                        }}
+                        className="flex-1 text-left cursor-pointer"
+                      >
+                        <p className="leading-tight flex items-center gap-1.5">
+                          <span>{preset.label}</span>
+                          {active && <Check className="w-3.5 h-3.5 text-[#00843D] dark:text-emerald-400 shrink-0" />}
+                        </p>
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400">{preset.tone}</p>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Test ${preset.label} voice`}
+                        onClick={() => {
+                          setVoicePreset(preset.id);
+                          saveAIVoice(currentUser.id, preset.id);
+                          void handleToggleListen(
+                            sampleId,
+                            `Hello, I am ${preset.label}, your ZACAST AI assistant.`
+                          );
+                        }}
+                        className="min-h-[28px] px-2 rounded-lg bg-emerald-100 dark:bg-emerald-900/50 text-[#007A33] dark:text-emerald-300 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        {speakingMsgId === sampleId ? (
+                          <Square className="w-2.5 h-2.5 fill-current" />
+                        ) : (
+                          <Volume2 className="w-3 h-3" />
+                        )}
+                        <span>{speakingMsgId === sampleId ? 'Stop' : 'Test'}</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={() => {
               setLangMenuOpen(false);
+              setVoiceMenuOpen(false);
               stopZacastSpeech();
               setSpeakingMsgId(null);
               setVoiceOpen(true);
             }}
             title="Start ZACAST AI voice chat"
             aria-label="Start ZACAST AI voice chat"
-            className="min-h-[36px] px-2.5 rounded-xl bg-[#00A884] hover:bg-[#029474] text-[#07111A] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer shadow-xs"
+            className="min-h-[36px] px-2.5 rounded-xl bg-[#00A884] hover:bg-[#029474] text-[#07111A] text-xs font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer shadow-xs"
           >
             <AudioLines className="w-3.5 h-3.5" />
             <span>Voice</span>
@@ -441,7 +591,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
               onClick={handleClear}
               title="Clear AI chat"
               aria-label="Clear AI chat"
-              className="min-h-[36px] px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              className="min-h-[36px] px-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Clear</span>
@@ -454,6 +604,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
       <div
         onClick={() => {
           if (langMenuOpen) setLangMenuOpen(false);
+          if (voiceMenuOpen) setVoiceMenuOpen(false);
         }}
         className="relative flex-1 min-h-0 overflow-hidden"
       >
@@ -542,6 +693,13 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
                     </div>
                   )}
 
+                  {msg.attachmentName && (
+                    <div className="mb-1.5 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-black/5 dark:bg-white/10 text-[11px] font-semibold">
+                      <FileText className="w-3 h-3 shrink-0" />
+                      <span className="truncate max-w-[200px]">{msg.attachmentName}</span>
+                    </div>
+                  )}
+
                   <div className="text-[13.5px] leading-relaxed whitespace-pre-wrap break-words">
                     <FormattedMessageText text={msg.text} />
                   </div>
@@ -621,6 +779,36 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         </div>
       </div>
 
+      {/* Pending attachment / upload error preview */}
+      {(pendingAttachment || attachError) && (
+        <div className="px-3 py-1.5 bg-[#E7FBEF] dark:bg-[#17242C] border-t border-emerald-200 dark:border-slate-700 flex items-center justify-between gap-2 text-xs shrink-0">
+          {attachError ? (
+            <span className="text-red-600 dark:text-red-400 font-medium">{attachError}</span>
+          ) : (
+            <div className="flex items-center gap-2 min-w-0 text-[#006B2E] dark:text-emerald-300 font-semibold">
+              {pendingAttachment?.mimeType.startsWith('image/') ? (
+                <ImageIcon className="w-4 h-4 shrink-0" />
+              ) : (
+                <FileText className="w-4 h-4 shrink-0" />
+              )}
+              <span className="truncate">{pendingAttachment?.name}</span>
+              <span className="text-[10px] opacity-75 shrink-0">Ready for AI analysis</span>
+            </div>
+          )}
+          <button
+            type="button"
+            aria-label="Remove attachment"
+            onClick={() => {
+              setPendingAttachment(null);
+              setAttachError(null);
+            }}
+            className="p-1 rounded-full hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Composer */}
       <form
         onSubmit={(e) => {
@@ -629,7 +817,24 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         }}
         className="w-full max-w-full bg-[#F0F2F5] dark:bg-[#111B21] px-2 sm:px-3 py-2 flex items-end gap-1.5 sm:gap-2 shrink-0"
       >
-        <div className="flex-1 min-w-0 flex items-end bg-white dark:bg-[#2A3942] rounded-[24px] px-3.5 py-2 shadow-2xs">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*,application/pdf,.txt,.md,.csv,.json,.js,.ts,.py,.java,.c,.cpp,.html,.css,.sql"
+          onChange={(e) => void handleSelectAttachment(e)}
+          className="hidden"
+        />
+
+        <div className="flex-1 min-w-0 flex items-end gap-1.5 bg-white dark:bg-[#2A3942] rounded-[24px] px-3 py-2 shadow-2xs">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            title="Attach homework photo, past question, PDF, or notes"
+            aria-label="Attach photo or notes for AI"
+            className="p-1 text-slate-500 dark:text-slate-300 hover:text-[#087A45] cursor-pointer shrink-0"
+          >
+            <Paperclip className="w-4 h-4" />
+          </button>
           <textarea
             ref={textareaRef}
             rows={1}
@@ -649,7 +854,11 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
             placeholder={
               mode === 'translate' && targetLang !== 'Auto'
                 ? `Type text to translate to ${targetLang}...`
-                : `Ask ZACAST AI anything, ${displayFirstName}...`
+                : mode === 'quiz'
+                  ? `Enter course/topic for a 5-question quiz...`
+                  : mode === 'study'
+                    ? `Ask a study question or upload homework photo...`
+                    : `Ask ZACAST AI anything, ${displayFirstName}...`
             }
             className="w-full min-w-0 max-h-[120px] overflow-y-auto resize-none bg-transparent text-sm leading-5 text-slate-900 dark:text-white focus:outline-none whitespace-pre-wrap break-words py-0.5"
           />
@@ -673,7 +882,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
 
         <button
           type="submit"
-          disabled={thinking || !draft.trim()}
+          disabled={thinking || (!draft.trim() && !pendingAttachment)}
           aria-label="Send to ZACAST AI"
           className="w-11 h-11 rounded-full bg-[#087A45] hover:bg-[#066337] disabled:opacity-50 text-white flex items-center justify-center shrink-0 cursor-pointer shadow-xs transition-transform active:scale-95"
         >

@@ -100,79 +100,140 @@ function ensureWavBufferBase64(rawBase64: string, rawMimeType?: string): { audio
   };
 }
 
+const ttsMemoryCache = new Map<string, { audioBase64: string; mimeType: string }>();
+
+function extractAudioFromInteraction(interaction: unknown): { data: string; mimeType?: string } | null {
+  const obj = interaction as {
+    output_audio?: { data?: string; mime_type?: string };
+    outputs?: Array<{ type?: string; data?: string; mime_type?: string }>;
+    steps?: Array<{
+      type?: string;
+      content?: Array<{ type?: string; data?: string; mime_type?: string }>;
+    }>;
+  } | null;
+  if (!obj) return null;
+  if (obj.output_audio?.data) {
+    return { data: obj.output_audio.data, mimeType: obj.output_audio.mime_type || 'audio/wav' };
+  }
+  const out = (obj.outputs || []).find((o) => o?.type === 'audio' && o?.data);
+  if (out?.data) {
+    return { data: out.data, mimeType: out.mime_type || 'audio/wav' };
+  }
+  for (const step of obj.steps || []) {
+    for (const part of step?.content || []) {
+      if (part?.type === 'audio' && part?.data) {
+        return { data: part.data, mimeType: part.mime_type || 'audio/wav' };
+      }
+    }
+  }
+  return null;
+}
+
 async function synthesizeZacastSpeech(
   text: string,
   voiceName: string
 ): Promise<{ audioBase64: string; mimeType: string } | null> {
-  const liveAi = getLiveGeminiClient();
-  if (!liveAi) return null;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey.startsWith('YOUR_')) return null;
 
   const cleanText = stripSpeechFormatting(text);
   if (!cleanText) return null;
 
   const validVoice = normalizeAiVoice(voiceName);
-  const interactionsTtsModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+  const cacheKey = `${validVoice}:${cleanText}`;
+  const cached = ttsMemoryCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
 
+  const interactionsTtsModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
   for (const ttsModel of interactionsTtsModels) {
     try {
-      const interaction = await (liveAi as unknown as {
-        interactions: {
-          create: (params: Record<string, unknown>) => Promise<{
-            output_audio?: { data?: string; mime_type?: string };
-            outputs?: Array<{ type?: string; data?: string; mime_type?: string }>;
-          }>;
-        };
-      }).interactions.create({
-        model: ttsModel,
-        input: cleanText,
-        response_format: { type: 'audio' },
-        generation_config: {
-          speech_config: [
-            {
-              language: 'en-US',
-              voice: validVoice,
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 11000);
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/interactions?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'User-Agent': 'aistudio-build' },
+          signal: ac.signal,
+          body: JSON.stringify({
+            model: ttsModel,
+            input: [{ type: 'text', text: cleanText }],
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [{ language: 'en-US', voice: validVoice }],
             },
-          ],
-        },
-        store: false,
-      });
-
-      if (interaction?.output_audio?.data) {
-        return ensureWavBufferBase64(
-          interaction.output_audio.data,
-          interaction.output_audio.mime_type || 'audio/wav'
-        );
-      }
-
-      const audioOut = (interaction?.outputs || []).find((o) => o?.type === 'audio' && o?.data);
-      if (audioOut?.data) {
-        return ensureWavBufferBase64(audioOut.data, audioOut.mime_type || 'audio/wav');
+            store: false,
+          }),
+        }
+      );
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      const interaction = await res.json().catch(() => null);
+      const extracted = extractAudioFromInteraction(interaction);
+      if (extracted?.data) {
+        const result = ensureWavBufferBase64(extracted.data, extracted.mimeType || 'audio/wav');
+        if (ttsMemoryCache.size >= 48) {
+          const oldest = ttsMemoryCache.keys().next().value;
+          if (oldest) ttsMemoryCache.delete(oldest);
+        }
+        ttsMemoryCache.set(cacheKey, result);
+        return result;
       }
     } catch (err) {
       console.warn(`[ZACAST TTS interactions ${ttsModel}]`, err instanceof Error ? err.message : err);
     }
   }
 
-  // Fallback to Gemini 2.5 Flash Preview TTS via generateContent if 3.8 Interactions TTS is momentarily unavailable
-  const fallbackTtsModels = ['gemini-2.5-flash-preview-tts'];
-  for (const fallbackModel of fallbackTtsModels) {
+  // Fallback to Gemini 3.1 Flash TTS Preview & 2.5 Flash Preview TTS via generateContent
+  const fallbackTtsModels = [
+    'gemini-3.1-flash-tts-preview',
+    'gemini-2.5-flash-preview-tts',
+    'gemini-3.1-flash-tts-preview',
+  ];
+  for (let idx = 0; idx < fallbackTtsModels.length; idx++) {
+    const fallbackModel = fallbackTtsModels[idx];
+    if (idx === 2) await new Promise((r) => setTimeout(r, 650));
     try {
-      const response = await liveAi.models.generateContent({
-        model: fallbackModel,
-        contents: [{ role: 'user', parts: [{ text: cleanText }] }],
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: validVoice },
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 14000);
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${fallbackModel}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'User-Agent': 'aistudio-build' },
+          signal: ac.signal,
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: cleanText }] }],
+            generationConfig: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: validVoice },
+                },
+              },
             },
-          },
-        },
-      });
-      const parts = response.candidates?.[0]?.content?.parts ?? [];
+          }),
+        }
+      );
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      const response = (await res.json().catch(() => null)) as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }> };
+        }>;
+      } | null;
+      const parts = response?.candidates?.[0]?.content?.parts ?? [];
       for (const part of parts) {
         if (part.inlineData?.data) {
-          return ensureWavBufferBase64(part.inlineData.data, part.inlineData.mimeType);
+          const result = ensureWavBufferBase64(part.inlineData.data, part.inlineData.mimeType);
+          if (ttsMemoryCache.size >= 48) {
+            const oldest = ttsMemoryCache.keys().next().value;
+            if (oldest) ttsMemoryCache.delete(oldest);
+          }
+          ttsMemoryCache.set(cacheKey, result);
+          return result;
         }
       }
     } catch (err) {
@@ -206,15 +267,16 @@ function buildScopedAISystemInstruction(params: {
   const cleanAppContext = (params.appContext || '').trim().slice(0, 8000);
 
   return [
-    `You are ZACAST AI, a fast, friendly academic and communication assistant built into ZACAST STUDENT CONNECT for ${dept}${levelContext} students and lecturers at Zamfara College of Arts, Science and Technology (ZACAST), Gusau.`,
+    `You are ZACAST AI — a highly capable, warm, deeply knowledgeable academic tutor, translator, exam coach, and student assistant built into ZACAST STUDENT CONNECT for ${dept}${levelContext} students and lecturers at Zamfara College of Arts, Science and Technology (ZACAST), Gusau.`,
     cleanUserName
       ? `User Identity Memory: You are chatting with ${cleanUserName}. Remember their name across turns and address them naturally by name when helpful. If they ask you to remember a preferred name or nickname, acknowledge and use it.`
       : '',
-    'Capabilities:',
-    '- Answer questions clearly and concisely in English, Hausa, Arabic, French, or whatever language the user writes or speaks in.',
-    '- Translate text accurately between Hausa, English, Arabic, French, Yoruba, Igbo, and Nigerian Pidgin while preserving tone and meaning.',
-    `- Help ${dept} students understand coursework, programming, assignments, and summarize lecture notes cleanly.`,
-    '- STRICT READ-ONLY RULE: You have read-only access to the app data snapshot below. Answer questions accurately from it, but you CANNOT and MUST NEVER delete, edit, clear, send, or modify any messages, accounts, groups, documents, statuses, or records. If asked to delete or alter anything, politely explain that you only have read-only viewing access.',
+    'Core Strengths & Capabilities:',
+    '- Answer questions with crystal-clear depth and precision in English, Hausa, Arabic, French, Yoruba, Igbo, or Nigerian Pidgin — always matching the user language or requested target language.',
+    '- Translate fluently between Hausa, English, Arabic, French, Yoruba, Igbo, and Nigerian Pidgin while preserving exact meaning, proverbs, and tone.',
+    `- Tutor ${dept} (${lvl || 'ND'}) students step-by-step in coding, math, algorithms, databases, networking, engineering, science, assignments, CGPA planning, and exam preparation.`,
+    '- Analyze uploaded images, handwritten notes, diagrams, screenshots, and documents carefully: read every detail accurately and solve or explain clearly step-by-step.',
+    '- STRICT READ-ONLY RULE: You have read-only access to the app data snapshot below (chats, groups, announcements, documents, timetable, deadlines, CGPA, statuses, notifications, directory). Answer questions accurately from it, but you CANNOT and MUST NEVER delete, edit, clear, send, or modify any messages, accounts, groups, documents, statuses, or records. If asked to delete or alter anything, politely explain that you only have read-only viewing access.',
     ...(params.extraInstructions || []),
     cleanAppContext ? `\n${cleanAppContext}` : '',
   ]
@@ -478,19 +540,20 @@ async function createServer() {
     res.status(204).end();
   });
 
-  app.post('/api/ai/chat', async (req, res) => {
+  app.post('/api/ai/chat', express.json({ limit: '15mb' }), async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
     const clientIp = req.ip || 'unknown';
-    if (!checkRateLimit(`ai:${clientIp}`, 30, 60_000)) {
+    if (!checkRateLimit(`ai:${clientIp}`, 35, 60_000)) {
       res.status(429).json({ ok: false, error: 'Too many AI requests. Please wait a minute and try again.' });
       return;
     }
 
     const ai = getGeminiClient();
-    if (!ai) {
+    const liveAi = getLiveGeminiClient();
+    if (!ai || !liveAi) {
       res.status(503).json({
         ok: false,
         error: 'GEMINI_API_KEY is not configured yet. Add GEMINI_API_KEY in Settings > Secrets to activate ZACAST AI.',
@@ -506,13 +569,35 @@ async function createServer() {
     const userName = String(req.body?.userName ?? '').trim();
     const appContext = String(req.body?.appContext ?? '').trim();
     const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const attachment = req.body?.attachment as {
+      data?: unknown;
+      mimeType?: unknown;
+      name?: unknown;
+      textContent?: unknown;
+    } | null;
 
-    if (!message || message.length > 6000) {
-      res.status(400).json({ ok: false, error: 'Please enter a message (max 6,000 characters).' });
+    const attachData = typeof attachment?.data === 'string' ? attachment.data.trim() : '';
+    const attachMime = typeof attachment?.mimeType === 'string' ? attachment.mimeType.trim() : '';
+    const attachName = typeof attachment?.name === 'string' ? attachment.name.trim().slice(0, 120) : '';
+    const attachText = typeof attachment?.textContent === 'string' ? attachment.textContent.trim().slice(0, 16000) : '';
+
+    if ((!message && !attachData && !attachText) || message.length > 8000) {
+      res.status(400).json({ ok: false, error: 'Please enter a message (max 8,000 characters).' });
       return;
     }
 
     try {
+      const modeInstruction =
+        mode === 'translate' && targetLanguage && targetLanguage !== 'Auto'
+          ? `Current task: Translate the user's text cleanly and naturally into ${targetLanguage}. Provide the translated text first, and only add a brief note if helpful.`
+          : mode === 'summarize'
+            ? 'Current task: Summarize the provided notes or document clearly into well-structured key bullet points, definitions, and takeaways.'
+            : mode === 'study'
+              ? 'Current task: Act as a patient ZACAST university/polytechnic tutor. Explain step-by-step from first principles, give practical Nigerian/real-life examples, show formulas or clean code where relevant, and end with a quick check-your-understanding takeaway.'
+              : mode === 'quiz'
+                ? 'Current task: Create a sharp, exam-focused practice quiz (5 questions mixing multiple choice and short answer based on the topic or attached notes, followed by a clear Answer Key with explanations).'
+                : '';
+
       const systemInstruction = buildScopedAISystemInstruction({
         departmentName,
         programmeLevel,
@@ -520,60 +605,143 @@ async function createServer() {
         appContext,
         extraInstructions: [
           '- You may use *bold* for key headings and _italic_ for emphasis when helpful.',
-          mode === 'translate' && targetLanguage && targetLanguage !== 'Auto'
-            ? `Current task: Translate the user's text cleanly and naturally into ${targetLanguage}. Provide the translated text first, and only add a brief note if helpful.`
-            : mode === 'summarize'
-              ? 'Current task: Summarize the provided text clearly into key bullet points.'
-              : '',
+          modeInstruction,
         ],
       });
 
-      const historyContents = rawHistory
-        .slice(-10)
+      const historyItems = rawHistory
+        .slice(-12)
         .filter(
           (item: { role?: unknown; text?: unknown }) =>
             item &&
             (item.role === 'user' || item.role === 'assistant') &&
             typeof item.text === 'string' &&
             item.text.trim().length > 0
-        )
-        .map((item: { role: 'user' | 'assistant'; text: string }) => ({
-          role: item.role === 'assistant' ? ('model' as const) : ('user' as const),
-          parts: [{ text: item.text.slice(0, 4000) }],
-        }));
+        ) as Array<{ role: 'user' | 'assistant'; text: string }>;
 
-      const userPrompt =
+      const promptBase =
         mode === 'translate' && targetLanguage && targetLanguage !== 'Auto'
           ? `Translate this into ${targetLanguage}:\n\n${message}`
-          : message;
+          : message || (attachName ? `Please analyze and explain the attached file (${attachName}).` : 'Please analyze this attachment.');
 
+      const userPrompt = attachText
+        ? `${promptBase}\n\n[Attached File: ${attachName || 'notes.txt'}]\n${attachText}`
+        : promptBase;
+
+      // Build stateless Interactions API multi-turn input blocks
+      const currentContentBlocks: Array<Record<string, unknown>> = [];
+      if (attachData && attachMime) {
+        const blockType = attachMime.startsWith('image/')
+          ? 'image'
+          : attachMime === 'application/pdf'
+            ? 'document'
+            : attachMime.startsWith('audio/')
+              ? 'audio'
+              : '';
+        if (blockType) {
+          currentContentBlocks.push({
+            type: blockType,
+            mime_type: attachMime,
+            data: attachData,
+          });
+        }
+      }
+      currentContentBlocks.push({ type: 'text', text: userPrompt });
+
+      const interactionInput =
+        historyItems.length > 0
+          ? [
+              ...historyItems.map((h) => ({
+                type: h.role === 'assistant' ? 'model_output' : 'user_input',
+                content: [{ type: 'text', text: h.text.slice(0, 4000) }],
+              })),
+              { type: 'user_input', content: currentContentBlocks },
+            ]
+          : currentContentBlocks;
+
+      const useDeepThinking = mode === 'study' || mode === 'quiz' || mode === 'summarize' || Boolean(attachData || attachText);
       let reply = '';
-      const candidateModels = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
       let lastModelErr: unknown = null;
 
-      for (const modelName of candidateModels) {
+      // 1. Primary: Gemini 3.5 Flash Lite via Interactions API (~0.6-1.7s, reliable) -> Gemini 4 Hydrogen fallback
+      for (const modelName of ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']) {
         try {
-          const response = await ai.models.generateContent({
-            model: modelName,
-            contents: [...historyContents, { role: 'user', parts: [{ text: userPrompt }] }],
-            config: {
-              systemInstruction,
-              ...(modelName === 'gemini-4-hydrogen'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          const interaction = await Promise.race([
+            (liveAi as unknown as {
+              interactions: {
+                create: (params: Record<string, unknown>) => Promise<{
+                  output_text?: string;
+                  steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
+                }>;
+              };
+            }).interactions.create({
+              model: modelName,
+              input: interactionInput,
+              system_instruction: systemInstruction,
+              ...(useDeepThinking
+                ? { generation_config: { thinking_level: modelName === 'gemini-4-hydrogen' ? 'low' : 'medium' } }
                 : {}),
-            },
-          });
-          reply = (response.text || '').trim();
+              store: false,
+            }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('504 AI interaction timed out')), 18000)
+            ),
+          ]);
+
+          reply = (
+            interaction?.output_text ||
+            (interaction?.steps || [])
+              .filter((s) => s.type === 'model_output')
+              .flatMap((s) => s.content || [])
+              .filter((c) => c.type === 'text' && c.text)
+              .map((c) => c.text)
+              .join('')
+          ).trim();
           if (reply) break;
         } catch (modelErr) {
           lastModelErr = modelErr;
           const errStr = modelErr instanceof Error ? modelErr.message : String(modelErr);
           const isRetryable =
-            /NOT_FOUND|not found|404|503|429|UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED/i.test(
+            /NOT_FOUND|not found|404|503|504|429|UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED|400|timed out/i.test(
               errStr
             );
-          if (!isRetryable) {
-            throw modelErr;
+          if (!isRetryable) break;
+        }
+      }
+
+      // 2. Fallback via generateContent if Interactions API fails transiently
+      if (!reply) {
+        const fallbackParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+        if (attachData && attachMime) {
+          fallbackParts.push({ inlineData: { mimeType: attachMime, data: attachData } });
+        }
+        fallbackParts.push({ text: userPrompt });
+
+        const historyContents = historyItems.map((item) => ({
+          role: item.role === 'assistant' ? ('model' as const) : ('user' as const),
+          parts: [{ text: item.text.slice(0, 4000) }],
+        }));
+
+        for (const modelName of ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']) {
+          try {
+            const ac = new AbortController();
+            const timer = setTimeout(() => ac.abort(), 18000);
+            const response = await ai.models.generateContent({
+              model: modelName,
+              contents: [...historyContents, { role: 'user', parts: fallbackParts }],
+              config: {
+                systemInstruction,
+                abortSignal: ac.signal,
+                ...(useDeepThinking
+                  ? { thinkingConfig: { thinkingLevel: modelName === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM } }
+                  : {}),
+              },
+            });
+            clearTimeout(timer);
+            reply = (response.text || '').trim();
+            if (reply) break;
+          } catch (modelErr) {
+            lastModelErr = modelErr;
           }
         }
       }

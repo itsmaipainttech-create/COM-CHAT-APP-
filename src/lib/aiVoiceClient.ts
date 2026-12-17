@@ -307,6 +307,8 @@ export class LiveAudioPlayer {
 }
 
 let activeAudioElement: HTMLAudioElement | null = null;
+let activeBufferSource: AudioBufferSourceNode | null = null;
+let activePlaybackAudioCtx: AudioContext | null = null;
 let activePlaybackMeterCleanup: (() => void) | null = null;
 
 function clearActivePlaybackMeter(): void {
@@ -332,6 +334,23 @@ export function stopZacastSpeech(): void {
     }
     activeAudioElement = null;
   }
+  if (activeBufferSource) {
+    try {
+      activeBufferSource.stop();
+      activeBufferSource.disconnect();
+    } catch {
+      // Ignore
+    }
+    activeBufferSource = null;
+  }
+  if (activePlaybackAudioCtx && activePlaybackAudioCtx.state !== 'closed') {
+    try {
+      void activePlaybackAudioCtx.close().catch(() => {});
+    } catch {
+      // Ignore
+    }
+    activePlaybackAudioCtx = null;
+  }
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();
@@ -349,19 +368,76 @@ function cleanSpeechText(text: string): string {
     .trim();
 }
 
+function base64ToUint8(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function playViaWebAudioFallback(bytes: Uint8Array): Promise<void> {
+  if (typeof window === 'undefined') throw new Error('AudioContext unavailable');
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) throw new Error('AudioContext unavailable');
+
+  const ctx = new AudioCtx();
+  activePlaybackAudioCtx = ctx;
+  if (ctx.state === 'suspended') {
+    await ctx.resume().catch(() => {});
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const decoded = await ctx.decodeAudioData(copy.buffer);
+
+  await new Promise<void>((resolve, reject) => {
+    try {
+      const source = ctx.createBufferSource();
+      source.buffer = decoded;
+      source.connect(ctx.destination);
+      activeBufferSource = source;
+
+      const timerId = window.setInterval(() => {
+        if (activeBufferSource !== source) return;
+        const t = Date.now() * 0.014;
+        emitSpeechLevel(Math.min(1, 0.3 + Math.abs(Math.sin(t) * 0.5 + Math.sin(t * 2.1) * 0.25)));
+      }, 55);
+
+      activePlaybackMeterCleanup = () => {
+        window.clearInterval(timerId);
+      };
+
+      source.onended = () => {
+        window.clearInterval(timerId);
+        clearActivePlaybackMeter();
+        if (activeBufferSource === source) activeBufferSource = null;
+        if (activePlaybackAudioCtx === ctx) {
+          void ctx.close().catch(() => {});
+          activePlaybackAudioCtx = null;
+        }
+        resolve();
+      };
+      source.start(0);
+    } catch (err) {
+      clearActivePlaybackMeter();
+      reject(err);
+    }
+  });
+}
+
 export function playAudioBase64(audioBase64: string, mimeType = 'audio/wav'): Promise<void> {
   return new Promise((resolve, reject) => {
     stopZacastSpeech();
 
+    let bytes: Uint8Array | null = null;
     let objectUrl: string | null = null;
     let srcUrl = `data:${mimeType};base64,${audioBase64}`;
     try {
-      const binary = atob(audioBase64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      const blob = new Blob([bytes], { type: mimeType || 'audio/wav' });
+      bytes = base64ToUint8(audioBase64);
+      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mimeType || 'audio/wav' });
       if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
         objectUrl = URL.createObjectURL(blob);
         srcUrl = objectUrl;
@@ -383,6 +459,20 @@ export function playAudioBase64(audioBase64: string, mimeType = 'audio/wav'): Pr
 
     const audio = new Audio(srcUrl);
     activeAudioElement = audio;
+    let settled = false;
+
+    const tryWebAudioRecovery = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearActivePlaybackMeter();
+      cleanupObjectUrl();
+      if (activeAudioElement === audio) activeAudioElement = null;
+      if (bytes) {
+        void playViaWebAudioFallback(bytes).then(resolve).catch(() => reject(err));
+      } else {
+        reject(err);
+      }
+    };
 
     const startAudioMeter = () => {
       if (typeof window === 'undefined') return;
@@ -403,22 +493,18 @@ export function playAudioBase64(audioBase64: string, mimeType = 'audio/wav'): Pr
       startAudioMeter();
     };
     audio.onended = () => {
+      if (settled) return;
+      settled = true;
       clearActivePlaybackMeter();
       cleanupObjectUrl();
       if (activeAudioElement === audio) activeAudioElement = null;
       resolve();
     };
     audio.onerror = () => {
-      clearActivePlaybackMeter();
-      cleanupObjectUrl();
-      if (activeAudioElement === audio) activeAudioElement = null;
-      reject(new Error('Could not play audio reply.'));
+      tryWebAudioRecovery(new Error('Could not play audio reply.'));
     };
     void audio.play().catch((err) => {
-      clearActivePlaybackMeter();
-      cleanupObjectUrl();
-      if (activeAudioElement === audio) activeAudioElement = null;
-      reject(err);
+      tryWebAudioRecovery(err);
     });
   });
 }
@@ -490,10 +576,16 @@ async function fetchTtsFromEndpoint(
   text: string,
   voiceName: AIVoicePreset
 ): Promise<{ audioBase64: string; mimeType: string } | null> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer =
+    controller && typeof setTimeout !== 'undefined'
+      ? setTimeout(() => controller.abort(), 16000)
+      : null;
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      ...(controller ? { signal: controller.signal } : {}),
       body: JSON.stringify({ text, voiceName }),
     });
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -512,7 +604,87 @@ async function fetchTtsFromEndpoint(
     return null;
   } catch {
     return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
+}
+
+const ttsClientCache = new Map<string, { audioBase64: string; mimeType: string }>();
+const ttsInflightCache = new Map<string, Promise<{ audioBase64: string; mimeType: string } | null>>();
+
+export function clearTtsClientCache(): void {
+  ttsClientCache.clear();
+}
+
+export async function resolveNeuralTtsClip(
+  text: string,
+  voiceName: AIVoicePreset = 'Kore'
+): Promise<{ audioBase64: string; mimeType: string } | null> {
+  const clean = text.trim();
+  if (!clean) return null;
+
+  const key = `${voiceName}:${clean}`;
+  const cached = ttsClientCache.get(key);
+  if (cached) return cached;
+
+  const inflight = ttsInflightCache.get(key);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<{ audioBase64: string; mimeType: string } | null> => {
+    let resolved: { audioBase64: string; mimeType: string } | null = null;
+
+    if (!Capacitor.isNativePlatform()) {
+      resolved = await fetchTtsFromEndpoint('/api/ai/tts', clean, voiceName);
+    }
+
+    if (!resolved) {
+      // Edge Function TTS works reliably across Android APK, GitHub Pages & web
+      try {
+        const { data, error } = await supabase.functions.invoke('zacast-ai', {
+          body: {
+            mode: 'tts',
+            message: clean,
+            voiceName,
+          },
+        });
+        const edgeAudio = data as { ok?: boolean; audioBase64?: string; mimeType?: string } | null;
+        if (!error && edgeAudio?.ok && edgeAudio.audioBase64) {
+          resolved = {
+            audioBase64: edgeAudio.audioBase64,
+            mimeType: edgeAudio.mimeType || 'audio/wav',
+          };
+        }
+      } catch {
+        // Fall through to hosted endpoint
+      }
+    }
+
+    if (!resolved && HOSTED_AI_ENDPOINT) {
+      const ttsUrl = HOSTED_AI_ENDPOINT.replace(/\/api\/ai\/chat\/?$/, '/api/ai/tts');
+      if (ttsUrl.includes('/api/ai/tts')) {
+        resolved = await fetchTtsFromEndpoint(ttsUrl, clean, voiceName);
+      }
+    }
+
+    if (resolved) {
+      if (ttsClientCache.size >= 48) {
+        const oldest = ttsClientCache.keys().next().value;
+        if (oldest) ttsClientCache.delete(oldest);
+      }
+      ttsClientCache.set(key, resolved);
+    }
+    return resolved;
+  })().finally(() => {
+    ttsInflightCache.delete(key);
+  });
+
+  ttsInflightCache.set(key, task);
+  return task;
+}
+
+export function prefetchZacastSpeech(text: string, voiceName: AIVoicePreset = 'Kore'): void {
+  if (!text.trim()) return;
+  void resolveNeuralTtsClip(text, voiceName).catch(() => {});
 }
 
 export async function playZacastSpeech(
@@ -522,40 +694,13 @@ export async function playZacastSpeech(
   stopZacastSpeech();
   if (!text.trim()) return;
 
-  if (!Capacitor.isNativePlatform()) {
-    const localAudio = await fetchTtsFromEndpoint('/api/ai/tts', text, voiceName);
-    if (localAudio) {
-      await playAudioBase64(localAudio.audioBase64, localAudio.mimeType);
+  const clip = await resolveNeuralTtsClip(text, voiceName);
+  if (clip) {
+    try {
+      await playAudioBase64(clip.audioBase64, clip.mimeType);
       return;
-    }
-  }
-
-  // Edge Function TTS works reliably across Android APK, GitHub Pages & web
-  try {
-    const { data, error } = await supabase.functions.invoke('zacast-ai', {
-      body: {
-        mode: 'tts',
-        message: text,
-        voiceName,
-      },
-    });
-    const edgeAudio = data as { ok?: boolean; audioBase64?: string; mimeType?: string } | null;
-    if (!error && edgeAudio?.ok && edgeAudio.audioBase64) {
-      await playAudioBase64(edgeAudio.audioBase64, edgeAudio.mimeType || 'audio/wav');
-      return;
-    }
-  } catch {
-    // Fall through to hosted endpoint or browser speech synthesis
-  }
-
-  if (HOSTED_AI_ENDPOINT) {
-    const ttsUrl = HOSTED_AI_ENDPOINT.replace(/\/api\/ai\/chat\/?$/, '/api/ai/tts');
-    if (ttsUrl.includes('/api/ai/tts')) {
-      const hostedAudio = await fetchTtsFromEndpoint(ttsUrl, text, voiceName);
-      if (hostedAudio) {
-        await playAudioBase64(hostedAudio.audioBase64, hostedAudio.mimeType);
-        return;
-      }
+    } catch {
+      // Only fall back to system speech if browser blocked both Audio & AudioContext
     }
   }
 
