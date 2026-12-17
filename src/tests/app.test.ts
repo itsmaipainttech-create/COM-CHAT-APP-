@@ -143,6 +143,8 @@ import {
   formatDisplayAdmission,
 } from '../data/nd2StudentsRoster';
 import { AuthScreen } from '../components/AuthScreen';
+import { ProfileSettingsPanel } from '../components/ProfileSettingsPanel';
+import { SplashScreen } from '../components/SplashScreen';
 import {
   extractSupabaseErrorMessage,
   isNetworkConnectivityError,
@@ -2859,6 +2861,60 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       } finally {
         fetchSpy.mockRestore();
       }
+    });
+
+    it('displays NACOSS ZACAST CHAPTER 2026 copyright, publisher attribution, Software Director, and NACOSS crest', () => {
+      const { container: splashContainer, unmount: unmountSplash } = render(
+        React.createElement(SplashScreen, { onComplete: vi.fn() })
+      );
+      expect(screen.getByText(/Published by NACOSS ZACAST CHAPTER 2026/i)).toBeInTheDocument();
+      expect(screen.getByText(/Software Director/i)).toBeInTheDocument();
+      expect(splashContainer.querySelector('img[src*="nacoss-logo.jpg"]')).toBeTruthy();
+      unmountSplash();
+
+      const { container: authContainer, unmount: unmountAuth } = render(
+        React.createElement(AuthScreen, { onSignedIn: vi.fn() })
+      );
+      expect(authContainer.querySelectorAll('img[src*="nacoss-logo.jpg"]').length).toBeGreaterThanOrEqual(1);
+      expect(screen.getAllByText(/Published by NACOSS ZACAST CHAPTER 2026/i).length).toBeGreaterThanOrEqual(1);
+      expect(screen.getAllByText(/Copyright © 2026 NACOSS ZACAST CHAPTER/i).length).toBeGreaterThanOrEqual(1);
+      unmountAuth();
+
+      const { container: settingsContainer, unmount: unmountSettings } = render(
+        React.createElement(ProfileSettingsPanel, {
+          currentUser: {
+            id: 'u-nacoss-1',
+            full_name: 'Usman Abubakar Maifenti',
+            admission_number: '36201',
+            serial_number: 1,
+            phone_number: '09133584293',
+            department: 'Computer Science',
+            department_id: 'dept-cs',
+            programme_level: 'ND 2',
+            avatar_url: null,
+            about: 'CS ND 2',
+            is_online: true,
+            last_seen_at: null,
+            account_status: 'active',
+            is_verified: true,
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+          globalRole: 'user',
+          preferences: null,
+          theme: 'light',
+          onToggleTheme: vi.fn(),
+          onProfileUpdated: vi.fn(),
+          onLockNow: vi.fn(),
+          onAppLockChanged: vi.fn(),
+          onSignOut: vi.fn(),
+        })
+      );
+      expect(settingsContainer.querySelector('img[src*="nacoss-logo.jpg"]')).toBeTruthy();
+      expect(screen.getByText(/Published by NACOSS ZACAST CHAPTER 2026/i)).toBeInTheDocument();
+      expect(screen.getByText(/Software Director · NACOSS ZACAST Chapter/i)).toBeInTheDocument();
+      expect(screen.getByText(/Copyright © 2026 NACOSS ZACAST CHAPTER\. All rights reserved\./i)).toBeInTheDocument();
+      unmountSettings();
     });
   });
 });

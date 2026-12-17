@@ -210,6 +210,21 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onComplete, logoUrl 
           <p className="text-base font-bold tracking-tight text-[#007A33]">
             Initializing...
           </p>
+          <div className="mt-2 inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-50/90 border border-emerald-200/70">
+            <img
+              src={`${import.meta.env.BASE_URL}nacoss-logo.jpg`}
+              alt="NACOSS ZACAST CHAPTER"
+              className="w-6 h-6 rounded-full object-cover border border-[#EAB308]"
+            />
+            <div className="text-left leading-tight">
+              <p className="text-[10px] font-extrabold text-[#007A33] tracking-wide uppercase">
+                Published by NACOSS ZACAST CHAPTER 2026
+              </p>
+              <p className="text-[10px] font-semibold text-slate-600">
+                Software Director · © 2026 All Rights Reserved
+              </p>
+            </div>
+          </div>
         </motion.div>
       </div>
 

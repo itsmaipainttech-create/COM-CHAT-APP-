@@ -854,8 +854,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           </div>
         </div>
 
-        <div className="z-10 flex items-center justify-between text-xs text-emerald-100/80">
-          <span>Zamfara College of Arts, Science and Technology (ZACAST)</span>
+        <div className="z-10 flex items-center justify-between gap-3 text-xs text-emerald-100/90">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img
+              src={`${import.meta.env.BASE_URL}nacoss-logo.jpg`}
+              alt="NACOSS ZACAST CHAPTER"
+              className="w-8 h-8 rounded-full object-cover border border-[#FACC15]/80 shrink-0"
+            />
+            <div className="min-w-0">
+              <p className="font-semibold text-white truncate">Published by NACOSS ZACAST CHAPTER 2026</p>
+              <p className="text-[11px] text-emerald-100/80 truncate">Software Director · ZACAST Gusau</p>
+            </div>
+          </div>
           <PWAInstallButton compact />
         </div>
 
@@ -1801,9 +1811,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           )}
         </motion.div>
 
-        <p className="text-center text-[11px] text-slate-500 dark:text-slate-400">
-          © 2026 ZACAST STUDENT CONNECT · {selectedDept.name} ({programmeLevel})
-        </p>
+        <div className="pt-2 pb-1 flex flex-col items-center justify-center gap-1.5 text-center">
+          <div className="inline-flex items-center gap-2">
+            <img
+              src={`${import.meta.env.BASE_URL}nacoss-logo.jpg`}
+              alt="NACOSS Logo"
+              className="w-6 h-6 rounded-full object-cover border border-[#EAB308]"
+            />
+            <span className="text-[11px] font-bold text-[#007A33] dark:text-emerald-400">
+              Published by NACOSS ZACAST CHAPTER 2026 · Software Director
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Copyright © 2026 NACOSS ZACAST CHAPTER · {selectedDept.name} ({programmeLevel})
+          </p>
+        </div>
       </div>
     </div>
   );

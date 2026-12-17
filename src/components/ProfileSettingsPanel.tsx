@@ -861,16 +861,30 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
           </div>
         )}
 
-        {/* About & Developer Contact (Exact specifications) */}
+        {/* About, NACOSS Chapter Publisher & Developer Contact */}
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 text-center space-y-4">
-          <div className="w-20 h-20 mx-auto">
-            <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST STUDENT CONNECT Logo" className="w-full h-full object-contain" />
+          <div className="flex items-center justify-center gap-4">
+            <div className="w-18 h-18 sm:w-20 sm:h-20">
+              <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST STUDENT CONNECT Logo" className="w-full h-full object-contain" />
+            </div>
+            <div className="w-18 h-18 sm:w-20 sm:h-20 rounded-full overflow-hidden border-2 border-[#EAB308] bg-[#042F1E] shadow-sm shrink-0">
+              <img src={`${import.meta.env.BASE_URL}nacoss-logo.jpg`} alt="NACOSS ZACAST CHAPTER Logo" className="w-full h-full object-cover" />
+            </div>
           </div>
           <div>
             <h3 className="font-display text-lg font-extrabold text-[#007A33] dark:text-white">ZACAST STUDENT CONNECT</h3>
             <p className="text-xs text-[#087A45] font-semibold">Chat · Share · Connect · v1.0.0</p>
             <p className="mt-2 text-xs text-slate-600 dark:text-slate-400 max-w-md mx-auto">
               A professional communication platform for {currentUser.department || 'Computer Science'} ({currentUser.programme_level || 'ND 2'}), Zamfara College of Arts, Science and Technology (ZACAST).
+            </p>
+          </div>
+
+          <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900/60 px-4 py-3 text-center space-y-1 max-w-md mx-auto">
+            <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#007A33] dark:text-emerald-300">
+              Published by NACOSS ZACAST CHAPTER 2026
+            </p>
+            <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+              Software Director · NACOSS ZACAST Chapter
             </p>
           </div>
 
@@ -911,7 +925,14 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
             </button>
           </div>
 
-          <p className="text-[11px] text-slate-400">© 2026 ZACAST STUDENT CONNECT. All rights reserved.</p>
+          <div className="pt-1 space-y-0.5">
+            <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              Copyright © 2026 NACOSS ZACAST CHAPTER. All rights reserved.
+            </p>
+            <p className="text-[10px] text-slate-400 dark:text-slate-500">
+              ZACAST STUDENT CONNECT · Office of the Software Director
+            </p>
+          </div>
         </div>
       </div>
 
