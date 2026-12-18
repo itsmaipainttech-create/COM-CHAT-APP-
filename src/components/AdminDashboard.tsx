@@ -48,7 +48,9 @@ import {
   superAdminDeleteUser,
 } from '../lib/supabase';
 import { compressImageForFastUpload } from '../lib/mediaSpeed';
+import { convertUploadedLogoToTransparentPng } from '../lib/logoTransparency';
 import { loadCachedChatMessages, saveCachedChatMessages } from '../lib/offlineChatCache';
+import { TransparentLogo } from './TransparentLogo';
 import { askZacastAI } from '../lib/aiAssistant';
 import { AI_VOICE_PRESETS, playZacastSpeech, type AIVoicePreset } from '../lib/aiVoiceClient';
 import {
@@ -528,13 +530,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     onRefreshProfiles();
   };
 
-  // Department Logo upload & CRUD
+  // Department Logo upload & CRUD (automatically removes solid box background -> transparent PNG)
   const uploadDeptLogoFile = async (file: File, target: 'create' | 'edit') => {
     setUploadingDeptLogo(true);
     setErrorMsg(null);
     try {
-      const prepared = await compressImageForFastUpload(file);
-      const ext = prepared.name.split('.').pop()?.toLowerCase() || 'png';
+      const transparentFile = await convertUploadedLogoToTransparentPng(file);
+      const prepared =
+        transparentFile.type === 'image/png'
+          ? transparentFile
+          : await compressImageForFastUpload(transparentFile);
+      const ext = prepared.type === 'image/png' ? 'png' : prepared.name.split('.').pop()?.toLowerCase() || 'png';
       const path = `logos/${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
       const { error: upErr } = await supabase.storage
         .from('department-logos')
@@ -546,7 +552,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       } else {
         setEditDeptLogoUrl(pub.publicUrl);
       }
-      setFeedback('Department logo uploaded! Save department to apply it across the app.');
+      setFeedback('Transparent department logo uploaded! Save department to apply it across the app.');
     } catch (err) {
       setErrorMsg(
         extractSupabaseErrorMessage(err, 'Could not upload department logo. Run SQL migration 005 first.')
@@ -1296,15 +1302,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-emerald-200/80 dark:border-[#222D34] p-3.5 sm:p-4 space-y-3 shadow-2xs">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-9 h-9 rounded-xl bg-[#E7F8ED] dark:bg-[#133827] flex items-center justify-center shrink-0 overflow-hidden p-1">
-                <img
+              <div className="w-9 h-9 flex items-center justify-center shrink-0 overflow-hidden">
+                <TransparentLogo
                   src={resolveBrandLogoUrl(activeWorkspaceDept?.logo_url)}
                   alt={activeWorkspaceDept?.name || 'All Departments'}
-                  onError={(e) => {
-                    if (e.currentTarget.dataset.fallbackApplied === '1') return;
-                    e.currentTarget.dataset.fallbackApplied = '1';
-                    e.currentTarget.src = getDefaultZacastLogoUrl();
-                  }}
                   className="w-full h-full object-contain"
                 />
               </div>
@@ -1399,15 +1400,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         : 'bg-[#F4F6F8] dark:bg-[#202C33] text-slate-700 dark:text-slate-200 hover:bg-emerald-50 dark:hover:bg-[#2A3942]'
                     }`}
                   >
-                    <img
+                    <TransparentLogo
                       src={resolveBrandLogoUrl(dept.logo_url)}
                       alt=""
-                      onError={(e) => {
-                        if (e.currentTarget.dataset.fallbackApplied === '1') return;
-                        e.currentTarget.dataset.fallbackApplied = '1';
-                        e.currentTarget.src = getDefaultZacastLogoUrl();
-                      }}
-                      className="w-4 h-4 rounded object-contain bg-white p-0.5 shrink-0"
+                      className="w-4 h-4 object-contain shrink-0"
                     />
                     <span>{dept.name}</span>
                   </button>
@@ -1682,15 +1678,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               <div className="flex items-center gap-3">
-                <div className="w-16 h-16 rounded-2xl bg-[#E7F8ED] dark:bg-[#202C33] border border-emerald-200 flex items-center justify-center p-1.5 overflow-hidden shrink-0">
-                  <img
+                <div className="w-16 h-16 flex items-center justify-center overflow-hidden shrink-0">
+                  <TransparentLogo
                     src={resolveBrandLogoUrl(deptLogoUrl)}
                     alt="Department Logo Preview"
-                    onError={(e) => {
-                      if (e.currentTarget.dataset.fallbackApplied === '1') return;
-                      e.currentTarget.dataset.fallbackApplied = '1';
-                      e.currentTarget.src = getDefaultZacastLogoUrl();
-                    }}
                     className="w-full h-full object-contain"
                   />
                 </div>
@@ -1803,15 +1794,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-11 h-11 rounded-xl bg-white p-1 border border-slate-200 shrink-0 flex items-center justify-center overflow-hidden">
-                            <img
+                          <div className="w-11 h-11 shrink-0 flex items-center justify-center overflow-hidden">
+                            <TransparentLogo
                               src={resolveBrandLogoUrl(dept.logo_url)}
                               alt={dept.name}
-                              onError={(e) => {
-                                if (e.currentTarget.dataset.fallbackApplied === '1') return;
-                                e.currentTarget.dataset.fallbackApplied = '1';
-                                e.currentTarget.src = getDefaultZacastLogoUrl();
-                              }}
                               className="w-full h-full object-contain"
                             />
                           </div>
@@ -2476,15 +2462,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             <div className="flex items-center gap-3">
-              <div className="w-14 h-14 rounded-2xl bg-[#E7F8ED] border border-emerald-200 p-1.5 overflow-hidden shrink-0 flex items-center justify-center">
-                <img
+              <div className="w-14 h-14 overflow-hidden shrink-0 flex items-center justify-center">
+                <TransparentLogo
                   src={resolveBrandLogoUrl(editDeptLogoUrl)}
                   alt="Department Logo"
-                  onError={(e) => {
-                    if (e.currentTarget.dataset.fallbackApplied === '1') return;
-                    e.currentTarget.dataset.fallbackApplied = '1';
-                    e.currentTarget.src = getDefaultZacastLogoUrl();
-                  }}
                   className="w-full h-full object-contain"
                 />
               </div>

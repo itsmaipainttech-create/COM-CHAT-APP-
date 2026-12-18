@@ -27,6 +27,7 @@ import {
   formatFileSize,
   getLatestAppRelease,
   getRoleDisplayLabel,
+  resolveBrandLogoUrl,
   supabase,
   updateMyAdmissionNumber,
 } from '../lib/supabase';
@@ -58,12 +59,15 @@ import {
 import type { AppReleaseRecord, AppRole, Profile, UserPreferences } from '../types/database';
 import { Avatar } from './Avatar';
 import { PWAInstallButton } from './PWAInstallButton';
+import { TransparentLogo } from './TransparentLogo';
 
 interface ProfileSettingsPanelProps {
   currentUser: Profile;
   globalRole: AppRole;
   preferences: UserPreferences | null;
   theme: 'light' | 'dark';
+  brandLogo?: string;
+  brandTitle?: string;
   onToggleTheme: (next: 'light' | 'dark') => void;
   onProfileUpdated: () => void;
   onLockNow: () => void;
@@ -78,6 +82,8 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
   globalRole,
   preferences,
   theme,
+  brandLogo,
+  brandTitle = 'ZACAST STUDENT CONNECT',
   onToggleTheme,
   onProfileUpdated,
   onLockNow,
@@ -865,14 +871,22 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 text-center space-y-4">
           <div className="flex items-center justify-center gap-4">
             <div className="w-18 h-18 sm:w-20 sm:h-20">
-              <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST STUDENT CONNECT Logo" className="w-full h-full object-contain" />
+              <TransparentLogo
+                src={resolveBrandLogoUrl(brandLogo)}
+                alt={`${brandTitle} Logo`}
+                className="w-full h-full object-contain"
+              />
             </div>
-            <div className="w-18 h-18 sm:w-20 sm:h-20 rounded-full overflow-hidden border-2 border-[#EAB308] bg-[#042F1E] shadow-sm shrink-0">
-              <img src={`${import.meta.env.BASE_URL}nacoss-logo.jpg`} alt="NACOSS ZACAST CHAPTER Logo" className="w-full h-full object-cover" />
+            <div className="w-18 h-18 sm:w-20 sm:h-20 rounded-full overflow-hidden border-2 border-[#EAB308] shadow-sm shrink-0">
+              <TransparentLogo
+                src={`${import.meta.env.BASE_URL}nacoss-logo.jpg`}
+                alt="NACOSS ZACAST CHAPTER Logo"
+                className="w-full h-full object-cover"
+              />
             </div>
           </div>
           <div>
-            <h3 className="font-display text-lg font-extrabold text-[#007A33] dark:text-white">ZACAST STUDENT CONNECT</h3>
+            <h3 className="font-display text-lg font-extrabold text-[#007A33] dark:text-white">{brandTitle}</h3>
             <p className="text-xs text-[#087A45] font-semibold">Chat · Share · Connect · v1.0.0</p>
             <p className="mt-2 text-xs text-slate-600 dark:text-slate-400 max-w-md mx-auto">
               A professional communication platform for {currentUser.department || 'Computer Science'} ({currentUser.programme_level || 'ND 2'}), Zamfara College of Arts, Science and Technology (ZACAST).

@@ -2,7 +2,61 @@ import type { ConversationSummary, MessageRecord } from '../types/database';
 
 const MSG_CACHE_PREFIX = 'zacast-chat-msgs-v1:';
 const CONV_CACHE_PREFIX = 'zacast-chat-convs-v1:';
+const CLEARED_AT_PREFIX = 'zacast-chat-cleared-v1:';
 const MAX_CACHED_MESSAGES_PER_CHAT = 400;
+
+export function saveLocalClearedAt(
+  conversationId: string,
+  userId: string,
+  clearedAtIso: string
+): void {
+  if (!conversationId || !userId || !clearedAtIso || typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(`${CLEARED_AT_PREFIX}${userId}:${conversationId}`, clearedAtIso);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadLocalClearedAt(conversationId: string, userId: string): string | null {
+  if (!conversationId || !userId || typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(`${CLEARED_AT_PREFIX}${userId}:${conversationId}`);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getEffectiveClearedAt(
+  serverClearedAt: string | null | undefined,
+  conversationId: string,
+  userId: string
+): string | null {
+  const localClearedAt = loadLocalClearedAt(conversationId, userId);
+  if (serverClearedAt && localClearedAt) {
+    return new Date(serverClearedAt).getTime() >= new Date(localClearedAt).getTime()
+      ? serverClearedAt
+      : localClearedAt;
+  }
+  return serverClearedAt || localClearedAt || null;
+}
+
+export function clearCachedChatMessages(
+  conversationId: string,
+  userId?: string,
+  clearedAtIso?: string
+): void {
+  if (!conversationId || typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(`${MSG_CACHE_PREFIX}${conversationId}`);
+    if (userId && clearedAtIso) {
+      saveLocalClearedAt(conversationId, userId, clearedAtIso);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export function saveCachedChatMessages(conversationId: string, messages: MessageRecord[]): void {
   if (!conversationId || typeof window === 'undefined') return;

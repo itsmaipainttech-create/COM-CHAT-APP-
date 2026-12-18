@@ -16,8 +16,8 @@ import {
 } from 'lucide-react';
 import {
   formatTimeShort,
-  getDefaultZacastLogoUrl,
   normalizeStrictProgrammeLevel,
+  resolveBrandLogoUrl,
   sendPendingStudentMessage,
   supabase,
 } from '../lib/supabase';
@@ -32,6 +32,7 @@ import {
 } from '../lib/plusFeatures';
 import type { ConversationSummary, Profile } from '../types/database';
 import { Avatar } from './Avatar';
+import { TransparentLogo } from './TransparentLogo';
 import type { StudentToolTab } from './StudentToolsModal';
 
 interface ChatsPanelProps {
@@ -43,6 +44,7 @@ interface ChatsPanelProps {
   isAIOpen?: boolean;
   activeStatusUserIds?: Set<string>;
   onlineUserIds?: Set<string>;
+  brandLogo?: string;
   onSelectConversation: (conv: ConversationSummary) => void;
   onViewProfile?: (profile: Profile) => void;
   onOpenAI?: () => void;
@@ -61,6 +63,7 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
   isAIOpen = false,
   activeStatusUserIds,
   onlineUserIds,
+  brandLogo,
   onSelectConversation,
   onViewProfile,
   onOpenAI,
@@ -348,14 +351,13 @@ export const ChatsPanel: React.FC<ChatsPanelProps> = ({
         )}
       </div>
 
-      {/* Chat List with subtle ZACAST logo watermark */}
+      {/* Chat List with subtle department logo watermark */}
       <div className="relative flex-1 min-h-0 overflow-hidden">
         <div className="pointer-events-none select-none absolute inset-0 flex items-center justify-center z-0">
-          <img
-            src={getDefaultZacastLogoUrl()}
+          <TransparentLogo
+            src={resolveBrandLogoUrl(brandLogo)}
             alt=""
-            aria-hidden="true"
-            className="w-56 h-56 object-contain opacity-[0.055] dark:opacity-[0.045]"
+            className="w-56 h-56 object-contain opacity-[0.065] dark:opacity-[0.055]"
           />
         </div>
         <div className="relative z-10 h-full overflow-y-auto scroll-smooth-touch pb-20 divide-y divide-slate-100 dark:divide-slate-800">

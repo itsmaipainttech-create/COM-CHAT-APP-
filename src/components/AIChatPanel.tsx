@@ -1,21 +1,27 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ArrowLeft,
-  AudioLines,
   Check,
+  CheckCircle2,
   ChevronDown,
   Copy,
   FileText,
   Image as ImageIcon,
   Languages,
+  MessageSquare,
   Paperclip,
   RefreshCw,
   Send,
   Sparkles,
   Square,
   Trash2,
+  UserCheck,
   Volume2,
   X,
+  ArrowLeft,
+  AudioLines,
+  CalendarPlus,
+  Moon,
+  AlertTriangle,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import {
@@ -35,6 +41,12 @@ import {
   saveRememberedUserName,
 } from '../lib/aiAppContext';
 import {
+  executeZacastAIAction,
+  sendDirectMessageViaAI,
+  stripAndParseAIAction,
+  type AIActionExecutionResult,
+} from '../lib/aiActions';
+import {
   AI_VOICE_PRESETS,
   getVoiceGender,
   loadSavedAIVoice,
@@ -46,8 +58,11 @@ import {
 } from '../lib/aiVoiceClient';
 import { AIVoiceOverlay } from './AIVoiceOverlay';
 import { HumanAssistantAvatar } from './HumanAssistantAvatar';
+import { TransparentLogo } from './TransparentLogo';
+import { Avatar } from './Avatar';
 import { FormattedMessageText } from '../lib/textFormatter';
-import { formatTimeShort, getDefaultZacastLogoUrl, resolveBrandLogoUrl } from '../lib/supabase';
+import { formatTimeShort, resolveBrandLogoUrl } from '../lib/supabase';
+import { resolveDisplayUsername } from '../lib/usernameHelper';
 import type {
   AppRole,
   ConversationSummary,
@@ -69,6 +84,24 @@ interface AIChatPanelProps {
   brandTitle?: string;
   brandLogo?: string;
   departmentName?: string;
+  onOpenConversationById?: (conversationId: string) => void;
+  onNavigateTab?: (
+    tab:
+      | 'chats'
+      | 'groups'
+      | 'status'
+      | 'calls'
+      | 'documents'
+      | 'directory'
+      | 'lecturer'
+      | 'notifications'
+      | 'profile'
+      | 'admin'
+  ) => void;
+  onOpenTools?: (toolsTab?: 'timetable' | 'deadlines' | 'cgpa' | 'saved') => void;
+  onSetTheme?: (next: 'dark' | 'light') => void;
+  onRefreshConversations?: () => void;
+  onProfileUpdated?: () => void;
 }
 
 const QUICK_MODES: Array<{
@@ -103,6 +136,12 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
   brandTitle = 'ZACAST STUDENT CONNECT',
   brandLogo,
   departmentName = 'Computer Science',
+  onOpenConversationById,
+  onNavigateTab,
+  onOpenTools,
+  onSetTheme,
+  onRefreshConversations,
+  onProfileUpdated,
 }) => {
   const resolvedBrandLogo = resolveBrandLogoUrl(brandLogo);
   const programmeLevel = currentUser.programme_level || 'ND 2';
@@ -112,6 +151,12 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
     mode: AIMode;
     lang: AITargetLanguage;
   }> = [
+    {
+      label: 'Message a Classmate',
+      prompt: 'Send a message to ',
+      mode: 'chat',
+      lang: 'Auto',
+    },
     {
       label: 'Translate to Hausa',
       prompt: `Welcome to ${departmentName} ${programmeLevel}. Our class starts at 9:00 AM.`,
@@ -125,14 +170,8 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
       lang: 'Auto',
     },
     {
-      label: 'Exam Quiz Prep',
-      prompt: `Quiz me with 5 likely ${programmeLevel} ${departmentName} exam questions and show answers at the end.`,
-      mode: 'quiz',
-      lang: 'Auto',
-    },
-    {
-      label: 'Timetable & Updates',
-      prompt: 'Check my timetable, pending deadlines, unread chats, and latest notices in ZACAST.',
+      label: 'Add Class / Deadline',
+      prompt: 'Add CSC 201 Monday 08:00 AM at Room 2 to my timetable',
       mode: 'chat',
       lang: 'Auto',
     },
@@ -287,7 +326,7 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
 
     try {
       const appContext = await buildScopedReadOnlyContext(text, effectiveUserName);
-      const reply = await askZacastAI({
+      const rawReply = await askZacastAI({
         message: text,
         history: messages,
         mode: activeMode,
@@ -298,12 +337,35 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         appContext,
         attachment: attachmentToSend,
       });
+
+      const { cleanText, actions } = stripAndParseAIAction(rawReply);
+      const actionResults: AIActionExecutionResult[] = [];
+      for (const act of actions) {
+        const res = await executeZacastAIAction(act, {
+          currentUser,
+          globalRole,
+          allProfiles,
+          conversations,
+          onOpenConversationById,
+          onNavigateTab,
+          onOpenTools,
+          onSetTheme,
+          onRefreshConversations,
+          onProfileUpdated,
+        });
+        actionResults.push(res);
+      }
+
+      const displayText =
+        cleanText || actionResults.map((r) => r.summary).join('\n') || 'Done!';
+
       setMessages((prev) => [
         ...prev,
         {
           id: crypto.randomUUID(),
           role: 'assistant',
-          text: reply,
+          text: displayText,
+          actionResults: actionResults.length > 0 ? actionResults : undefined,
           createdAt: new Date().toISOString(),
         },
       ]);
@@ -322,6 +384,29 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
     } finally {
       setThinking(false);
     }
+  };
+
+  const handleResolveActionCandidate = async (
+    msgId: string,
+    actionIdx: number,
+    candidate: Profile,
+    pendingText: string
+  ) => {
+    const res = await sendDirectMessageViaAI({
+      currentUser,
+      targetUser: candidate,
+      messageText: pendingText,
+    });
+    if (res.status === 'done') {
+      onRefreshConversations?.();
+    }
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.id !== msgId || !m.actionResults) return m;
+        const nextResults = m.actionResults.map((r, idx) => (idx === actionIdx ? res : r));
+        return { ...m, actionResults: nextResults };
+      })
+    );
   };
 
   const handleCopy = async (id: string, text: string) => {
@@ -400,16 +485,11 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
               <ArrowLeft className="w-5 h-5" />
             </button>
           )}
-          <div className="relative w-9 h-9 rounded-full zacast-ai-ring p-[2.5px] shrink-0 shadow-xs">
-            <div className="w-full h-full rounded-full bg-white flex items-center justify-center overflow-hidden">
-              <img
+          <div className="relative w-9 h-9 rounded-full zacast-ai-ring p-[2px] shrink-0 shadow-xs">
+            <div className="w-full h-full rounded-full bg-white/15 backdrop-blur-xs flex items-center justify-center overflow-hidden">
+              <TransparentLogo
                 src={resolvedBrandLogo}
-                alt="ZACAST AI"
-                onError={(e) => {
-                  if (e.currentTarget.dataset.fallbackApplied === '1') return;
-                  e.currentTarget.dataset.fallbackApplied = '1';
-                  e.currentTarget.src = getDefaultZacastLogoUrl();
-                }}
+                alt={brandTitle}
                 className="w-full h-full object-contain"
               />
             </div>
@@ -609,14 +689,13 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         className="relative flex-1 min-h-0 overflow-hidden"
       >
         <div className="pointer-events-none select-none absolute inset-0 flex flex-col items-center justify-center z-0 gap-1.5">
-          <img
-            src={getDefaultZacastLogoUrl()}
+          <TransparentLogo
+            src={resolvedBrandLogo}
             alt=""
-            aria-hidden="true"
             className="w-64 h-64 object-contain opacity-[0.07] dark:opacity-[0.055]"
           />
           <span className="font-display text-[10px] font-extrabold tracking-[0.22em] uppercase text-[#007A33]/20 dark:text-white/15">
-            ZACAST STUDENT CONNECT
+            {brandTitle}
           </span>
         </div>
 
@@ -703,6 +782,90 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
                   <div className="text-[13.5px] leading-relaxed whitespace-pre-wrap break-words">
                     <FormattedMessageText text={msg.text} />
                   </div>
+
+                  {!isMine && msg.actionResults && msg.actionResults.length > 0 && (
+                    <div className="mt-2.5 space-y-2">
+                      {msg.actionResults.map((res, aIdx) => (
+                        <div
+                          key={`${msg.id}-act-${aIdx}`}
+                          className={`rounded-xl border px-3 py-2 text-xs space-y-2 ${
+                            res.status === 'done'
+                              ? 'bg-emerald-50/90 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800/70 text-[#006B2E] dark:text-emerald-200'
+                              : res.status === 'choose_recipient'
+                                ? 'bg-amber-50/90 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800/70 text-amber-900 dark:text-amber-200'
+                                : 'bg-red-50/90 dark:bg-red-950/40 border-red-200 dark:border-red-900 text-red-700 dark:text-red-300'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="inline-flex items-start gap-1.5 font-semibold leading-snug">
+                              {res.status === 'done' ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-[#087A45] dark:text-emerald-400 shrink-0 mt-0.5" />
+                              ) : res.status === 'choose_recipient' ? (
+                                <UserCheck className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                              ) : (
+                                <AlertTriangle className="w-3.5 h-3.5 text-red-500 shrink-0 mt-0.5" />
+                              )}
+                              <span>{res.summary}</span>
+                            </span>
+
+                            {res.status === 'done' && res.conversationId && onOpenConversationById && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenConversationById(res.conversationId!)}
+                                className="px-2 py-0.5 rounded-lg bg-[#087A45] text-white text-[10px] font-bold shrink-0 cursor-pointer hover:bg-[#066337]"
+                              >
+                                Open Chat
+                              </button>
+                            )}
+                            {res.status === 'done' && res.toolsTab && onOpenTools && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenTools(res.toolsTab)}
+                                className="px-2 py-0.5 rounded-lg bg-[#087A45] text-white text-[10px] font-bold shrink-0 cursor-pointer hover:bg-[#066337]"
+                              >
+                                Open Hub
+                              </button>
+                            )}
+                          </div>
+
+                          {res.status === 'choose_recipient' && res.candidates && res.candidates.length > 0 && (
+                            <div className="space-y-1.5 pt-1 border-t border-amber-200/70 dark:border-amber-800/60">
+                              {res.candidates.map((cand) => (
+                                <button
+                                  key={cand.id}
+                                  type="button"
+                                  onClick={() =>
+                                    void handleResolveActionCandidate(
+                                      msg.id,
+                                      aIdx,
+                                      cand,
+                                      res.pendingMessageText || ''
+                                    )
+                                  }
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#111B21] hover:bg-emerald-50 dark:hover:bg-[#1B2A33] border border-slate-200 dark:border-[#2A3942] flex items-center justify-between gap-2 text-left cursor-pointer"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <Avatar src={cand.avatar_url} name={cand.full_name} size="sm" />
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-bold text-[#0A2E1A] dark:text-[#E9EDEF] truncate">
+                                        {cand.full_name}
+                                      </p>
+                                      <p className="text-[10px] text-slate-500 dark:text-[#8696A0] truncate font-mono">
+                                        {resolveDisplayUsername(cand) || cand.admission_number} · {cand.programme_level || 'ND 2'}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <span className="px-2 py-1 rounded-md bg-[#087A45] text-white text-[10px] font-bold shrink-0">
+                                    Send Now
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
                   <div className="flex items-center justify-between gap-3 mt-1.5">
                     {!isMine && !msg.error ? (
@@ -809,13 +972,51 @@ export const AIChatPanel: React.FC<AIChatPanelProps> = ({
         </div>
       )}
 
+      {/* Easy 1-tap AI Quick Command Chips */}
+      <div className="px-2.5 pt-1.5 pb-1 bg-[#F0F2F5] dark:bg-[#111B21] border-t border-slate-200/70 dark:border-[#222D34] flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            setDraft('Send a message to ');
+            textareaRef.current?.focus();
+          }}
+          className="px-2.5 py-1 rounded-lg bg-white dark:bg-[#202C33] border border-slate-200 dark:border-[#2A3942] text-[11px] font-semibold text-[#007A33] dark:text-emerald-300 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer hover:border-[#087A45]"
+        >
+          <MessageSquare className="w-3 h-3" /> Message Student
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setDraft('Add class ');
+            textareaRef.current?.focus();
+          }}
+          className="px-2.5 py-1 rounded-lg bg-white dark:bg-[#202C33] border border-slate-200 dark:border-[#2A3942] text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer hover:border-[#087A45]"
+        >
+          <CalendarPlus className="w-3 h-3 text-[#087A45]" /> Add Timetable
+        </button>
+        <button
+          type="button"
+          onClick={() => onOpenTools?.('cgpa')}
+          className="px-2.5 py-1 rounded-lg bg-white dark:bg-[#202C33] border border-slate-200 dark:border-[#2A3942] text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer hover:border-[#087A45]"
+        >
+          <Sparkles className="w-3 h-3 text-[#087A45]" /> CGPA Hub
+        </button>
+        <button
+          type="button"
+          onClick={() => void sendMessage('Switch app theme to dark mode', 'chat', 'Auto')}
+          className="px-2.5 py-1 rounded-lg bg-white dark:bg-[#202C33] border border-slate-200 dark:border-[#2A3942] text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer hover:border-[#087A45]"
+        >
+          <Moon className="w-3 h-3 text-slate-500" /> Dark Mode
+        </button>
+      </div>
+
       {/* Composer */}
       <form
         onSubmit={(e) => {
           e.preventDefault();
           void sendMessage();
         }}
-        className="w-full max-w-full bg-[#F0F2F5] dark:bg-[#111B21] px-2 sm:px-3 py-2 flex items-end gap-1.5 sm:gap-2 shrink-0"
+        className="w-full max-w-full bg-[#F0F2F5] dark:bg-[#111B21] px-2 sm:px-3 pb-2 pt-1 flex items-end gap-1.5 sm:gap-2 shrink-0"
       >
         <input
           ref={fileInputRef}

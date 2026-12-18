@@ -43,6 +43,7 @@ import { getAppLockConfig, isAppLockEnabled } from './lib/appLock';
 import { initFontPreferences } from './lib/fontPreferences';
 import { playMessageNotificationSound, unlockCallAudio } from './lib/callSounds';
 import {
+  getEffectiveClearedAt,
   loadCachedChatMessages,
   mergeCachedAndRemoteMessages,
   saveCachedChatMessages,
@@ -83,6 +84,7 @@ import { Avatar } from './components/Avatar';
 import { AutoPWAInstallPrompt, PWAInstallButton } from './components/PWAInstallButton';
 import { StudentToolsModal, type StudentToolTab } from './components/StudentToolsModal';
 import { StudentIdCardModal } from './components/StudentIdCardModal';
+import { TransparentLogo } from './components/TransparentLogo';
 
 const CACHED_CONVERSATIONS_KEY = 'zacast_cached_conversations_v1';
 const CACHED_PROFILE_KEY = 'zacast_cached_profile_v1';
@@ -535,9 +537,13 @@ export default function App() {
           const membersForConv = (allMembers || []).filter((m) => m.conversation_id === c.id);
           const otherMember = membersForConv.find((m) => m.user_id !== uid);
           const otherProfile = (otherMember?.profile as unknown as Profile) || null;
-          const convMsgs = (lastMsgs || []).filter(
+          const convMsgsAll = (lastMsgs || []).filter(
             (m) => m.conversation_id === c.id && (!m.expires_at || m.expires_at > nowIso)
           );
+          const effectiveClearedAt = getEffectiveClearedAt(myMem?.cleared_at, c.id, uid);
+          const convMsgs = effectiveClearedAt
+            ? convMsgsAll.filter((m) => m.created_at > effectiveClearedAt)
+            : convMsgsAll;
           const latestMsg = convMsgs[0] || null;
           const isCurrentlyOpen = selectedConvIdRef.current === c.id;
           const unreadCount = isCurrentlyOpen
@@ -545,7 +551,6 @@ export default function App() {
             : convMsgs.filter(
                 (m) =>
                   m.sender_id !== uid &&
-                  (!myMem?.cleared_at || m.created_at > myMem.cleared_at) &&
                   !(m.receipts || []).some(
                     (r: { user_id: string; read_at: string | null }) => r.user_id === uid && r.read_at
                   )
@@ -568,15 +573,24 @@ export default function App() {
                 }
               : null,
             last_message: latestMsg,
+            last_message_at: latestMsg ? latestMsg.created_at : c.created_at,
             member_state: myMem
               ? {
                   is_pinned: myMem.is_pinned,
                   is_archived: myMem.is_archived,
                   muted_until: myMem.muted_until,
-                  cleared_at: myMem.cleared_at,
+                  cleared_at: effectiveClearedAt,
                   member_role: myMem.member_role as 'member' | 'moderator' | 'owner',
                 }
-              : undefined,
+              : effectiveClearedAt
+                ? {
+                    is_pinned: false,
+                    is_archived: false,
+                    muted_until: null,
+                    cleared_at: effectiveClearedAt,
+                    member_role: 'member',
+                  }
+                : undefined,
             unread_count: unreadCount,
           };
         })
@@ -1070,7 +1084,11 @@ export default function App() {
             animate={{ opacity: 1, scale: 1, y: 0 }}
             className="max-w-md w-full rounded-2xl bg-white dark:bg-[#202C33] border border-slate-200 dark:border-[#222D34] p-8 text-center space-y-4"
           >
-            <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-16 h-16 mx-auto object-contain" />
+            <TransparentLogo
+              src={activeBrandLogo}
+              alt={`${activeBrandTitle} Logo`}
+              className="w-16 h-16 mx-auto object-contain"
+            />
             <h1 className="text-xl font-bold text-[#0B2348] dark:text-[#E9EDEF]">
               {profile.account_status === 'pending' ? 'Account Pending Approval' : 'Account Suspended'}
             </h1>
@@ -1129,6 +1147,8 @@ export default function App() {
             key="app-lock"
             profile={profile}
             roleLabel={getRoleDisplayLabel(globalRole, null, profile.is_lecturer)}
+            brandLogo={activeBrandLogo}
+            brandTitle={activeBrandTitle}
             onUnlocked={() => setIsAppLocked(false)}
             onSignOut={() => void handleSignOut()}
           />
@@ -1155,32 +1175,27 @@ export default function App() {
             </div>
           )}
 
-          {/* Top App Bar (Clean non-clipping, non-overlapping header matching official ZACAST green branding) */}
+          {/* Top App Bar (Clean non-clipping, single-line header with transparent dynamic department logo) */}
           <header
             className={`${
               hideMobileChrome ? 'hidden lg:flex' : 'flex'
-            } pt-safe items-center justify-between gap-1.5 sm:gap-2 px-2.5 sm:px-4 min-h-14 py-1.5 w-full max-w-full bg-gradient-to-r from-[#007A33] to-[#00843D] dark:from-[#202C33] dark:to-[#202C33] text-white dark:text-[#E9EDEF] shrink-0 border-b border-white/15 dark:border-[#222D34]`}
+            } pt-safe items-center justify-between gap-2 px-3 sm:px-4 min-h-14 py-1.5 w-full max-w-full bg-gradient-to-r from-[#007A33] to-[#00843D] dark:from-[#202C33] dark:to-[#202C33] text-white dark:text-[#E9EDEF] shrink-0 border-b border-white/15 dark:border-[#222D34]`}
           >
             <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
-              <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-white p-0.5 flex items-center justify-center shrink-0 shadow-2xs overflow-hidden">
-                <img
+              <div className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center shrink-0 overflow-hidden">
+                <TransparentLogo
                   src={activeBrandLogo}
                   alt="Department Logo"
-                  onError={(e) => {
-                    if (e.currentTarget.dataset.fallbackApplied === '1') return;
-                    e.currentTarget.dataset.fallbackApplied = '1';
-                    e.currentTarget.src = getDefaultZacastLogoUrl();
-                  }}
-                  className="w-full h-full object-contain"
+                  className="w-full h-full object-contain drop-shadow-xs"
                 />
               </div>
               <div className="min-w-0 flex-1 overflow-hidden">
-                <h1 className="font-display text-[12px] sm:text-[15px] md:text-base font-extrabold tracking-tight leading-[1.12] text-white break-words">
+                <h1 className="font-display text-[13px] sm:text-[15px] md:text-base font-extrabold tracking-tight leading-tight text-white truncate whitespace-nowrap">
                   {activeBrandTitle}
                 </h1>
                 {profile && (
                   <span className="text-[10px] font-medium text-emerald-100/95 leading-tight block truncate mt-0.5">
-                    {activeDepartment.name} · {profile.programme_level || 'ND 2'}
+                    {activeDepartment.code || activeDepartment.name} · {profile.programme_level || 'ND 2'}
                   </span>
                 )}
               </div>
@@ -1188,7 +1203,7 @@ export default function App() {
 
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
               <div className="hidden md:block">
-                <PWAInstallButton compact />
+                <PWAInstallButton compact brandLogo={activeBrandLogo} />
               </div>
 
               <button
@@ -1395,6 +1410,7 @@ export default function App() {
                             allProfiles={scopedProfiles}
                             activeStatusUserIds={activeStatusUserIds}
                             onlineUserIds={liveOnlineUserIds}
+                            brandLogo={activeBrandLogo}
                             loading={loadingChats}
                             isAIOpen={aiChatOpen && !selectedConversation}
                             onSelectConversation={(conv) => handleSelectConversation(conv.id)}
@@ -1425,6 +1441,8 @@ export default function App() {
                               onlineUserIds={liveOnlineUserIds}
                               conversations={conversations}
                               activeStatusUserIds={activeStatusUserIds}
+                              brandLogo={activeBrandLogo}
+                              brandTitle={activeBrandTitle}
                               onBack={() => setSelectedConvId(null)}
                               onStartCall={(peer, callType, convId) => void handleStartCall(peer, callType, convId)}
                               onOpenGroupInfo={(gid) => {
@@ -1453,10 +1471,27 @@ export default function App() {
                               brandTitle={activeBrandTitle}
                               brandLogo={activeBrandLogo}
                               departmentName={activeDepartment.name}
+                              onOpenConversationById={(convId) => {
+                                setAiChatOpen(false);
+                                setActiveTab('chats');
+                                handleSelectConversation(convId);
+                              }}
+                              onNavigateTab={(tab) => {
+                                setAiChatOpen(false);
+                                setSelectedConvId(null);
+                                setActiveTab(tab);
+                              }}
+                              onOpenTools={(toolsTab) => {
+                                setStudentToolsTab(toolsTab || 'timetable');
+                                setStudentToolsOpen(true);
+                              }}
+                              onSetTheme={(next) => setTheme(next)}
+                              onRefreshConversations={() => void loadConversations(profile.id)}
+                              onProfileUpdated={() => void loadUserContext(profile.id)}
                             />
                           ) : (
                             <div className="w-full h-full flex flex-col items-center justify-center bg-[#F4F8F5] dark:bg-[#0B141A] p-8 text-center">
-                              <img
+                              <TransparentLogo
                                 src={activeBrandLogo}
                                 alt={activeBrandTitle}
                                 className="w-28 h-28 object-contain opacity-30 mb-4"
@@ -1480,6 +1515,8 @@ export default function App() {
                         conversations={conversations}
                         activeStatusUserIds={activeStatusUserIds}
                         initialSelectedGroupId={selectedGroupId}
+                        brandLogo={activeBrandLogo}
+                        brandTitle={activeBrandTitle}
                         onViewProfile={(peer) => setProfileModalTarget(peer)}
                         onOpenGroupChat={(convId) => {
                           setSelectedGroupId(null);
@@ -1541,6 +1578,8 @@ export default function App() {
                         globalRole={globalRole}
                         preferences={preferences}
                         theme={theme}
+                        brandLogo={activeBrandLogo}
+                        brandTitle={activeBrandTitle}
                         onToggleTheme={setTheme}
                         onProfileUpdated={() => void loadUserContext(profile.id)}
                         onLockNow={() => setIsAppLocked(true)}
@@ -1694,6 +1733,8 @@ export default function App() {
             <StudentIdCardModal
               open={studentIdCardOpen}
               profile={profile}
+              brandLogo={activeBrandLogo}
+              brandTitle={`${activeDepartment.code || 'ZACAST'} Digital ID`}
               onClose={() => setStudentIdCardOpen(false)}
             />
           )}

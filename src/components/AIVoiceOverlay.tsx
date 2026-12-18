@@ -32,7 +32,8 @@ import {
   type AIVoicePreset,
 } from '../lib/aiVoiceClient';
 import { HumanAssistantAvatar } from './HumanAssistantAvatar';
-import { getDefaultZacastLogoUrl, resolveBrandLogoUrl } from '../lib/supabase';
+import { TransparentLogo } from './TransparentLogo';
+import { resolveBrandLogoUrl } from '../lib/supabase';
 
 interface AIVoiceOverlayProps {
   history: AIChatMessage[];
@@ -722,18 +723,18 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
     >
       {/* Crisp white rounded phone bezel matching mockup */}
       <div className="relative w-full max-w-md h-full rounded-[28px] border-[3px] border-white bg-[radial-gradient(circle_at_50%_26%,#A8F1BE_0%,#EAFCF0_42%,#FFFFFF_74%,#C2F3D1_100%)] shadow-2xl flex flex-col justify-between overflow-hidden">
-        {/* Centered ZACAST Logo Watermark */}
+        {/* Centered Department Logo Watermark */}
         <div
           aria-hidden="true"
           className="pointer-events-none select-none absolute inset-0 flex flex-col items-center justify-center z-0 gap-1"
         >
-          <img
-            src={getDefaultZacastLogoUrl()}
+          <TransparentLogo
+            src={resolvedBrandLogo}
             alt=""
             className="w-64 h-64 object-contain opacity-[0.065]"
           />
           <span className="font-display text-[10px] font-extrabold tracking-[0.24em] uppercase text-[#006B2E]/20">
-            ZACAST STUDENT CONNECT
+            {brandTitle}
           </span>
         </div>
 
@@ -749,16 +750,11 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
               <ArrowLeft className="w-5 h-5" />
             </button>
 
-            <div className="w-10 h-10 rounded-full bg-white p-0.5 ring-2 ring-[#F2C91E]/85 shadow-sm shrink-0 flex items-center justify-center overflow-hidden">
-              <img
+            <div className="w-10 h-10 rounded-full ring-2 ring-[#F2C91E]/85 shrink-0 flex items-center justify-center overflow-hidden">
+              <TransparentLogo
                 src={resolvedBrandLogo}
                 alt={brandTitle}
-                onError={(e) => {
-                  if (e.currentTarget.dataset.fallbackApplied === '1') return;
-                  e.currentTarget.dataset.fallbackApplied = '1';
-                  e.currentTarget.src = getDefaultZacastLogoUrl();
-                }}
-                className="w-full h-full object-contain rounded-full"
+                className="w-full h-full object-contain drop-shadow-xs"
               />
             </div>
 

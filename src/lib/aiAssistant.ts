@@ -1,6 +1,8 @@
 import { Capacitor } from '@capacitor/core';
 import { supabase } from './supabase';
 
+import type { AIActionExecutionResult } from './aiActions';
+
 export type AIMode = 'chat' | 'study' | 'quiz' | 'translate' | 'summarize';
 export type AITargetLanguage = 'Auto' | 'Hausa' | 'English' | 'Arabic' | 'French' | 'Yoruba' | 'Pidgin';
 
@@ -16,6 +18,7 @@ export interface AIChatMessage {
   role: 'user' | 'assistant';
   text: string;
   attachmentName?: string;
+  actionResults?: AIActionExecutionResult[];
   createdAt: string;
   error?: boolean;
 }

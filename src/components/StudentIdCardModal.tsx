@@ -3,19 +3,24 @@ import { BadgeCheck, Copy, QrCode, Share2, ShieldCheck, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { formatDisplayAdmission } from '../data/nd2StudentsRoster';
 import { buildQrMatrix } from '../lib/plusFeatures';
-import { getDefaultZacastLogoUrl } from '../lib/supabase';
+import { resolveBrandLogoUrl } from '../lib/supabase';
 import type { Profile } from '../types/database';
 import { Avatar } from './Avatar';
+import { TransparentLogo } from './TransparentLogo';
 
 interface StudentIdCardModalProps {
   open: boolean;
   profile: Profile;
+  brandLogo?: string;
+  brandTitle?: string;
   onClose: () => void;
 }
 
 export const StudentIdCardModal: React.FC<StudentIdCardModalProps> = ({
   open,
   profile,
+  brandLogo,
+  brandTitle = 'ZACAST Digital ID',
   onClose,
 }) => {
   const [notice, setNotice] = useState<string | null>(null);
@@ -79,14 +84,14 @@ export const StudentIdCardModal: React.FC<StudentIdCardModalProps> = ({
             {/* Header Band */}
             <div className="bg-gradient-to-r from-[#007A33] to-[#0B2348] px-5 py-4 text-white flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
-                <img
-                  src={getDefaultZacastLogoUrl()}
-                  alt="ZACAST Crest"
-                  className="w-9 h-9 rounded-lg bg-white p-0.5 object-contain shrink-0"
+                <TransparentLogo
+                  src={resolveBrandLogoUrl(brandLogo)}
+                  alt="Department Crest"
+                  className="w-9 h-9 object-contain shrink-0 drop-shadow-xs"
                 />
                 <div className="min-w-0">
                   <p className="font-display text-xs font-black tracking-wider uppercase truncate">
-                    ZACAST Digital ID
+                    {brandTitle}
                   </p>
                   <p className="text-[10px] text-emerald-100/90 truncate">
                     Zamfara College of Arts, Science &amp; Tech

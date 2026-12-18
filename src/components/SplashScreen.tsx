@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import { motion } from 'motion/react';
 import { GraduationCap } from 'lucide-react';
 import { resolveBrandLogoUrl } from '../lib/supabase';
+import { TransparentLogo } from './TransparentLogo';
 
 interface SplashScreenProps {
   onComplete: () => void;
@@ -122,7 +123,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onComplete, logoUrl 
           className="relative flex items-center justify-center"
         >
           <div className="relative w-52 h-52 sm:w-60 sm:h-60 flex items-center justify-center">
-            <img
+            <TransparentLogo
               src={resolvedLogo}
               alt="ZACAST Official Logo"
               className="w-full h-full object-contain drop-shadow-[0_10px_22px_rgba(0,132,61,0.14)]"

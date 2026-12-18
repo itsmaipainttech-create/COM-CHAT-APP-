@@ -10,10 +10,14 @@ import {
   verifyBiometricUnlock,
 } from '../lib/appLock';
 import { Avatar } from './Avatar';
+import { TransparentLogo } from './TransparentLogo';
+import { resolveBrandLogoUrl } from '../lib/supabase';
 
 interface AppLockScreenProps {
   profile: Profile;
   roleLabel: string;
+  brandLogo?: string;
+  brandTitle?: string;
   onUnlocked: () => void;
   onSignOut: () => void;
 }
@@ -21,6 +25,8 @@ interface AppLockScreenProps {
 export const AppLockScreen: React.FC<AppLockScreenProps> = ({
   profile,
   roleLabel,
+  brandLogo,
+  brandTitle = 'ZACAST STUDENT CONNECT',
   onUnlocked,
   onSignOut,
 }) => {
@@ -147,7 +153,7 @@ export const AppLockScreen: React.FC<AppLockScreenProps> = ({
       className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-gradient-to-b from-[#0B2348] via-[#0B2348] to-[#061834] text-white px-5 py-7 overflow-y-auto select-none"
       role="dialog"
       aria-modal="true"
-      aria-label="ZACAST CS CONNECT App Lock"
+      aria-label={`${brandTitle} App Lock`}
     >
       {/* Top Identity Header */}
       <div className="flex flex-col items-center text-center mt-2">
@@ -157,19 +163,19 @@ export const AppLockScreen: React.FC<AppLockScreenProps> = ({
         </div>
 
         <div className="mt-5 relative">
-          <div className="w-16 h-16 rounded-2xl bg-white p-1.5 shadow-lg flex items-center justify-center">
-            <img
-              src={`${import.meta.env.BASE_URL}zacast-logo.png`}
-              alt="ZACAST Logo"
-              className="w-full h-full object-contain"
+          <div className="w-16 h-16 flex items-center justify-center">
+            <TransparentLogo
+              src={resolveBrandLogoUrl(brandLogo)}
+              alt={`${brandTitle} Logo`}
+              className="w-full h-full object-contain drop-shadow-md"
             />
           </div>
-          <span className="absolute -bottom-1.5 -right-1.5 w-7 h-7 rounded-full bg-[#087A45] border-2 border-[#0B2348] flex items-center justify-center shadow-sm">
+          <span className="absolute -bottom-1 -right-1 w-7 h-7 rounded-full bg-[#087A45] border-2 border-[#0B2348] flex items-center justify-center shadow-sm">
             <Lock className="w-3.5 h-3.5 text-white" />
           </span>
         </div>
 
-        <h1 className="mt-4 text-lg font-extrabold tracking-tight">ZACAST CS CONNECT</h1>
+        <h1 className="mt-4 text-lg font-extrabold tracking-tight">{brandTitle}</h1>
 
         <div className="mt-2 flex items-center gap-2 text-xs text-slate-300">
           <Avatar src={profile.avatar_url} name={profile.full_name} size="sm" />

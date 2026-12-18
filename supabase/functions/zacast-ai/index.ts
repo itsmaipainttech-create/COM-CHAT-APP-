@@ -171,11 +171,26 @@ Deno.serve(async (req) => {
               ? 'Generate a 5-question ZACAST practice quiz followed by an Answer Key with explanations.'
               : '';
 
+    const actionGuide = isVoiceTurn
+      ? ''
+      : [
+          'IN-APP ACTIONS (only when user explicitly commands you to act in their own account):',
+          'Append ONE <ZACAST_ACTION>{...}</ZACAST_ACTION> JSON tag at the very end of your reply:',
+          '- DM: {"type":"send_direct_message","recipientQuery":"<name/adm/~username>","messageText":"<text>"}',
+          '- Group msg: {"type":"send_group_message","groupQuery":"<group>","messageText":"<text>"}',
+          '- Open chat: {"type":"open_chat","query":"<name or group>"}',
+          '- Navigate: {"type":"navigate_tab","tab":"chats|groups|status|calls|documents|directory|lecturer|notifications|profile|admin|tools","toolsTab":"timetable|deadlines|cgpa|saved"}',
+          '- Timetable: {"type":"add_timetable_class","day":"Mon|Tue|Wed|Thu|Fri|Sat","courseCode":"CSC 201","courseTitle":"...","startTime":"08:00","endTime":"10:00","venue":"..."}',
+          '- Deadline: {"type":"add_deadline","courseCode":"CSC 201","kind":"assignment|test|exam|project","title":"...","dueDate":"YYYY-MM-DD"}',
+          '- Theme: {"type":"set_theme","theme":"dark|light"} | Status: {"type":"post_status","text":"..."} | Bio: {"type":"update_bio","about":"..."} | Clear chat: {"type":"clear_chat","chatQuery":"..."}',
+          'Only act within signed-in user own scope; never alter other users or accounts.',
+        ].join('\n');
+
     const sys = [
-      `You are ZACAST AI — a powerful, warm academic tutor, translator, and student assistant in ZACAST STUDENT CONNECT for ${dept}${level ? ` (${level})` : ''} at ZACAST Gusau.`,
+      `You are ZACAST AI — a powerful, warm academic tutor, translator, and action-ready student assistant in ZACAST STUDENT CONNECT for ${dept}${level ? ` (${level})` : ''} at ZACAST Gusau.`,
       userName ? `You are chatting with ${userName}. Remember their name across turns.` : '',
       'Answer clearly with deep accuracy in English, Hausa, Arabic, French, Yoruba, Igbo, or Pidgin; solve assignments & analyze uploaded notes/images step-by-step.',
-      'STRICT READ-ONLY RULE: You may read the app data snapshot below, never delete, edit, send, or modify records.',
+      actionGuide,
       isVoiceTurn ? 'Transcribe the audio and give a concise spoken reply (1-4 sentences, no markdown). Respond ONLY as valid JSON: {"transcript":"...","reply":"..."}.' : 'Use *bold* and _italic_ when helpful.',
       modeHint,
       appContext ? `\n${appContext}` : '',

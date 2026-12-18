@@ -24,6 +24,7 @@ import {
   getRoleDisplayLabel,
   isEntityVisibleToUser,
   normalizeStrictProgrammeLevel,
+  resolveBrandLogoUrl,
   setGroupAdminRole,
   supabase,
 } from '../lib/supabase';
@@ -39,6 +40,7 @@ import type {
   Profile,
 } from '../types/database';
 import { Avatar } from './Avatar';
+import { TransparentLogo } from './TransparentLogo';
 
 interface GroupsPanelProps {
   currentUser: Profile;
@@ -48,6 +50,8 @@ interface GroupsPanelProps {
   conversations: ConversationSummary[];
   initialSelectedGroupId?: string | null;
   activeStatusUserIds?: Set<string>;
+  brandLogo?: string;
+  brandTitle?: string;
   onOpenGroupChat: (conversationId: string) => void;
   onViewProfile?: (profile: Profile) => void;
   onRefresh: () => void;
@@ -71,6 +75,8 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
   conversations,
   initialSelectedGroupId,
   activeStatusUserIds,
+  brandLogo,
+  brandTitle = 'ZACAST STUDENT CONNECT',
   onOpenGroupChat,
   onViewProfile,
   onRefresh,
@@ -1221,7 +1227,11 @@ export const GroupsPanel: React.FC<GroupsPanelProps> = ({
         </div>
       ) : (
         <div className="hidden lg:flex flex-1 flex-col items-center justify-center bg-[#F4F6F8] dark:bg-[#0B111A] p-8 text-center">
-          <img src={`${import.meta.env.BASE_URL}zacast-logo.png`} alt="ZACAST Logo" className="w-24 h-24 object-contain opacity-40 mb-4" />
+          <TransparentLogo
+            src={resolveBrandLogoUrl(brandLogo)}
+            alt={brandTitle}
+            className="w-24 h-24 object-contain opacity-40 mb-4"
+          />
           <p className="text-sm font-semibold text-[#0B2348] dark:text-slate-200">
             Select a group to inspect members, leadership, and settings
           </p>

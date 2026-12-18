@@ -31,10 +31,16 @@ import {
   parseLectureAnnouncementMessage,
 } from '../lib/announcementCodec';
 import {
+  clearCachedChatMessages,
+  getEffectiveClearedAt,
   loadCachedChatMessages,
   mergeCachedAndRemoteMessages,
   saveCachedChatMessages,
 } from '../lib/offlineChatCache';
+import {
+  findMatchingStudentsForAI,
+  stripAndParseAIAction,
+} from '../lib/aiActions';
 import {
   ZACAST_FONT_OPTIONS,
   initFontPreferences,
@@ -2915,6 +2921,183 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       expect(screen.getByText(/Software Director · NACOSS ZACAST Chapter/i)).toBeInTheDocument();
       expect(screen.getByText(/Copyright © 2026 NACOSS ZACAST CHAPTER\. All rights reserved\./i)).toBeInTheDocument();
       unmountSettings();
+    });
+
+    it('persists clear chat cutoff in offline cache and prefers newest cleared_at timestamp', () => {
+      saveCachedChatMessages('conv-clear-1', [
+        {
+          id: 'm1',
+          conversation_id: 'conv-clear-1',
+          sender_id: 'u1',
+          message_type: 'text',
+          body: 'Old message',
+          reply_to_message_id: null,
+          forwarded_from_message_id: null,
+          is_edited: false,
+          edited_at: null,
+          is_deleted_for_everyone: false,
+          deleted_at: null,
+          created_at: '2026-12-17T10:00:00.000Z',
+        },
+      ]);
+      expect(loadCachedChatMessages('conv-clear-1')).toHaveLength(1);
+
+      clearCachedChatMessages('conv-clear-1', 'u1', '2026-12-18T08:00:00.000Z');
+      expect(loadCachedChatMessages('conv-clear-1')).toHaveLength(0);
+      expect(
+        getEffectiveClearedAt('2026-12-17T09:00:00.000Z', 'conv-clear-1', 'u1')
+      ).toBe('2026-12-18T08:00:00.000Z');
+      expect(
+        getEffectiveClearedAt('2026-12-18T12:00:00.000Z', 'conv-clear-1', 'u1')
+      ).toBe('2026-12-18T12:00:00.000Z');
+    });
+
+    it('parses ZACAST_ACTION tags cleanly and scopes student name resolution to department/level', () => {
+      const parsed = stripAndParseAIAction(
+        'Na tura sakon yanzu! <ZACAST_ACTION>{"type":"send_direct_message","recipientQuery":"Bashiru","messageText":"Slm, ina lecture hall"}</ZACAST_ACTION>'
+      );
+      expect(parsed.cleanText).toBe('Na tura sakon yanzu!');
+      expect(parsed.actions).toEqual([
+        {
+          type: 'send_direct_message',
+          recipientQuery: 'Bashiru',
+          messageText: 'Slm, ina lecture hall',
+        },
+      ]);
+
+      const currentUser = {
+        id: 'u-me',
+        full_name: 'Usman Abubakar',
+        admission_number: '36201',
+        serial_number: 1,
+        phone_number: '09133584293',
+        department: 'Computer Science',
+        department_id: 'dept-cs',
+        programme_level: 'ND 2',
+        avatar_url: null,
+        about: '',
+        is_online: true,
+        last_seen_at: null,
+        account_status: 'active' as const,
+        is_verified: true,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      };
+      const classmate = {
+        ...currentUser,
+        id: 'u-peer-cs',
+        full_name: 'Bashiru Ibrahim',
+        admission_number: '36481',
+      };
+      const otherDept = {
+        ...currentUser,
+        id: 'u-peer-slt',
+        full_name: 'Bashiru Musa',
+        admission_number: '44001',
+        department: 'Science Laboratory Technology',
+        department_id: 'dept-slt',
+      };
+
+      const matches = findMatchingStudentsForAI(
+        'Bashiru',
+        undefined,
+        currentUser,
+        'user',
+        [currentUser, classmate, otherDept]
+      );
+      expect(matches.map((m) => m.id)).toEqual(['u-peer-cs']);
+    });
+
+    it('renders department logo & title across ChatsPanel, ChatRoom, and AIChatPanel watermarks and puts Quick Replies + Send Silently inside Attach menu', () => {
+      Element.prototype.scrollIntoView = vi.fn();
+      const sltUser = {
+        id: 'u-slt-1',
+        full_name: 'Amina Yusuf',
+        admission_number: '55101',
+        serial_number: 2,
+        phone_number: '08011112222',
+        department: 'Science Laboratory Technology',
+        department_id: 'dept-slt',
+        programme_level: 'ND 1',
+        avatar_url: null,
+        about: '',
+        is_online: true,
+        last_seen_at: null,
+        account_status: 'active' as const,
+        is_verified: true,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      };
+
+      const { container: chatsCont, unmount: unmountChats } = render(
+        React.createElement(ChatsPanel, {
+          conversations: [],
+          selectedConversationId: null,
+          currentUser: sltUser,
+          allProfiles: [sltUser],
+          loading: false,
+          brandLogo: 'https://cdn.example.com/slt-badge.png',
+          onSelectConversation: vi.fn(),
+          onRefresh: vi.fn(),
+        })
+      );
+      expect(chatsCont.querySelector('img[src*="slt-badge.png"]')).toBeTruthy();
+      unmountChats();
+
+      const { container: aiCont, unmount: unmountAi } = render(
+        React.createElement(AIChatPanel, {
+          currentUser: sltUser,
+          brandLogo: 'https://cdn.example.com/slt-badge.png',
+          brandTitle: 'SCIENCE LABORATORY TECHNOLOGY CONNECT',
+          departmentName: 'Science Laboratory Technology',
+        })
+      );
+      expect(aiCont.querySelectorAll('img[src*="slt-badge.png"]').length).toBeGreaterThanOrEqual(2);
+      expect(screen.getByText('SCIENCE LABORATORY TECHNOLOGY CONNECT')).toBeInTheDocument();
+      unmountAi();
+
+      const { container: roomCont, unmount: unmountRoom } = render(
+        React.createElement(ChatRoom, {
+          conversation: {
+            id: 'conv-slt-1',
+            conversation_type: 'direct',
+            title: null,
+            avatar_url: null,
+            last_message_id: null,
+            last_message_at: null,
+            created_at: '2026-12-18T00:00:00Z',
+            other_user: {
+              ...sltUser,
+              id: 'u-slt-2',
+              full_name: 'Sadiq Bello',
+              admission_number: '55102',
+            },
+            unread_count: 0,
+          },
+          currentUser: sltUser,
+          globalRole: 'user',
+          isOnline: true,
+          conversations: [],
+          brandLogo: 'https://cdn.example.com/slt-badge.png',
+          brandTitle: 'SCIENCE LABORATORY TECHNOLOGY CONNECT',
+          onStartCall: vi.fn(),
+          onRefreshConversations: vi.fn(),
+        })
+      );
+      expect(roomCont.querySelector('img[src*="slt-badge.png"]')).toBeTruthy();
+      expect(screen.getByText('SCIENCE LABORATORY TECHNOLOGY CONNECT')).toBeInTheDocument();
+
+      // Quick replies & silent send are inside Attach menu, not cluttering the composer bar
+      expect(screen.queryByRole('button', { name: 'Quick replies' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Toggle silent send' })).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Attach or Poll' }));
+      expect(screen.getByRole('button', { name: 'Quick replies' })).toBeInTheDocument();
+      const silentBtn = screen.getByRole('button', { name: 'Toggle silent send' });
+      expect(silentBtn).toBeInTheDocument();
+      fireEvent.click(silentBtn);
+      expect(screen.getByRole('button', { name: 'Disable silent send' })).toBeInTheDocument();
+      unmountRoom();
     });
   });
 });

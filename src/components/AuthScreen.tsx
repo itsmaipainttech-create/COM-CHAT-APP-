@@ -49,6 +49,7 @@ import { findRosterStudentByAdmission } from '../data/nd2StudentsRoster';
 import type { DepartmentRecord } from '../types/database';
 import { Avatar } from './Avatar';
 import { PWAInstallButton } from './PWAInstallButton';
+import { TransparentLogo } from './TransparentLogo';
 
 interface AuthScreenProps {
   onSignedIn: () => void;
@@ -823,8 +824,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
       {/* Left Desktop Brand Column */}
       <div className="hidden lg:flex lg:w-5/12 xl:w-1/2 bg-gradient-to-br from-[#006B31] via-[#00843D] to-[#087A45] dark:bg-[#111B21] text-white flex-col justify-between p-12 relative overflow-hidden">
         <div className="flex items-center gap-4 z-10">
-          <div className="w-14 h-14 rounded-2xl bg-white p-1.5 flex items-center justify-center shrink-0 shadow-md">
-            <img src={activeLogoSrc} alt={activeAppTitle} className="w-full h-full object-contain" />
+          <div className="w-14 h-14 flex items-center justify-center shrink-0">
+            <TransparentLogo
+              src={activeLogoSrc}
+              alt={activeAppTitle}
+              className="w-full h-full object-contain drop-shadow-md"
+            />
           </div>
           <div>
             <h1 className="font-display text-xl font-extrabold tracking-tight">{activeAppTitle}</h1>
@@ -873,7 +878,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           src={activeLogoSrc}
           alt=""
           aria-hidden="true"
-          className="absolute -right-24 -bottom-24 w-96 h-96 object-contain opacity-[0.07] pointer-events-none select-none"
+          className="hidden"
+        />
+        <TransparentLogo
+          src={activeLogoSrc}
+          alt=""
+          className="absolute -right-24 -bottom-24 w-96 h-96 object-contain opacity-[0.08] pointer-events-none select-none"
         />
       </div>
 
@@ -881,7 +891,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
       <div className="flex-1 flex flex-col justify-between p-4 pt-safe sm:p-8 lg:p-12 overflow-y-auto">
         <div className="flex items-center justify-between lg:justify-end">
           <div className="flex items-center gap-3 lg:hidden min-w-0">
-            <img src={activeLogoSrc} alt="ZACAST Logo" className="w-10 h-10 object-contain shrink-0" />
+            <TransparentLogo
+              src={activeLogoSrc}
+              alt="Department Logo"
+              className="w-10 h-10 object-contain shrink-0"
+            />
             <div className="min-w-0">
               <span className="font-display font-extrabold text-sm text-[#007A33] dark:text-white block truncate">
                 {activeAppTitle}
@@ -892,7 +906,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
             </div>
           </div>
           <div className="lg:hidden shrink-0">
-            <PWAInstallButton compact />
+            <PWAInstallButton compact brandLogo={activeLogoSrc} />
           </div>
         </div>
 
@@ -906,9 +920,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
           {setupStep === 'department' && (
             <div className="space-y-4">
               <div className="text-center">
-                <div className="w-16 h-16 mx-auto mb-3 rounded-2xl bg-emerald-50 dark:bg-slate-800 p-2 flex items-center justify-center">
-                  <img
-                    src={`${import.meta.env.BASE_URL}zacast-logo.png`}
+                <div className="w-16 h-16 mx-auto mb-3 flex items-center justify-center">
+                  <TransparentLogo
+                    src={resolveBrandLogoUrl()}
                     alt="ZACAST"
                     className="w-full h-full object-contain"
                   />
@@ -934,15 +948,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSignedIn }) => {
                       onClick={() => handleSelectDepartment(dept)}
                       className="w-full flex items-center gap-3.5 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-700 hover:border-[#00843D] hover:bg-emerald-50/70 dark:hover:bg-emerald-950/30 transition-all text-left cursor-pointer group"
                     >
-                      <div className="w-12 h-12 rounded-xl bg-white dark:bg-slate-800 border border-slate-100 dark:border-slate-700 p-1.5 flex items-center justify-center shrink-0">
-                        <img
+                      <div className="w-12 h-12 flex items-center justify-center shrink-0">
+                        <TransparentLogo
                           src={resolveBrandLogoUrl(dept.logo_url)}
                           alt={dept.name}
-                          onError={(e) => {
-                            if (e.currentTarget.dataset.fallbackApplied === '1') return;
-                            e.currentTarget.dataset.fallbackApplied = '1';
-                            e.currentTarget.src = getDefaultZacastLogoUrl();
-                          }}
                           className="w-full h-full object-contain"
                         />
                       </div>

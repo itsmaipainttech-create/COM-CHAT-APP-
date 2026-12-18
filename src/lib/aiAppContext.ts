@@ -471,15 +471,20 @@ export async function buildReadOnlyAppContext(params: {
   const studentsInScope = scopedProfiles.filter((p) => !p.is_lecturer);
   const matchingPeople =
     terms.length > 0
-      ? scopedProfiles.filter((p) =>
-          terms.some(
-            (t) =>
-              p.full_name.toLowerCase().includes(t) ||
-              (p.admission_number || '').toLowerCase().includes(t) ||
-              (p.courses_taught || []).some((c) => c.toLowerCase().includes(t))
-          )
-        )
-      : scopedProfiles.slice(0, 15);
+      ? [
+          ...scopedProfiles.filter((p) =>
+            terms.some(
+              (t) =>
+                p.full_name.toLowerCase().includes(t) ||
+                (p.admission_number || '').toLowerCase().includes(t) ||
+                (p.courses_taught || []).some((c) => c.toLowerCase().includes(t))
+            )
+          ),
+          ...scopedProfiles,
+        ]
+          .filter((p, idx, arr) => arr.findIndex((x) => x.id === p.id) === idx)
+          .slice(0, 25)
+      : scopedProfiles.slice(0, 25);
 
   lines.push(
     `Directory in Scope: ${studentsInScope.length} active students, ${lecturersInScope.length} lecturers.${
@@ -496,8 +501,7 @@ export async function buildReadOnlyAppContext(params: {
         : ''
     }${
       matchingPeople.length > 0
-        ? ` Sample/Matching Profiles: ${matchingPeople
-            .slice(0, 15)
+        ? ` Classmates/Members: ${matchingPeople
             .map(
               (p) =>
                 `${p.full_name} (${p.admission_number && !p.admission_number.startsWith('NOADM-') ? p.admission_number : p.programme_level || userLevel})`

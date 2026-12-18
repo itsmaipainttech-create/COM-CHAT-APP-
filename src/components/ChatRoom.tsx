@@ -63,6 +63,7 @@ import {
   formatFileSize,
   formatTimeShort,
   isAllowedChatFile,
+  resolveBrandLogoUrl,
   supabase,
   triggerRemotePush,
 } from '../lib/supabase';
@@ -78,6 +79,7 @@ import {
   enqueueOutgoingMessage,
   loadQueuedMessages,
   removeQueuedMessage,
+  saveQueuedMessages,
   updateQueuedMessageStatus,
 } from '../lib/offlineQueue';
 import {
@@ -105,6 +107,8 @@ import {
   type LectureSlot,
 } from '../lib/announcementCodec';
 import {
+  clearCachedChatMessages,
+  getEffectiveClearedAt,
   loadCachedChatMessages,
   mergeCachedAndRemoteMessages,
   saveCachedChatMessages,
@@ -166,6 +170,7 @@ import type {
   Profile,
 } from '../types/database';
 import { Avatar } from './Avatar';
+import { TransparentLogo } from './TransparentLogo';
 import { VoiceMessagePlayer } from './VoiceMessagePlayer';
 
 interface ChatRoomProps {
@@ -176,6 +181,8 @@ interface ChatRoomProps {
   onlineUserIds?: Set<string>;
   conversations: ConversationSummary[];
   activeStatusUserIds?: Set<string>;
+  brandLogo?: string;
+  brandTitle?: string;
   onBack?: () => void;
   onStartCall: (targetUser: Profile, callType: 'voice' | 'video', conversationId: string) => void;
   onOpenGroupInfo?: (groupId: string) => void;
@@ -200,6 +207,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   onlineUserIds,
   conversations,
   activeStatusUserIds,
+  brandLogo,
+  brandTitle = 'ZACAST STUDENT CONNECT',
   onBack,
   onStartCall,
   onOpenGroupInfo,
@@ -215,6 +224,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [composerText, setComposerText] = useState('');
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const localClearedAtRef = useRef<string | null>(
+    getEffectiveClearedAt(conversation.member_state?.cleared_at, conversation.id, currentUser.id)
+  );
   const [replyTo, setReplyTo] = useState<MessageRecord | null>(null);
   const [editingMsg, setEditingMsg] = useState<MessageRecord | null>(null);
   const [forwardingMsg, setForwardingMsg] = useState<MessageRecord | null>(null);
@@ -638,11 +651,30 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
   }, []);
 
+  useEffect(() => {
+    localClearedAtRef.current = getEffectiveClearedAt(
+      conversation.member_state?.cleared_at,
+      conversation.id,
+      currentUser.id
+    );
+  }, [conversation.id, conversation.member_state?.cleared_at, currentUser.id]);
+
   const loadMessages = useCallback(
     async (beforeIso?: string) => {
+      const effectiveClearedAt = getEffectiveClearedAt(
+        conversation.member_state?.cleared_at,
+        conversation.id,
+        currentUser.id
+      );
+      localClearedAtRef.current = effectiveClearedAt;
+
       const buildQueuedForChat = (): MessageRecord[] =>
         loadQueuedMessages()
-          .filter((q) => q.conversationId === conversation.id)
+          .filter(
+            (q) =>
+              q.conversationId === conversation.id &&
+              (!effectiveClearedAt || q.createdAt > effectiveClearedAt)
+          )
           .map<MessageRecord>((q) => ({
             id: q.clientMsgId,
             conversation_id: q.conversationId,
@@ -661,13 +693,18 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             local_status: q.status,
           }));
 
-      const cachedMsgs = !beforeIso ? loadCachedChatMessages(conversation.id) : [];
+      const cachedMsgs = !beforeIso
+        ? loadCachedChatMessages(conversation.id).filter(
+            (m) => !effectiveClearedAt || m.created_at > effectiveClearedAt
+          )
+        : [];
       const queuedMsgs = !beforeIso ? buildQueuedForChat() : [];
       if (!beforeIso) {
         if (cachedMsgs.length > 0 || queuedMsgs.length > 0) {
           setMessages([...cachedMsgs, ...queuedMsgs]);
           setLoading(false);
         } else {
+          setMessages([]);
           setLoading(true);
         }
       } else {
@@ -701,8 +738,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           .order('created_at', { ascending: false })
           .limit(PAGE_SIZE);
 
-        if (conversation.member_state?.cleared_at) {
-          query = query.gt('created_at', conversation.member_state.cleared_at);
+        if (effectiveClearedAt) {
+          query = query.gt('created_at', effectiveClearedAt);
         }
         if (beforeIso) {
           query = query.lt('created_at', beforeIso);
@@ -842,9 +879,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   useEffect(() => {
     if (!loading) {
+      const cutoff = localClearedAtRef.current;
       saveCachedChatMessages(
         conversation.id,
-        messages.filter((m) => !m.local_status)
+        messages.filter((m) => !m.local_status && (!cutoff || m.created_at > cutoff))
       );
     }
   }, [conversation.id, loading, messages]);
@@ -863,8 +901,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'messages', filter: `conversation_id=eq.${conversation.id}` },
         async (payload) => {
-          const inserted = payload.new as { id?: string; client_msg_id?: string | null; sender_id?: string };
+          const inserted = payload.new as { id?: string; client_msg_id?: string | null; sender_id?: string; created_at?: string };
           if (!inserted?.id) return;
+          if (
+            localClearedAtRef.current &&
+            inserted.created_at &&
+            inserted.created_at <= localClearedAtRef.current
+          ) {
+            return;
+          }
 
           const { data: fullMsg } = await supabase
             .from('messages')
@@ -880,6 +925,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
           if (fullMsg) {
             const msgRecord = fullMsg as MessageRecord;
+            if (localClearedAtRef.current && msgRecord.created_at <= localClearedAtRef.current) {
+              return;
+            }
             await resolveAttachmentUrls([msgRecord]);
             setMessages((prev) => {
               const idx = prev.findIndex(
@@ -2227,12 +2275,46 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   const handleClearChat = async () => {
     setShowChatMenu(false);
-    await supabase
-      .from('conversation_members')
-      .update({ cleared_at: new Date().toISOString() })
-      .eq('conversation_id', conversation.id)
-      .eq('user_id', currentUser.id);
+    const cachedList = loadCachedChatMessages(conversation.id);
+    const latestMs = [...messages, ...cachedList].reduce(
+      (max, m) => Math.max(max, new Date(m.created_at).getTime() || 0),
+      0
+    );
+    const cutoffIso = new Date(Math.max(Date.now(), latestMs + 1)).toISOString();
+
+    localClearedAtRef.current = cutoffIso;
+    clearCachedChatMessages(conversation.id, currentUser.id, cutoffIso);
+    saveQueuedMessages(
+      loadQueuedMessages().filter((q) => q.conversationId !== conversation.id)
+    );
     setMessages([]);
+    setHasMore(false);
+    setReplyTo(null);
+    setEditingMsg(null);
+    setSelectedMsgIds([]);
+
+    const { data: updatedRows, error: upErr } = await supabase
+      .from('conversation_members')
+      .update({ cleared_at: cutoffIso })
+      .eq('conversation_id', conversation.id)
+      .eq('user_id', currentUser.id)
+      .select('conversation_id');
+
+    if (upErr || !updatedRows || updatedRows.length === 0) {
+      await supabase
+        .from('conversation_members')
+        .upsert(
+          {
+            conversation_id: conversation.id,
+            user_id: currentUser.id,
+            cleared_at: cutoffIso,
+          },
+          { onConflict: 'conversation_id,user_id' }
+        );
+    }
+
+    setStatusNotice('Chat history cleared.');
+    window.setTimeout(() => setStatusNotice(null), 2800);
     onRefreshConversations();
   };
 
@@ -2323,16 +2405,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   return (
     <div className="flex flex-col h-full w-full max-w-full bg-[#EFEAE2] dark:bg-[#0D141E] relative overflow-hidden">
-      {/* Subtle centered ZACAST logo watermark behind messages */}
+      {/* Subtle centered transparent department logo watermark behind messages */}
       <div className="pointer-events-none select-none absolute inset-0 flex flex-col items-center justify-center z-0 gap-1.5">
-        <img
-          src={`${import.meta.env.BASE_URL}zacast-logo.png`}
+        <TransparentLogo
+          src={resolveBrandLogoUrl(brandLogo)}
           alt=""
-          aria-hidden="true"
           className="w-72 h-72 object-contain opacity-[0.075] dark:opacity-[0.06]"
         />
         <span className="font-display text-[10px] font-extrabold tracking-[0.22em] uppercase text-[#007A33]/20 dark:text-white/15">
-          ZACAST STUDENT CONNECT
+          {brandTitle}
         </span>
       </div>
 
@@ -3106,6 +3187,18 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               <X className="w-3.5 h-3.5" />
             </button>
           )}
+        </div>
+      )}
+
+      {statusNotice && (
+        <div className="relative z-10 flex items-center justify-between gap-2 px-4 py-2 bg-[#E6F4EC] dark:bg-[#005C4B]/40 text-xs text-[#007A33] dark:text-emerald-200 border-b border-[#087A45]/20 dark:border-[#00A884]/30 font-medium">
+          <span className="inline-flex items-center gap-1.5">
+            <Check className="w-4 h-4 shrink-0" />
+            {statusNotice}
+          </span>
+          <button type="button" onClick={() => setStatusNotice(null)} className="cursor-pointer shrink-0">
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 
@@ -4476,37 +4569,18 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 className="chat-message-text flex-1 min-w-0 resize-none bg-transparent text-sm leading-5 py-2 px-1 text-slate-900 dark:text-[#E9EDEF] placeholder-slate-400 dark:placeholder-[#8696A0] focus:outline-none max-h-32 overflow-y-auto break-words"
               />
 
-              <button
-                type="button"
-                onClick={() => {
-                  setShowEmojiPicker(false);
-                  setShowAttachMenu(false);
-                  setQuickRepliesOpen((s) => !s);
-                }}
-                aria-label="Quick replies"
-                title="Quick reply templates (/)"
-                className={`p-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-[#374248] w-8 h-9 shrink-0 flex items-center justify-center cursor-pointer ${
-                  quickRepliesOpen
-                    ? 'text-[#087A45] dark:text-[#00A884] bg-[#E6F4EC] dark:bg-[#005C4B]/40'
-                    : 'text-slate-500 dark:text-[#8696A0]'
-                }`}
-              >
-                <Zap className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setSilentMode((s) => !s)}
-                aria-label="Toggle silent send"
-                title={silentMode ? 'Silent mode ON (tap to turn off)' : 'Send silently without push chime'}
-                className={`p-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-[#374248] w-8 h-9 shrink-0 flex items-center justify-center cursor-pointer ${
-                  silentMode
-                    ? 'text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/50'
-                    : 'text-slate-500 dark:text-[#8696A0]'
-                }`}
-              >
-                <BellOff className="w-4 h-4" />
-              </button>
+              {silentMode && (
+                <button
+                  type="button"
+                  onClick={() => setSilentMode(false)}
+                  title="Silent send is ON (tap to disable)"
+                  aria-label="Disable silent send"
+                  className="px-2 py-1 rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 text-[10px] font-bold inline-flex items-center gap-1 self-center shrink-0 cursor-pointer"
+                >
+                  <BellOff className="w-3 h-3" />
+                  <span className="hidden sm:inline">Silent</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -4594,6 +4668,44 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   className="w-full px-4 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
                 >
                   <BarChart3 className="w-4 h-4 text-amber-600" /> Create Poll
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAttachMenu(false);
+                    setShowEmojiPicker(false);
+                    setQuickRepliesOpen((s) => !s);
+                  }}
+                  aria-label="Quick replies"
+                  className="w-full px-4 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center justify-between gap-2 cursor-pointer border-t border-slate-100 dark:border-[#2A3942]"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Zap className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> Quick Replies
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400">/</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSilentMode((s) => !s);
+                    setShowAttachMenu(false);
+                  }}
+                  aria-label="Toggle silent send"
+                  className="w-full px-4 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center justify-between gap-2 cursor-pointer"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <BellOff className={`w-4 h-4 ${silentMode ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-[#8696A0]'}`} />
+                    Send Silently
+                  </span>
+                  <span
+                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                      silentMode
+                        ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300'
+                        : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                    }`}
+                  >
+                    {silentMode ? 'ON' : 'OFF'}
+                  </span>
                 </button>
                 {canAnnounceLecture && (
                   <button

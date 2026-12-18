@@ -3,13 +3,15 @@ import { Capacitor } from '@capacitor/core';
 import { Download, Share2, Smartphone, X } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
-import { getLatestAppRelease, supabase } from '../lib/supabase';
+import { getLatestAppRelease, resolveBrandLogoUrl, supabase } from '../lib/supabase';
+import { TransparentLogo } from './TransparentLogo';
 
 interface PWAInstallButtonProps {
   compact?: boolean;
+  brandLogo?: string;
 }
 
-export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = false }) => {
+export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = false, brandLogo }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
 
@@ -53,8 +55,8 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
           <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl">
             <div className="flex items-start justify-between gap-4">
               <div className="flex items-center gap-3">
-                <img
-                  src={`${import.meta.env.BASE_URL}zacast-logo.png`}
+                <TransparentLogo
+                  src={resolveBrandLogoUrl(brandLogo)}
                   alt="ZACAST STUDENT CONNECT"
                   className="w-10 h-10 object-contain shrink-0"
                 />
@@ -146,11 +148,11 @@ export const AutoPWAInstallPrompt: React.FC = () => {
         >
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="w-11 h-11 rounded-xl bg-white p-1 shrink-0 flex items-center justify-center">
-                <img
-                  src={`${import.meta.env.BASE_URL}zacast-logo.png`}
+              <div className="w-11 h-11 shrink-0 flex items-center justify-center">
+                <TransparentLogo
+                  src={resolveBrandLogoUrl()}
                   alt="ZACAST Logo"
-                  className="w-full h-full object-contain"
+                  className="w-full h-full object-contain drop-shadow-sm"
                 />
               </div>
               <div className="min-w-0">
