@@ -225,3 +225,11 @@
 .gif-anim-pulse { animation: pulse 1.3s ease-in-out infinite; }
 .gif-anim-spin-slow { animation: zacastStatusSpin 4s linear infinite; }
 
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+

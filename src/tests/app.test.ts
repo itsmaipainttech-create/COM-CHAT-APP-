@@ -3099,5 +3099,52 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       expect(screen.getByRole('button', { name: 'Disable silent send' })).toBeInTheDocument();
       unmountRoom();
     });
+
+    it('renders AIChatPanel mode/language and voice dropdowns inside viewport bounds for mobile APK screens', () => {
+      const sltUser: Profile = {
+        id: 'u-slt-ai',
+        full_name: 'ABUBAKAR MAIFENTI',
+        admission_number: '55109',
+        serial_number: 2,
+        phone_number: '08000000002',
+        department: 'Science Laboratory Technology',
+        department_id: 'dept-slt',
+        programme_level: 'ND 2',
+        avatar_url: null,
+        about: '',
+        is_online: true,
+        last_seen_at: null,
+        account_status: 'active' as const,
+        is_verified: true,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      };
+
+      const { unmount } = render(
+        React.createElement(AIChatPanel, {
+          currentUser: sltUser,
+          brandLogo: 'https://cdn.example.com/slt-badge.png',
+          brandTitle: 'SCIENCE LABORATORY TECHNOLOGY CONNECT',
+          departmentName: 'Science Laboratory Technology',
+        })
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Choose AI language and mode' }));
+      const langHeader = screen.getByText(/AI Mode & Languages/i);
+      const langMenuEl = langHeader.closest('div')?.parentElement as HTMLElement;
+      expect(langMenuEl.className).toContain('left-2');
+      expect(langMenuEl.className).toContain('right-2');
+      expect(screen.getByText('Ask Anything')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Choose AI voice' }));
+      const voiceHeader = screen.getByText(/ZACAST AI Voices/i);
+      const voiceMenuEl = voiceHeader.closest('div')?.parentElement as HTMLElement;
+      expect(voiceMenuEl.className).toContain('left-2');
+      expect(voiceMenuEl.className).toContain('right-2');
+      expect(screen.getByText('Kore')).toBeInTheDocument();
+      expect(screen.getByText('Fenrir')).toBeInTheDocument();
+
+      unmount();
+    });
   });
 });

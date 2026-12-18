@@ -1138,7 +1138,13 @@ export default function App() {
   return (
     <MotionConfig reducedMotion="user">
       <AnimatePresence mode="wait">
-        {showSplash && <SplashScreen key="splash" onComplete={() => setShowSplash(false)} />}
+        {showSplash && (
+          <SplashScreen
+            key="splash"
+            logoUrl={profile ? activeBrandLogo : undefined}
+            onComplete={() => setShowSplash(false)}
+          />
+        )}
       </AnimatePresence>
 
       <AnimatePresence>
@@ -1624,7 +1630,7 @@ export default function App() {
               hideMobileChrome ? 'hidden' : 'grid lg:hidden'
             } ${
               navItems.length === 6 ? 'grid-cols-6' : 'grid-cols-5'
-            } items-center h-14 bg-white dark:bg-[#202C33] border-t border-slate-200 dark:border-[#222D34] pb-safe shrink-0`}
+            } items-center min-h-14 py-1 bg-white dark:bg-[#202C33] border-t border-slate-200 dark:border-[#222D34] pb-safe shrink-0`}
             aria-label="Main navigation"
           >
             {navItems.map((item) => {

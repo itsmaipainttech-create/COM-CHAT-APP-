@@ -779,7 +779,7 @@ export const AIVoiceOverlay: React.FC<AIVoiceOverlayProps> = ({
             </button>
 
             {menuOpen && (
-              <div className="absolute right-0 mt-2 w-56 rounded-2xl bg-white text-slate-900 shadow-2xl border border-emerald-100 py-1.5 z-50">
+              <div className="absolute right-0 mt-2 w-56 max-w-[calc(100vw-1.5rem)] max-h-[70vh] overflow-y-auto rounded-2xl bg-white text-slate-900 shadow-2xl border border-emerald-100 py-1.5 z-50">
                 <div className="px-3.5 py-1.5 border-b border-slate-100 flex items-center gap-1.5">
                   <Volume2 className="w-3.5 h-3.5 text-[#00843D]" />
                   <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#006B2E]">
