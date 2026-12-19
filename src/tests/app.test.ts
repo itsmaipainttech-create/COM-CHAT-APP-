@@ -195,6 +195,18 @@ import { AdminDashboard } from '../components/AdminDashboard';
 import { OFFLINE_INDICATOR_DELAY_MS, useOnlineStatus } from '../hooks/useOnlineStatus';
 import { StudentToolsModal } from '../components/StudentToolsModal';
 import { StudentIdCardModal } from '../components/StudentIdCardModal';
+import { HelpFeedbackPanel } from '../components/HelpFeedbackPanel';
+import {
+  exportSuperAdminFullBackup,
+  isFeedbackReportReason,
+  parseFeedbackReportReason,
+} from '../lib/dataExport';
+import {
+  getRoleScopedHelpFaqs,
+  getSmartOfflineHelpFallback,
+  isHelpQuestionOutOfScope,
+  resolveHelpRoleTier,
+} from '../lib/helpKnowledge';
 import type { ConversationSummary, MessageRecord, Profile } from '../types/database';
 
 describe('ZACAST STUDENT CONNECT Core Functionality', () => {
@@ -3145,6 +3157,239 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       expect(screen.getByText('Fenrir')).toBeInTheDocument();
 
       unmount();
+    });
+  });
+
+  describe('Help AI, Feedback, Personal/System Exports & Super Admin Controls', () => {
+    const baseMember: Profile = {
+      id: 'help-u-1',
+      full_name: 'Sani Yusuf',
+      admission_number: '36510',
+      serial_number: 10,
+      phone_number: '08022223333',
+      department: 'Computer Science',
+      department_id: 'dept-cs',
+      programme_level: 'ND 2',
+      avatar_url: null,
+      about: '',
+      is_online: true,
+      last_seen_at: null,
+      account_status: 'active',
+      is_verified: true,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+
+    it('strictly scopes Help AI knowledge, FAQs, and out-of-scope guards across all 4 roles', () => {
+      expect(resolveHelpRoleTier('user', false)).toBe('student');
+      expect(resolveHelpRoleTier('user', true)).toBe('lecturer');
+      expect(resolveHelpRoleTier('admin', false)).toBe('admin');
+      expect(resolveHelpRoleTier('super_admin', false)).toBe('super_admin');
+
+      const studentFaqs = getRoleScopedHelpFaqs('student').map((f) => f.id);
+      expect(studentFaqs).toContain('st-export');
+      expect(studentFaqs).not.toContain('lec-hub');
+      expect(studentFaqs).not.toContain('adm-approvals');
+      expect(studentFaqs).not.toContain('sa-superadmins');
+
+      const lecturerFaqs = getRoleScopedHelpFaqs('lecturer').map((f) => f.id);
+      expect(lecturerFaqs).toContain('lec-hub');
+      expect(lecturerFaqs).not.toContain('adm-approvals');
+      expect(lecturerFaqs).not.toContain('sa-superadmins');
+
+      const adminFaqs = getRoleScopedHelpFaqs('admin').map((f) => f.id);
+      expect(adminFaqs).toContain('adm-approvals');
+      expect(adminFaqs).toContain('adm-reports');
+      expect(adminFaqs).not.toContain('sa-superadmins');
+      expect(adminFaqs).not.toContain('sa-export');
+
+      const superAdminFaqs = getRoleScopedHelpFaqs('super_admin').map((f) => f.id);
+      expect(superAdminFaqs).toContain('sa-superadmins');
+      expect(superAdminFaqs).toContain('sa-export');
+
+      // Out-of-scope guard blocks higher-role questions
+      expect(isHelpQuestionOutOfScope('How do I make super admin?', 'student')).toBe(true);
+      expect(isHelpQuestionOutOfScope('How do I approve pending students?', 'student')).toBe(true);
+      expect(isHelpQuestionOutOfScope('How do I use the Lecturer Hub?', 'student')).toBe(true);
+      expect(isHelpQuestionOutOfScope('How do I export my chats & data?', 'student')).toBe(false);
+
+      expect(isHelpQuestionOutOfScope('How do I make super admin?', 'admin')).toBe(true);
+      expect(isHelpQuestionOutOfScope('How do I export all system data?', 'admin')).toBe(true);
+      expect(isHelpQuestionOutOfScope('How do I approve pending students?', 'admin')).toBe(false);
+
+      expect(isHelpQuestionOutOfScope('How do I export all system data?', 'super_admin')).toBe(false);
+      expect(getSmartOfflineHelpFallback('How do I make super admin?', 'student')).toMatch(
+        /outside your \*Student\* access level/i
+      );
+    });
+
+    it('rejects full system export for non-super-admins and parses feedback report tags', async () => {
+      await expect(exportSuperAdminFullBackup(baseMember, 'user')).rejects.toThrow(
+        /Only Super Admins/i
+      );
+      await expect(exportSuperAdminFullBackup(baseMember, 'admin')).rejects.toThrow(
+        /Only Super Admins/i
+      );
+
+      expect(isFeedbackReportReason('[FEEDBACK] Bug / Problem | 4/5')).toBe(true);
+      expect(isFeedbackReportReason('Spam message')).toBe(false);
+      expect(parseFeedbackReportReason('[FEEDBACK] Feature Suggestion | 5/5')).toEqual({
+        category: 'Feature Suggestion',
+        rating: 5,
+      });
+    });
+
+    it('renders HelpFeedbackPanel with role-scoped AI refusal, FAQ guide, and feedback submission', async () => {
+      Element.prototype.scrollIntoView = vi.fn();
+      const insertMock = vi.fn().mockResolvedValue({ error: null });
+      const fromSpy = vi.spyOn(supabase, 'from').mockReturnValue({
+        insert: insertMock,
+      } as never);
+
+      const { unmount } = render(
+        React.createElement(HelpFeedbackPanel, {
+          open: true,
+          initialTab: 'ai',
+          currentUser: baseMember,
+          globalRole: 'user',
+          onClose: vi.fn(),
+        })
+      );
+
+      expect(screen.getByText('Student Help Center')).toBeInTheDocument();
+      expect(screen.getByText(/Student Guide · Role-Scoped Access/i)).toBeInTheDocument();
+
+      // Student asking a Super Admin question gets immediate role-scoped refusal without executing AI actions
+      fireEvent.change(
+        screen.getByPlaceholderText(/Ask how to use any feature/i),
+        { target: { value: 'How do I add super admin and export all system data?' } }
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Send help question' }));
+      await vi.waitFor(() => {
+        expect(screen.getByText(/outside your/i)).toBeInTheDocument();
+      });
+
+      // Feedback tab submits structured [FEEDBACK] record with rating
+      fireEvent.click(screen.getByRole('button', { name: 'Feedback' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Rate 4 out of 5 stars' }));
+      fireEvent.change(
+        screen.getByPlaceholderText(/Describe your suggestion, problem, or experience/i),
+        { target: { value: 'Very helpful campus chat app!' } }
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Submit Feedback' }));
+      await vi.waitFor(() => {
+        expect(insertMock).toHaveBeenCalledTimes(1);
+        expect(screen.getByText(/Thank you! Your feedback has been sent/i)).toBeInTheDocument();
+      });
+
+      const payload = insertMock.mock.calls[0][0] as { reason: string; details: string };
+      expect(payload.reason).toBe('[FEEDBACK] General Feedback | 4/5');
+      expect(payload.details).toContain('Very helpful campus chat app!');
+
+      unmount();
+      fromSpy.mockRestore();
+    });
+
+    it('renders Export My Chats & Data and Help/Feedback buttons in ProfileSettingsPanel', () => {
+      const fromSpy = vi.spyOn(supabase, 'from').mockReturnValue({
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        order: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockReturnThis(),
+        maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+      } as never);
+
+      const { unmount } = render(
+        React.createElement(ProfileSettingsPanel, {
+          currentUser: baseMember,
+          globalRole: 'user',
+          preferences: null,
+          theme: 'light',
+          onToggleTheme: vi.fn(),
+          onProfileUpdated: vi.fn(),
+          onLockNow: vi.fn(),
+          onAppLockChanged: vi.fn(),
+          onSignOut: vi.fn(),
+        })
+      );
+
+      expect(screen.getAllByText('Export My Chats & Data').length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByRole('button', { name: /Open Help & AI Guide/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Send Feedback/i })).toBeInTheDocument();
+
+      unmount();
+      fromSpy.mockRestore();
+    });
+
+    it('shows Full System Export and Make Super Admin strictly for super_admin in AdminDashboard', async () => {
+      const superAdminUser: Profile = {
+        ...baseMember,
+        id: 'sa-1',
+        full_name: 'Super Admin Lead',
+      };
+      const targetUser: Profile = {
+        ...baseMember,
+        id: 'stu-target-1',
+        full_name: 'Hauwa Bello',
+        admission_number: '36599',
+      };
+
+      const tableData: Record<string, unknown[]> = {
+        profiles: [superAdminUser, targetUser],
+        user_roles: [{ user_id: 'sa-1', role: 'super_admin' }],
+        reports: [],
+        audit_logs: [],
+        departments: [DEFAULT_CS_DEPARTMENT],
+        groups: [],
+        student_roster: [],
+        lecturer_invites: [],
+        app_releases: [],
+      };
+
+      const fromSpy = vi.spyOn(supabase, 'from').mockImplementation((table: string) => {
+        const rows = tableData[table] || [];
+        const builder: Record<string, unknown> = {
+          select: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          in: vi.fn().mockReturnThis(),
+          order: vi.fn().mockReturnThis(),
+          limit: vi.fn().mockResolvedValue({ data: rows, error: null }),
+          maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+          single: vi.fn().mockResolvedValue({ data: null, error: null }),
+          then: (resolve: (val: unknown) => void) => resolve({ data: rows, error: null }),
+        };
+        return builder as never;
+      });
+
+      const { unmount: unmountAdmin } = render(
+        React.createElement(AdminDashboard, {
+          currentUser: superAdminUser,
+          globalRole: 'admin',
+          onRefreshProfiles: vi.fn(),
+        })
+      );
+      await vi.waitFor(() => {
+        expect(screen.getByText('Hauwa Bello')).toBeInTheDocument();
+      });
+      expect(screen.queryByRole('button', { name: /Export All System Data/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Make Super Admin/i })).not.toBeInTheDocument();
+      unmountAdmin();
+
+      const { unmount: unmountSA } = render(
+        React.createElement(AdminDashboard, {
+          currentUser: superAdminUser,
+          globalRole: 'super_admin',
+          onRefreshProfiles: vi.fn(),
+        })
+      );
+      await vi.waitFor(() => {
+        expect(screen.getByText('Hauwa Bello')).toBeInTheDocument();
+      });
+      expect(screen.getByRole('button', { name: /Export All System Data/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Make Super Admin/i })).toBeInTheDocument();
+      unmountSA();
+
+      fromSpy.mockRestore();
     });
   });
 });

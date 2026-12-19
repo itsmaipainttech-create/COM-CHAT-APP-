@@ -2,13 +2,16 @@ import React, { useEffect, useState } from 'react';
 import {
   CalendarClock,
   Camera,
+  Database,
   Download,
   ExternalLink,
   Fingerprint,
+  HelpCircle,
   IdCard,
   KeyRound,
   Lock,
   LogOut,
+  MessageSquarePlus,
   Moon,
   Phone,
   Save,
@@ -57,6 +60,8 @@ import {
   verifyAppLockPin,
 } from '../lib/appLock';
 import type { AppReleaseRecord, AppRole, Profile, UserPreferences } from '../types/database';
+import { exportPersonalDataBackup } from '../lib/dataExport';
+import { HelpFeedbackPanel, type HelpPanelTab } from './HelpFeedbackPanel';
 import { Avatar } from './Avatar';
 import { PWAInstallButton } from './PWAInstallButton';
 import { TransparentLogo } from './TransparentLogo';
@@ -121,6 +126,11 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
   const [pinSaving, setPinSaving] = useState(false);
   const [latestApk, setLatestApk] = useState<(AppReleaseRecord & { public_url: string }) | null>(null);
   const [fontPrefs, setFontPrefs] = useState(() => loadFontPreferences(currentUser.id));
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [helpInitialTab, setHelpInitialTab] = useState<HelpPanelTab>('ai');
+  const [exportingData, setExportingData] = useState(false);
+  const [exportProgress, setExportProgress] = useState<string | null>(null);
+  const [exportSummary, setExportSummary] = useState<string | null>(null);
 
   useEffect(() => {
     setFullName(currentUser.full_name);
@@ -344,6 +354,27 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
     }
     await navigator.clipboard?.writeText(window.location.origin);
     setStatusMsg('App link copied to clipboard.');
+  };
+
+  const handleExportMyData = async () => {
+    if (exportingData) return;
+    setExportingData(true);
+    setExportSummary(null);
+    setExportProgress('Starting backup...');
+    try {
+      const res = await exportPersonalDataBackup(currentUser, globalRole, (label) =>
+        setExportProgress(label)
+      );
+      setExportSummary(
+        `Saved ${res.fileName} (${formatFileSize(res.sizeBytes)}) — ${res.counts.conversations} chats, ${res.counts.messages} messages, ${res.counts.groups} groups, ${res.counts.localItems} saved hub/AI items.`
+      );
+      setStatusMsg('Your personal chat & data backup has been exported.');
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Could not export your data.');
+    } finally {
+      setExportingData(false);
+      setExportProgress(null);
+    }
   };
 
   return (
@@ -867,6 +898,78 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
           </div>
         )}
 
+        {/* Data Export & Backup (Every User: Student, Lecturer, Admin, Super Admin) */}
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-[#00A884] flex items-center justify-center shrink-0">
+                <Database className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-[#0B2348] dark:text-white">
+                  Export My Chats &amp; Data
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Download a personal JSON backup of your profile, chats, messages, groups, calls, notifications, and Student Hub items in case of app issues.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={exportingData}
+              onClick={() => void handleExportMyData()}
+              className="min-h-[42px] px-4 rounded-xl bg-[#087A45] hover:bg-[#066337] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              {exportingData ? exportProgress || 'Exporting...' : 'Export My Chats & Data'}
+            </button>
+          </div>
+          {exportSummary && (
+            <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 px-3 py-2 text-[11px] font-medium text-[#087A45] dark:text-emerald-300">
+              {exportSummary}
+            </div>
+          )}
+        </div>
+
+        {/* Help Center (Role-Scoped AI) & Feedback */}
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#E6F4EC] dark:bg-emerald-950/50 text-[#087A45] dark:text-[#00A884] flex items-center justify-center shrink-0">
+              <HelpCircle className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold text-[#0B2348] dark:text-white">
+                Help Center &amp; Feedback
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Ask the role-scoped Help AI anything about using the app, browse guides &amp; FAQs, or send feedback and bug reports.
+              </p>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setHelpInitialTab('ai');
+                setHelpOpen(true);
+              }}
+              className="min-h-[42px] px-4 rounded-xl bg-[#0B2348] hover:bg-[#133468] text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <HelpCircle className="w-4 h-4" /> Open Help &amp; AI Guide
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setHelpInitialTab('feedback');
+                setHelpOpen(true);
+              }}
+              className="min-h-[42px] px-4 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-[#007A33] dark:text-emerald-300 text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer hover:bg-emerald-100/80 dark:hover:bg-emerald-950/50"
+            >
+              <MessageSquarePlus className="w-4 h-4" /> Send Feedback
+            </button>
+          </div>
+        </div>
+
         {/* About, NACOSS Chapter Publisher & Developer Contact */}
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 text-center space-y-4">
           <div className="flex items-center justify-center gap-4">
@@ -1050,6 +1153,15 @@ export const ProfileSettingsPanel: React.FC<ProfileSettingsPanelProps> = ({
           </motion.div>
         )}
       </AnimatePresence>
+
+      <HelpFeedbackPanel
+        open={helpOpen}
+        initialTab={helpInitialTab}
+        currentUser={currentUser}
+        globalRole={globalRole}
+        onClose={() => setHelpOpen(false)}
+        onExportPersonalData={() => void handleExportMyData()}
+      />
     </div>
   );
 };

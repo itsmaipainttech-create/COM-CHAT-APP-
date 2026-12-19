@@ -48,6 +48,11 @@ import {
   superAdminDeleteUser,
 } from '../lib/supabase';
 import { compressImageForFastUpload } from '../lib/mediaSpeed';
+import {
+  exportSuperAdminFullBackup,
+  isFeedbackReportReason,
+  parseFeedbackReportReason,
+} from '../lib/dataExport';
 import { convertUploadedLogoToTransparentPng } from '../lib/logoTransparency';
 import { loadCachedChatMessages, saveCachedChatMessages } from '../lib/offlineChatCache';
 import { TransparentLogo } from './TransparentLogo';
@@ -177,6 +182,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [confirmAction, setConfirmAction] = useState<{ label: string; run: () => Promise<void> } | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [exportingAllData, setExportingAllData] = useState(false);
+  const [exportAllProgress, setExportAllProgress] = useState<string | null>(null);
+  const [exportAllSummary, setExportAllSummary] = useState<string | null>(null);
 
   // Departments CRUD state (Super Admin only)
   const [deptName, setDeptName] = useState('');
@@ -513,6 +521,81 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         : `Granted ${target.programme_level || ''} Admin role to ${target.full_name}.`
     );
     await loadAdminData();
+  };
+
+  const superAdminCount = useMemo(
+    () => users.filter((u) => u.roles.includes('super_admin')).length,
+    [users]
+  );
+
+  const toggleSuperAdminRole = async (target: UserWithRoles) => {
+    if (!isSuperAdmin) return;
+    setErrorMsg(null);
+    const currentlySuper = target.roles.includes('super_admin');
+    if (currentlySuper) {
+      if (target.id === currentUser.id) {
+        setErrorMsg('You cannot revoke your own Super Admin role.');
+        return;
+      }
+      if (superAdminCount <= 1) {
+        setErrorMsg('Cannot remove the last remaining Super Admin.');
+        return;
+      }
+    }
+
+    const { error } = currentlySuper
+      ? await supabase.from('user_roles').delete().eq('user_id', target.id).eq('role', 'super_admin')
+      : await supabase
+          .from('user_roles')
+          .upsert(
+            { user_id: target.id, role: 'super_admin', granted_by: currentUser.id },
+            { onConflict: 'user_id,role' }
+          );
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    await supabase.from('audit_logs').insert({
+      actor_id: currentUser.id,
+      action: currentlySuper ? 'revoke_super_admin' : 'grant_super_admin',
+      target_type: 'user_role',
+      target_id: target.id,
+    });
+
+    setFeedback(
+      currentlySuper
+        ? `Revoked Super Admin role from ${target.full_name}.`
+        : `${target.full_name} is now a Super Admin with full system access.`
+    );
+    await loadAdminData();
+    onRefreshProfiles();
+  };
+
+  const handleExportAllSystemData = async () => {
+    if (!isSuperAdmin || exportingAllData) return;
+    setErrorMsg(null);
+    setExportAllSummary(null);
+    setExportingAllData(true);
+    setExportAllProgress('Starting full system backup...');
+    try {
+      const res = await exportSuperAdminFullBackup(currentUser, globalRole, (label) =>
+        setExportAllProgress(label)
+      );
+      setExportAllSummary(
+        `Exported ${res.fileName} (${formatFileSize(res.sizeBytes)}) — ${res.totalRows.toLocaleString()} total records across ${Object.keys(res.tableCounts).length} tables.${
+          res.warnings.length > 0 ? ` (${res.warnings.length} skipped/limited)` : ''
+        }`
+      );
+      setFeedback('Full system backup exported successfully.');
+      await loadAdminData();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not export full system backup.');
+    } finally {
+      setExportingAllData(false);
+      setExportAllProgress(null);
+    }
   };
 
   const handleDeleteUserAccount = async (target: UserWithRoles) => {
@@ -1298,6 +1381,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </label>
         </div>
 
+        {/* Super Admin Full System Backup & Role Overview */}
+        {isSuperAdmin && (
+          <div className="rounded-2xl bg-gradient-to-r from-[#0B2348] to-[#007A33] text-white p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-extrabold flex items-center gap-2">
+                <Database className="w-4 h-4 text-[#FACC15] shrink-0" />
+                <span>Super Admin Full System Export ({superAdminCount} Super Admin{superAdminCount === 1 ? '' : 's'})</span>
+              </p>
+              <p className="text-[11px] text-white/85 mt-0.5">
+                Download every department, student, role, group, chat, message, document, call, status, report, feedback, roster, and audit log into one JSON backup.
+              </p>
+              {exportAllSummary && (
+                <p className="text-[11px] font-semibold text-[#FDE68A] mt-1.5">
+                  {exportAllSummary}
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={exportingAllData}
+              onClick={() => void handleExportAllSystemData()}
+              className="min-h-[42px] px-4 rounded-xl bg-[#FACC15] hover:bg-[#EAB308] disabled:opacity-60 text-[#052E16] text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              {exportingAllData ? exportAllProgress || 'Exporting...' : 'Export All System Data'}
+            </button>
+          </div>
+        )}
+
         {/* Workspace Scope Bar (Super Admin taps any Department & ND to view only its data; ND Admins stay locked to their scope) */}
         <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-emerald-200/80 dark:border-[#222D34] p-3.5 sm:p-4 space-y-3 shadow-2xs">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1556,6 +1668,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   <UserX className="w-3.5 h-3.5" /> Suspend
                                 </button>
                               )}
+                              {isSuperAdmin && (
+                                <button
+                                  type="button"
+                                  disabled={highest === 'super_admin' && superAdminCount <= 1}
+                                  onClick={() =>
+                                    setConfirmAction({
+                                      label:
+                                        highest === 'super_admin'
+                                          ? `Revoke Super Admin role from ${u.full_name}?`
+                                          : `Promote ${u.full_name} to SUPER ADMIN with FULL college-wide access?`,
+                                      run: () => toggleSuperAdminRole(u),
+                                    })
+                                  }
+                                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 ${
+                                    highest === 'super_admin'
+                                      ? 'border border-amber-300 text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30'
+                                      : 'bg-amber-500 hover:bg-amber-600 text-[#052E16]'
+                                  }`}
+                                >
+                                  <ShieldCheck className="w-3.5 h-3.5" />
+                                  {highest === 'super_admin' ? 'Revoke Super Admin' : 'Make Super Admin'}
+                                </button>
+                              )}
                               {isSuperAdmin && highest !== 'super_admin' && (
                                 <>
                                   <button
@@ -1597,51 +1732,107 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
-                <h3 className="text-sm font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
-                  <ShieldAlert className="w-4 h-4 text-red-600" /> Moderation Reports ({scopedReports.length})
-                </h3>
-                {scopedReports.length === 0 ? (
-                  <p className="text-xs text-slate-500">
-                    No moderation reports for the selected Department / ND filter.
-                  </p>
-                ) : (
-                  <div className="space-y-2.5 max-h-64 overflow-y-auto">
-                    {scopedReports.map((r) => (
-                      <div key={r.id} className="p-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-xs space-y-1.5">
-                        <div className="flex justify-between">
-                          <span className="font-bold">{r.reason}</span>
-                          <span className="capitalize text-slate-500">{r.report_status}</span>
-                        </div>
-                        {r.report_status === 'open' && (
-                          <div className="flex gap-2">
-                            <button
-                              type="button"
-                              onClick={() => void resolveReport(r.id, 'resolved')}
-                              className="px-2.5 py-1 rounded-lg bg-[#087A45] text-white font-semibold cursor-pointer"
-                            >
-                              Resolve
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void resolveReport(r.id, 'dismissed')}
-                              className="px-2.5 py-1 rounded-lg bg-slate-200 dark:bg-slate-700 font-semibold cursor-pointer"
-                            >
-                              Dismiss
-                            </button>
+            {(() => {
+              const moderationReports = scopedReports.filter((r) => !isFeedbackReportReason(r.reason));
+              const feedbackItems = scopedReports.filter((r) => isFeedbackReportReason(r.reason));
+              return (
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+                  <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+                    <h3 className="text-sm font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
+                      <ShieldAlert className="w-4 h-4 text-red-600" /> Moderation Reports ({moderationReports.length})
+                    </h3>
+                    {moderationReports.length === 0 ? (
+                      <p className="text-xs text-slate-500">
+                        No moderation reports for the selected Department / ND filter.
+                      </p>
+                    ) : (
+                      <div className="space-y-2.5 max-h-64 overflow-y-auto">
+                        {moderationReports.map((r) => (
+                          <div key={r.id} className="p-3 rounded-xl bg-[#F4F6F8] dark:bg-slate-800 text-xs space-y-1.5">
+                            <div className="flex justify-between gap-2">
+                              <span className="font-bold">{r.reason}</span>
+                              <span className="capitalize text-slate-500">{r.report_status}</span>
+                            </div>
+                            {r.details && (
+                              <p className="text-[11px] text-slate-600 dark:text-slate-300 line-clamp-3">{r.details}</p>
+                            )}
+                            {r.report_status === 'open' && (
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => void resolveReport(r.id, 'resolved')}
+                                  className="px-2.5 py-1 rounded-lg bg-[#087A45] text-white font-semibold cursor-pointer"
+                                >
+                                  Resolve
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void resolveReport(r.id, 'dismissed')}
+                                  className="px-2.5 py-1 rounded-lg bg-slate-200 dark:bg-slate-700 font-semibold cursor-pointer"
+                                >
+                                  Dismiss
+                                </button>
+                              </div>
+                            )}
                           </div>
-                        )}
+                        ))}
                       </div>
-                    ))}
+                    )}
                   </div>
-                )}
-              </div>
 
-              <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 space-y-3">
-                <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> Admin Audit Trail ({scopedAuditLogs.length})
-                </h3>
+                  <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+                    <h3 className="text-sm font-bold text-[#0B2348] dark:text-white flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-[#087A45]" /> User Feedback ({feedbackItems.length})
+                    </h3>
+                    {feedbackItems.length === 0 ? (
+                      <p className="text-xs text-slate-500">
+                        No user feedback submitted for the selected Department / ND filter yet.
+                      </p>
+                    ) : (
+                      <div className="space-y-2.5 max-h-64 overflow-y-auto">
+                        {feedbackItems.map((r) => {
+                          const parsed = parseFeedbackReportReason(r.reason);
+                          return (
+                            <div key={r.id} className="p-3 rounded-xl bg-emerald-50/70 dark:bg-slate-800 text-xs space-y-1.5 border border-emerald-100 dark:border-slate-700">
+                              <div className="flex justify-between gap-2">
+                                <span className="font-bold text-[#006B2E] dark:text-emerald-300">
+                                  {parsed.category}
+                                  {parsed.rating ? ` · ${parsed.rating}/5★` : ''}
+                                </span>
+                                <span className="capitalize text-slate-500">{r.report_status}</span>
+                              </div>
+                              <p className="text-[11px] text-slate-700 dark:text-slate-200 whitespace-pre-wrap break-words">
+                                {r.details}
+                              </p>
+                              {r.report_status === 'open' && (
+                                <div className="flex gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => void resolveReport(r.id, 'resolved')}
+                                    className="px-2.5 py-1 rounded-lg bg-[#087A45] text-white font-semibold cursor-pointer"
+                                  >
+                                    Mark Reviewed
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void resolveReport(r.id, 'dismissed')}
+                                    className="px-2.5 py-1 rounded-lg bg-slate-200 dark:bg-slate-700 font-semibold cursor-pointer"
+                                  >
+                                    Dismiss
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-[#222D34] p-4 space-y-3">
+                    <h3 className="text-sm font-bold text-[#0B2348] dark:text-[#E9EDEF] flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-[#087A45] dark:text-[#00A884]" /> Admin Audit Trail ({scopedAuditLogs.length})
+                    </h3>
                 {scopedAuditLogs.length === 0 ? (
                   <p className="text-xs text-slate-500">
                     No administrative actions logged for the selected Department / ND filter.
@@ -1654,10 +1845,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <span className="text-slate-500 dark:text-[#8696A0]">{new Date(l.created_at).toLocaleDateString()}</span>
                       </div>
                     ))}
-                  </div>
-                )}
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
+              );
+            })()}
           </>
         )}
 
