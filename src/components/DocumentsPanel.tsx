@@ -33,6 +33,7 @@ import { extractSupabaseErrorMessage, validateDocumentTitle } from '../lib/valid
 import {
   batchSignStorageUrls,
   compressImageForFastUpload,
+  fastStorageUpload,
   getCachedSignedUrl,
   signSingleStorageUrl,
   triggerFastDownloadLink,
@@ -152,10 +153,10 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
         // Ignore storage errors
       }
 
-      // Pre-warm signed URLs in one batch so document downloads open instantaneously
+      // Pre-warm signed URLs in parallel batches so document previews & downloads open instantaneously
       const pathsToWarm = loadedDocs.filter((d) => d.is_published).map((d) => d.storage_path);
       if (pathsToWarm.length > 0) {
-        void batchSignStorageUrls('documents', pathsToWarm, 3600);
+        void batchSignStorageUrls('documents', pathsToWarm, 7200);
       }
     } catch (err) {
       if (navigator.onLine) {
@@ -322,16 +323,18 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
         }
         if (upRes.error) throw upRes.error;
       } else if (selectedFile) {
-        const uploadFile = await compressImageForFastUpload(selectedFile);
+        const uploadFile = await compressImageForFastUpload(selectedFile, {
+          maxDimension: 1800,
+          quality: 0.85,
+          skipBelowBytes: 250 * 1024,
+        });
         const safeExt = uploadFile.name.split('.').pop() || 'pdf';
         const storagePath = `dept/${Date.now()}-${crypto.randomUUID().slice(0, 8)}.${safeExt}`;
 
-        const { error: uploadErr } = await supabase.storage
-          .from('documents')
-          .upload(storagePath, uploadFile, {
-            contentType: uploadFile.type || 'application/octet-stream',
-            cacheControl: '3600',
-          });
+        const { error: uploadErr } = await fastStorageUpload('documents', storagePath, uploadFile, {
+          contentType: uploadFile.type || 'application/octet-stream',
+          cacheControl: '86400',
+        });
         if (uploadErr) throw uploadErr;
 
         const insertPayload: Record<string, unknown> = {

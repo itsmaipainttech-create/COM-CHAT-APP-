@@ -72,6 +72,7 @@ import { extractSupabaseErrorMessage, isNetworkConnectivityError } from '../lib/
 import {
   batchSignStorageUrls,
   compressImageForFastUpload,
+  fastStorageUpload,
   getCachedSignedUrl,
   signSingleStorageUrl,
 } from '../lib/mediaSpeed';
@@ -339,6 +340,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const typingTimeoutsRef = useRef<Map<string, number>>(new Map());
   const flushingQueueRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const messagesRef = useRef<MessageRecord[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -520,12 +522,16 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     [globalRole, currentUser.is_lecturer, conversation.group?.is_announcement_group, isGroupAdmin]
   );
 
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
   const refreshConvTimerRef = useRef<number | null>(null);
   const debouncedRefreshConversations = useCallback(() => {
     if (refreshConvTimerRef.current) window.clearTimeout(refreshConvTimerRef.current);
     refreshConvTimerRef.current = window.setTimeout(() => {
       onRefreshConversations();
-    }, 350);
+    }, 120);
   }, [onRefreshConversations]);
 
   useEffect(() => {
@@ -647,7 +653,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
     if (paths.length === 0) return;
 
-    const resolved = await batchSignStorageUrls('chat-media', paths, 3600);
+    const resolved = await batchSignStorageUrls('chat-media', paths, 7200);
     if (Object.keys(resolved).length > 0) {
       setSignedUrls((prev) => ({ ...prev, ...resolved }));
     }
@@ -895,16 +901,99 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
   }, [isOnline, flushOfflineQueue]);
 
-  // Incremental Realtime messages, reactions, receipts, and typing broadcast
+  // Incremental Realtime messages (dual-lane: instant Broadcast + postgres_changes),
+  // scoped reactions/receipts, and typing indicator
   useEffect(() => {
+    const mergeIncomingMessage = (incoming: MessageRecord) => {
+      if (localClearedAtRef.current && incoming.created_at <= localClearedAtRef.current) {
+        return;
+      }
+      setMessages((prev) => {
+        const idx = prev.findIndex(
+          (m) =>
+            m.id === incoming.id ||
+            (incoming.client_msg_id &&
+              (m.client_msg_id === incoming.client_msg_id || m.id === incoming.client_msg_id))
+        );
+        if (idx >= 0) {
+          const existing = prev[idx];
+          const copy = [...prev];
+          copy[idx] = {
+            ...existing,
+            ...incoming,
+            sender: incoming.sender || existing.sender,
+            attachments:
+              incoming.attachments && incoming.attachments.length > 0
+                ? incoming.attachments
+                : existing.attachments || [],
+            reactions:
+              incoming.reactions && incoming.reactions.length > 0
+                ? incoming.reactions
+                : existing.reactions || [],
+            receipts:
+              incoming.receipts && incoming.receipts.length > 0
+                ? incoming.receipts
+                : existing.receipts || [],
+            local_status: undefined,
+          };
+          return copy;
+        }
+        return [...prev, incoming];
+      });
+    };
+
+    const acknowledgeIncoming = (msgId: string, senderId: string) => {
+      if (senderId === currentUser.id || !isOnline || msgId.startsWith('temp-')) return;
+      const nowIso = new Date().toISOString();
+      void supabase.from('message_receipts').upsert(
+        {
+          message_id: msgId,
+          user_id: currentUser.id,
+          delivered_at: nowIso,
+          read_at: nowIso,
+        },
+        { onConflict: 'message_id,user_id' }
+      );
+      void supabase
+        .from('notifications')
+        .update({ is_read: true, read_at: nowIso })
+        .eq('recipient_id', currentUser.id)
+        .eq('entity_id', conversation.id)
+        .eq('is_read', false);
+    };
+
+    const resolveKnownSender = (senderId: string): Profile | undefined => {
+      if (senderId === currentUser.id) return currentUser;
+      if (conversation.other_user?.id === senderId) return conversation.other_user;
+      return mentionCandidates.find((p) => p.id === senderId);
+    };
+
     const channel = supabase
-      .channel(`chat:${conversation.id}`)
+      .channel(`chat:${conversation.id}`, {
+        config: { broadcast: { self: false } },
+      })
+      .on('broadcast', { event: 'new-message' }, ({ payload }) => {
+        const incoming = payload as MessageRecord | undefined;
+        if (!incoming?.id || incoming.conversation_id !== conversation.id) return;
+        mergeIncomingMessage(incoming);
+        if (incoming.attachments && incoming.attachments.length > 0) {
+          void resolveAttachmentUrls([incoming]);
+        }
+        acknowledgeIncoming(incoming.id, incoming.sender_id);
+        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 15);
+        debouncedRefreshConversations();
+      })
       .on(
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'messages', filter: `conversation_id=eq.${conversation.id}` },
         async (payload) => {
-          const inserted = payload.new as { id?: string; client_msg_id?: string | null; sender_id?: string; created_at?: string };
-          if (!inserted?.id) return;
+          const inserted = payload.new as Partial<MessageRecord> & {
+            id?: string;
+            client_msg_id?: string | null;
+            sender_id?: string;
+            created_at?: string;
+          };
+          if (!inserted?.id || !inserted.sender_id) return;
           if (
             localClearedAtRef.current &&
             inserted.created_at &&
@@ -913,6 +1002,54 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             return;
           }
 
+          // Fast path: render text messages IMMEDIATELY without waiting for a SELECT roundtrip
+          const cachedSender = resolveKnownSender(inserted.sender_id);
+          const isFastText =
+            (inserted.message_type === 'text' || !inserted.message_type) &&
+            typeof inserted.body === 'string';
+
+          const alreadyPresent = messagesRef.current.some(
+            (m) =>
+              m.id === inserted.id ||
+              (inserted.client_msg_id &&
+                (m.client_msg_id === inserted.client_msg_id || m.id === inserted.client_msg_id))
+          );
+
+          if (isFastText && !alreadyPresent) {
+            const fastMsg: MessageRecord = {
+              id: inserted.id,
+              conversation_id: conversation.id,
+              sender_id: inserted.sender_id,
+              message_type: 'text',
+              body: inserted.body || '',
+              reply_to_message_id: inserted.reply_to_message_id || null,
+              forwarded_from_message_id: inserted.forwarded_from_message_id || null,
+              is_edited: Boolean(inserted.is_edited),
+              edited_at: inserted.edited_at || null,
+              is_deleted_for_everyone: Boolean(inserted.is_deleted_for_everyone),
+              deleted_at: inserted.deleted_at || null,
+              client_msg_id: inserted.client_msg_id || null,
+              expires_at: inserted.expires_at || null,
+              created_at: inserted.created_at || new Date().toISOString(),
+              sender: cachedSender,
+              attachments: [],
+              reactions: [],
+              receipts: [],
+            };
+            mergeIncomingMessage(fastMsg);
+            acknowledgeIncoming(fastMsg.id, fastMsg.sender_id);
+            setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 15);
+            debouncedRefreshConversations();
+            // Skip extra SELECT completely if we already know the sender!
+            if (cachedSender) return;
+          } else if (isFastText && alreadyPresent) {
+            // Already delivered via instant Broadcast or optimistic send — no redundant query needed!
+            acknowledgeIncoming(inserted.id, inserted.sender_id);
+            debouncedRefreshConversations();
+            return;
+          }
+
+          // Background hydrate for attachments or unknown sender profiles
           const { data: fullMsg } = await supabase
             .from('messages')
             .select(
@@ -927,45 +1064,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
           if (fullMsg) {
             const msgRecord = fullMsg as MessageRecord;
-            if (localClearedAtRef.current && msgRecord.created_at <= localClearedAtRef.current) {
-              return;
+            mergeIncomingMessage(msgRecord);
+            if (msgRecord.attachments && msgRecord.attachments.length > 0) {
+              void resolveAttachmentUrls([msgRecord]);
             }
-            await resolveAttachmentUrls([msgRecord]);
-            setMessages((prev) => {
-              const idx = prev.findIndex(
-                (m) =>
-                  m.id === msgRecord.id ||
-                  (msgRecord.client_msg_id && (m.client_msg_id === msgRecord.client_msg_id || m.id === msgRecord.client_msg_id))
-              );
-              if (idx >= 0) {
-                const copy = [...prev];
-                copy[idx] = msgRecord;
-                return copy;
-              }
-              return [...prev, msgRecord];
-            });
-
-            if (msgRecord.sender_id !== currentUser.id && isOnline) {
-              const nowIso = new Date().toISOString();
-              await Promise.all([
-                supabase.from('message_receipts').upsert(
-                  {
-                    message_id: msgRecord.id,
-                    user_id: currentUser.id,
-                    delivered_at: nowIso,
-                    read_at: nowIso,
-                  },
-                  { onConflict: 'message_id,user_id' }
-                ),
-                supabase
-                  .from('notifications')
-                  .update({ is_read: true, read_at: nowIso })
-                  .eq('recipient_id', currentUser.id)
-                  .eq('entity_id', conversation.id)
-                  .eq('is_read', false),
-              ]);
-            }
-            setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 30);
+            acknowledgeIncoming(msgRecord.id, msgRecord.sender_id);
+            setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 15);
           }
           debouncedRefreshConversations();
         }
@@ -999,7 +1103,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         async (payload) => {
           const row = (payload.new || payload.old) as { message_id?: string } | undefined;
           const msgId = row?.message_id;
-          if (!msgId) return;
+          // Ignore reactions belonging to other conversations to prevent wasted queries
+          if (!msgId || !messagesRef.current.some((m) => m.id === msgId)) return;
           const { data: reactions } = await supabase
             .from('message_reactions')
             .select('*')
@@ -1021,6 +1126,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             read_at?: string | null;
           };
           if (!receipt?.message_id || !receipt?.user_id) return;
+          if (!messagesRef.current.some((m) => m.id === receipt.message_id)) return;
           setMessages((prev) =>
             prev.map((m) => {
               if (m.id !== receipt.message_id) return m;
@@ -1066,7 +1172,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       void supabase.removeChannel(channel);
       typingChannelRef.current = null;
     };
-  }, [conversation.id, currentUser.id, debouncedRefreshConversations, isOnline, resolveAttachmentUrls]);
+  }, [
+    conversation.id,
+    conversation.other_user,
+    currentUser,
+    debouncedRefreshConversations,
+    isOnline,
+    mentionCandidates,
+    resolveAttachmentUrls,
+  ]);
 
   const autoResizeComposer = useCallback((el: HTMLTextAreaElement | null) => {
     if (!el) return;
@@ -1189,6 +1303,14 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               m.id === clientMsgId || m.client_msg_id === clientMsgId ? realMsg : m
             )
           );
+          // Instant peer delivery over WebSocket Broadcast (<50ms, skips extra SELECT roundtrip)
+          if (typingChannelRef.current) {
+            void typingChannelRef.current.send({
+              type: 'broadcast',
+              event: 'new-message',
+              payload: realMsg,
+            });
+          }
         }
 
         // Skip loud push notifications if Silent Send was enabled
@@ -1804,7 +1926,6 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       return;
     }
 
-    setSending(true);
     setShowAttachMenu(false);
     setErrorMsg(null);
 
@@ -1820,7 +1941,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     const currentReply = replyTo;
     setReplyTo(null);
 
-    // Show optimistic media bubble immediately
+    // Show optimistic media bubble immediately (does NOT lock composer so users can keep chatting)
     const optimisticMediaMsg: MessageRecord = {
       id: tempId,
       conversation_id: conversation.id,
@@ -1853,14 +1974,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     setMessages((prev) => [...prev, optimisticMediaMsg]);
     setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 15);
 
+    let keepLocalUrl = false;
     try {
       const file = msgType === 'image' ? await compressImageForFastUpload(rawFile) : rawFile;
       const ext = file.name.split('.').pop() || 'bin';
       const storagePath = `${conversation.id}/${currentUser.id}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}.${ext}`;
 
-      const { error: uploadErr } = await supabase.storage.from('chat-media').upload(storagePath, file, {
+      const { error: uploadErr } = await fastStorageUpload('chat-media', storagePath, file, {
         contentType: file.type || 'application/octet-stream',
-        cacheControl: '3600',
+        cacheControl: '86400',
       });
       if (uploadErr) throw uploadErr;
 
@@ -1897,10 +2019,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         .single();
       if (attErr) throw attErr;
 
-      const signed = await signSingleStorageUrl('chat-media', storagePath, 3600);
-      if (signed) {
-        setSignedUrls((prev) => ({ ...prev, [storagePath]: signed }));
-      }
+      // Keep local preview URL active immediately (zero flash!) while caching signed URL in background
+      keepLocalUrl = true;
+      setSignedUrls((prev) => ({ ...prev, [storagePath]: localPreviewUrl }));
 
       const realMsg: MessageRecord = {
         ...(insertedMsg as MessageRecord),
@@ -1909,13 +2030,32 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         receipts: [],
       };
       setMessages((prev) => prev.map((m) => (m.id === tempId ? realMsg : m)));
+
+      // Broadcast media message immediately so peers see it in <100ms
+      if (typingChannelRef.current) {
+        void typingChannelRef.current.send({
+          type: 'broadcast',
+          event: 'new-message',
+          payload: realMsg,
+        });
+      }
+
+      // Sign & warm CDN URL in background without delaying message confirmation
+      void signSingleStorageUrl('chat-media', storagePath, 7200).then((signed) => {
+        if (signed) {
+          setSignedUrls((prev) => ({ ...prev, [storagePath]: signed }));
+        }
+        window.setTimeout(() => URL.revokeObjectURL(localPreviewUrl), 1500);
+      });
+
       debouncedRefreshConversations();
     } catch (err) {
       setMessages((prev) => prev.filter((m) => m.id !== tempId));
       setErrorMsg(err instanceof Error ? err.message : 'Attachment upload failed.');
     } finally {
-      URL.revokeObjectURL(localPreviewUrl);
-      setSending(false);
+      if (!keepLocalUrl) {
+        URL.revokeObjectURL(localPreviewUrl);
+      }
     }
   };
 

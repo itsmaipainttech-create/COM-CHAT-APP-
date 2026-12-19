@@ -722,7 +722,7 @@ export default function App() {
       if (convDebounceRef.current) window.clearTimeout(convDebounceRef.current);
       convDebounceRef.current = window.setTimeout(() => {
         void loadConversations(authUserId);
-      }, 300);
+      }, 120);
     };
 
     const convChannel = supabase

@@ -103,9 +103,11 @@ import {
   verifyAppLockPin,
 } from '../lib/appLock';
 import {
+  batchSignStorageUrls,
   clearSignedUrlCache,
   compressImageForFastUpload,
   compressStatusImageFast,
+  fastStorageUpload,
   getCachedSignedUrl,
   setCachedSignedUrl,
 } from '../lib/mediaSpeed';
@@ -3571,4 +3573,84 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       removeSpy.mockRestore();
     });
   });
+
+  describe('Messaging, Upload & Download Speed Optimizations', () => {
+    it('persists signed URLs to localStorage across cache reloads and clears cleanly', async () => {
+      vi.useFakeTimers();
+      try {
+        clearSignedUrlCache();
+        setCachedSignedUrl('documents', 'dept/fast-note.pdf', 'https://cdn.example.com/fast-note.pdf', 3_600_000);
+        vi.advanceTimersByTime(250);
+
+        const raw = window.localStorage.getItem('zacast_signed_url_cache_v1');
+        expect(raw).toBeTruthy();
+        expect(raw).toContain('https://cdn.example.com/fast-note.pdf');
+        expect(getCachedSignedUrl('documents', 'dept/fast-note.pdf')).toBe('https://cdn.example.com/fast-note.pdf');
+
+        clearSignedUrlCache();
+        expect(window.localStorage.getItem('zacast_signed_url_cache_v1')).toBeNull();
+        expect(getCachedSignedUrl('documents', 'dept/fast-note.pdf')).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('serves cached entries without refetching and batches uncached paths in parallel via batchSignStorageUrls', async () => {
+      clearSignedUrlCache();
+      setCachedSignedUrl('chat-attachments', 'cached/a.jpg', 'https://cdn.example.com/a.jpg', 3_600_000);
+
+      const createSignedUrls = vi.fn().mockImplementation(async (slice: string[]) => ({
+        data: slice.map((p) => ({ path: p, signedUrl: `https://cdn.example.com/${p}` })),
+        error: null,
+      }));
+      const storageSpy = vi.spyOn(supabase.storage, 'from').mockReturnValue({
+        createSignedUrls,
+      } as never);
+
+      const uncachedPaths = Array.from({ length: 65 }, (_, i) => `uncached/${i}.jpg`);
+      const resolved = await batchSignStorageUrls(
+        'chat-attachments',
+        ['cached/a.jpg', ...uncachedPaths],
+        7200
+      );
+
+      expect(resolved['cached/a.jpg']).toBe('https://cdn.example.com/a.jpg');
+      expect(resolved['uncached/0.jpg']).toBe('https://cdn.example.com/uncached/0.jpg');
+      expect(resolved['uncached/64.jpg']).toBe('https://cdn.example.com/uncached/64.jpg');
+      expect(createSignedUrls).toHaveBeenCalledTimes(2);
+      expect(createSignedUrls.mock.calls[0][1]).toBe(7200);
+      expect(createSignedUrls.mock.calls[1][1]).toBe(7200);
+      expect(createSignedUrls.mock.calls.flatMap((c) => c[0] as string[])).not.toContain('cached/a.jpg');
+
+      storageSpy.mockRestore();
+      clearSignedUrlCache();
+    });
+
+    it('retries transient network errors once and sets 24h CDN cacheControl in fastStorageUpload', async () => {
+      const upload = vi
+        .fn()
+        .mockResolvedValueOnce({ data: null, error: { message: 'Failed to fetch (network drop)' } })
+        .mockResolvedValueOnce({ data: { path: 'conv/photo.webp' }, error: null });
+
+      const storageSpy = vi.spyOn(supabase.storage, 'from').mockReturnValue({
+        upload,
+      } as never);
+
+      const file = new File([new Uint8Array(64)], 'photo.webp', { type: 'image/webp' });
+      const res = await fastStorageUpload('chat-attachments', 'conv/photo.webp', file);
+
+      expect(res.error).toBeNull();
+      expect(upload).toHaveBeenCalledTimes(2);
+      expect(upload.mock.calls[0][2]).toEqual(
+        expect.objectContaining({
+          cacheControl: '86400',
+          contentType: 'image/webp',
+          upsert: false,
+        })
+      );
+
+      storageSpy.mockRestore();
+    });
+  });
 });
+
