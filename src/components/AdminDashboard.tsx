@@ -11,9 +11,11 @@ import {
   Database,
   Download,
   Edit3,
+  FileArchive,
   FlaskConical,
   GraduationCap,
   HardDrive,
+  RefreshCw,
   Link2,
   Mic,
   Play,
@@ -53,6 +55,14 @@ import {
   isFeedbackReportReason,
   parseFeedbackReportReason,
 } from '../lib/dataExport';
+import {
+  deleteSourceArchive,
+  downloadSourceArchive,
+  fetchSourceArchiveStatus,
+  generateSourceArchive,
+  syncSourceArchiveToSupabase,
+  type SourceArchiveInfo,
+} from '../lib/sourceArchive';
 import { convertUploadedLogoToTransparentPng } from '../lib/logoTransparency';
 import { loadCachedChatMessages, saveCachedChatMessages } from '../lib/offlineChatCache';
 import { TransparentLogo } from './TransparentLogo';
@@ -185,6 +195,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [exportingAllData, setExportingAllData] = useState(false);
   const [exportAllProgress, setExportAllProgress] = useState<string | null>(null);
   const [exportAllSummary, setExportAllSummary] = useState<string | null>(null);
+  const [sourceArchive, setSourceArchive] = useState<SourceArchiveInfo | null>(null);
+  const [sourceBucketReady, setSourceBucketReady] = useState(false);
+  const [loadingSourceArchive, setLoadingSourceArchive] = useState(false);
+  const [sourceArchiveBusy, setSourceArchiveBusy] = useState<'generate' | 'download' | 'sync' | 'delete' | null>(null);
 
   // Departments CRUD state (Super Admin only)
   const [deptName, setDeptName] = useState('');
@@ -346,6 +360,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     void loadAdminData();
   }, [loadAdminData]);
+
+  const loadSourceArchiveStatus = useCallback(async () => {
+    if (!isSuperAdmin) return;
+    setLoadingSourceArchive(true);
+    try {
+      const res = await fetchSourceArchiveStatus(globalRole);
+      setSourceArchive(res.info);
+      setSourceBucketReady(res.supabaseBucketReady);
+    } finally {
+      setLoadingSourceArchive(false);
+    }
+  }, [isSuperAdmin, globalRole]);
+
+  useEffect(() => {
+    if (isSuperAdmin) {
+      void loadSourceArchiveStatus();
+    }
+  }, [isSuperAdmin, loadSourceArchiveStatus]);
 
   // Sync lecturer create form defaults & filter to current workspace selection
   useEffect(() => {
@@ -595,6 +627,76 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     } finally {
       setExportingAllData(false);
       setExportAllProgress(null);
+    }
+  };
+
+  const handleGenerateSourceZip = async () => {
+    if (!isSuperAdmin || sourceArchiveBusy) return;
+    setErrorMsg(null);
+    setSourceArchiveBusy('generate');
+    try {
+      const info = await generateSourceArchive(globalRole);
+      setSourceArchive(info);
+      setFeedback(
+        `Source code ZIP ready (${info.fileCount.toLocaleString()} files · ${formatFileSize(info.sizeBytes)}). Secrets (.env) and node_modules are excluded.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to build source code ZIP.');
+    } finally {
+      setSourceArchiveBusy(null);
+    }
+  };
+
+  const handleDownloadSourceZip = async () => {
+    if (!isSuperAdmin || !sourceArchive || sourceArchiveBusy) return;
+    setErrorMsg(null);
+    setSourceArchiveBusy('download');
+    try {
+      await downloadSourceArchive(globalRole, sourceArchive.source);
+      setFeedback(`Downloading ${sourceArchive.fileName}...`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not download source code ZIP.');
+    } finally {
+      setSourceArchiveBusy(null);
+    }
+  };
+
+  const handleSyncSourceZipToSupabase = async () => {
+    if (!isSuperAdmin || sourceArchiveBusy) return;
+    setErrorMsg(null);
+    setSourceArchiveBusy('sync');
+    try {
+      await syncSourceArchiveToSupabase(globalRole);
+      await loadSourceArchiveStatus();
+      setFeedback('Source code ZIP uploaded to your private Supabase Storage bucket (Super Admin only).');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not sync source code ZIP to Supabase.');
+    } finally {
+      setSourceArchiveBusy(null);
+    }
+  };
+
+  const handleDeleteSourceZip = async () => {
+    if (!isSuperAdmin || sourceArchiveBusy) return;
+    setErrorMsg(null);
+    setSourceArchiveBusy('delete');
+    try {
+      const res = await deleteSourceArchive(globalRole);
+      setSourceArchive(null);
+      setFeedback(
+        res.deletedServer || res.deletedSupabase
+          ? 'Source code ZIP archive has been permanently deleted.'
+          : 'No stored archive remained to delete.'
+      );
+      await supabase.from('audit_logs').insert({
+        actor_id: currentUser.id,
+        action: 'source_archive_deleted',
+        target_type: 'system',
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not delete source code ZIP.');
+    } finally {
+      setSourceArchiveBusy(null);
     }
   };
 
@@ -1383,30 +1485,136 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         {/* Super Admin Full System Backup & Role Overview */}
         {isSuperAdmin && (
-          <div className="rounded-2xl bg-gradient-to-r from-[#0B2348] to-[#007A33] text-white p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
-            <div className="min-w-0">
-              <p className="text-xs sm:text-sm font-extrabold flex items-center gap-2">
-                <Database className="w-4 h-4 text-[#FACC15] shrink-0" />
-                <span>Super Admin Full System Export ({superAdminCount} Super Admin{superAdminCount === 1 ? '' : 's'})</span>
-              </p>
-              <p className="text-[11px] text-white/85 mt-0.5">
-                Download every department, student, role, group, chat, message, document, call, status, report, feedback, roster, and audit log into one JSON backup.
-              </p>
-              {exportAllSummary && (
-                <p className="text-[11px] font-semibold text-[#FDE68A] mt-1.5">
-                  {exportAllSummary}
+          <div className="space-y-3">
+            <div className="rounded-2xl bg-gradient-to-r from-[#0B2348] to-[#007A33] text-white p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-extrabold flex items-center gap-2">
+                  <Database className="w-4 h-4 text-[#FACC15] shrink-0" />
+                  <span>Super Admin Full System Export ({superAdminCount} Super Admin{superAdminCount === 1 ? '' : 's'})</span>
                 </p>
-              )}
+                <p className="text-[11px] text-white/85 mt-0.5">
+                  Download every department, student, role, group, chat, message, document, call, status, report, feedback, roster, and audit log into one JSON backup.
+                </p>
+                {exportAllSummary && (
+                  <p className="text-[11px] font-semibold text-[#FDE68A] mt-1.5">
+                    {exportAllSummary}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={exportingAllData}
+                onClick={() => void handleExportAllSystemData()}
+                className="min-h-[42px] px-4 rounded-xl bg-[#FACC15] hover:bg-[#EAB308] disabled:opacity-60 text-[#052E16] text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                {exportingAllData ? exportAllProgress || 'Exporting...' : 'Export All System Data'}
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={exportingAllData}
-              onClick={() => void handleExportAllSystemData()}
-              className="min-h-[42px] px-4 rounded-xl bg-[#FACC15] hover:bg-[#EAB308] disabled:opacity-60 text-[#052E16] text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
-            >
-              <Download className="w-4 h-4" />
-              {exportingAllData ? exportAllProgress || 'Exporting...' : 'Export All System Data'}
-            </button>
+
+            {/* Full App Source Code ZIP (Super Admin Only) */}
+            <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-emerald-200 dark:border-[#222D34] p-4 flex flex-col gap-3 shadow-2xs">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-[#E6F4EC] dark:bg-[#005C4B]/40 text-[#007A33] dark:text-[#00A884] flex items-center justify-center shrink-0">
+                    <FileArchive className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs sm:text-sm font-extrabold text-[#0B2348] dark:text-white">
+                      Full App Source Code ZIP (Super Admin Only)
+                    </p>
+                    {loadingSourceArchive ? (
+                      <p className="text-[11px] text-slate-500 dark:text-[#8696A0]">Checking stored archive...</p>
+                    ) : sourceArchive ? (
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 break-words">
+                        <span className="font-semibold">{sourceArchive.fileName}</span> · {formatFileSize(sourceArchive.sizeBytes)}
+                        {sourceArchive.fileCount > 0 ? ` · ${sourceArchive.fileCount.toLocaleString()} files` : ''} ·{' '}
+                        {new Date(sourceArchive.createdAt).toLocaleString()}
+                        {sourceArchive.syncedToSupabase
+                          ? ' · Synced in Supabase'
+                          : ' · Server archive'}
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-[#8696A0]">
+                        No source code ZIP is currently stored. Click Build Source ZIP to package the full app (excludes .env secrets, node_modules, and dist).
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {sourceArchive ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={Boolean(sourceArchiveBusy)}
+                      onClick={() => void handleDownloadSourceZip()}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-[#007A33] hover:bg-[#006128] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {sourceArchiveBusy === 'download' ? 'Downloading...' : 'Download Source ZIP'}
+                    </button>
+                    {sourceArchive.source === 'server' && (
+                      <button
+                        type="button"
+                        disabled={Boolean(sourceArchiveBusy)}
+                        onClick={() => void handleSyncSourceZipToSupabase()}
+                        title={
+                          sourceBucketReady
+                            ? 'Save a private Super Admin-only copy in Supabase Storage'
+                            : 'Run migration 008_source_archive_storage.sql to enable private Supabase Storage'
+                        }
+                        className="min-h-[38px] px-3.5 rounded-xl bg-[#0B2348] hover:bg-[#081a36] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        {sourceArchiveBusy === 'sync'
+                          ? 'Syncing...'
+                          : sourceArchive.syncedToSupabase
+                            ? 'Re-Sync to Supabase'
+                            : 'Save to Supabase'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={Boolean(sourceArchiveBusy)}
+                      onClick={() => void handleGenerateSourceZip()}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-slate-100 dark:bg-[#202C33] hover:bg-slate-200 dark:hover:bg-[#2A3942] disabled:opacity-60 text-slate-800 dark:text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${sourceArchiveBusy === 'generate' ? 'animate-spin' : ''}`} />
+                      {sourceArchiveBusy === 'generate' ? 'Rebuilding...' : 'Rebuild ZIP'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(sourceArchiveBusy)}
+                      onClick={() =>
+                        setConfirmAction({
+                          label: `Permanently delete ${sourceArchive.fileName}? You can rebuild a fresh ZIP later if needed.`,
+                          run: handleDeleteSourceZip,
+                        })
+                      }
+                      className="min-h-[38px] px-3.5 rounded-xl bg-red-50 dark:bg-red-950/50 hover:bg-red-100 dark:hover:bg-red-900/50 text-red-600 dark:text-red-300 border border-red-200 dark:border-red-900 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {sourceArchiveBusy === 'delete' ? 'Deleting...' : 'Delete Source ZIP'}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={Boolean(sourceArchiveBusy)}
+                    onClick={() => void handleGenerateSourceZip()}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-[#007A33] hover:bg-[#006128] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <FileArchive className="w-3.5 h-3.5" />
+                    {sourceArchiveBusy === 'generate' ? 'Building ZIP...' : 'Build Source ZIP'}
+                  </button>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-[#8696A0]">
+                Protected strictly for Super Admins. Excludes private <code className="font-mono">.env</code> secrets, keystores, <code className="font-mono">node_modules</code>, and build caches. Optional Supabase Storage backup uses migration <code className="font-mono">008_source_archive_storage.sql</code>.
+              </p>
+            </div>
           </div>
         )}
 

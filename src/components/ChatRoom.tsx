@@ -172,6 +172,7 @@ import type {
 import { Avatar } from './Avatar';
 import { TransparentLogo } from './TransparentLogo';
 import { VoiceMessagePlayer } from './VoiceMessagePlayer';
+import { DocumentPreviewModal, type PreviewableDocument } from './DocumentPreviewModal';
 
 interface ChatRoomProps {
   conversation: ConversationSummary;
@@ -221,6 +222,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
+  const [previewAttachment, setPreviewAttachment] = useState<PreviewableDocument | null>(null);
   const [composerText, setComposerText] = useState('');
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -3395,13 +3397,27 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                           const url = signedUrls[att.storage_path];
                           if (att.mime_type?.startsWith('image/') && url) {
                             return (
-                              <a key={att.id} href={url} target="_blank" rel="noreferrer" className="block mb-1.5">
+                              <button
+                                key={att.id}
+                                type="button"
+                                onClick={() =>
+                                  setPreviewAttachment({
+                                    title: att.file_name,
+                                    fileName: att.file_name,
+                                    url,
+                                    mimeType: att.mime_type,
+                                    fileSizeBytes: att.file_size_bytes,
+                                  })
+                                }
+                                aria-label={`Open image ${att.file_name}`}
+                                className="block mb-1.5 cursor-pointer text-left"
+                              >
                                 <img
                                   src={url}
                                   alt={att.file_name}
                                   className="rounded-xl max-h-64 w-auto object-cover"
                                 />
-                              </a>
+                              </button>
                             );
                           }
                           if (att.mime_type?.startsWith('video/') && url) {
@@ -3443,23 +3459,38 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                             );
                           }
                           return (
-                            <a
+                            <button
                               key={att.id}
-                              href={url}
-                              target="_blank"
-                              rel="noreferrer"
-                              download={att.file_name}
-                              className="flex items-center gap-2.5 p-2 rounded-xl bg-black/5 dark:bg-white/10 mb-1.5 hover:bg-black/10 transition-colors"
+                              type="button"
+                              onClick={() =>
+                                setPreviewAttachment({
+                                  title: att.file_name,
+                                  fileName: att.file_name,
+                                  url,
+                                  mimeType: att.mime_type,
+                                  fileSizeBytes: att.file_size_bytes,
+                                })
+                              }
+                              aria-label={`Open ${att.file_name}`}
+                              className="w-full text-left flex items-center gap-2.5 p-2 rounded-xl bg-black/5 dark:bg-white/10 mb-1.5 hover:bg-black/10 dark:hover:bg-white/15 transition-colors cursor-pointer"
                             >
                               <FileText className="w-5 h-5 text-[#0B2348] dark:text-emerald-300 shrink-0" />
                               <div className="min-w-0 flex-1">
                                 <p className="text-xs font-medium truncate">{att.file_name}</p>
                                 <p className="text-[10px] text-slate-500 dark:text-slate-400">
-                                  {formatFileSize(att.file_size_bytes)}
+                                  {formatFileSize(att.file_size_bytes)} · Tap to open
                                 </p>
                               </div>
-                              <Download className="w-4 h-4 shrink-0 text-slate-500" />
-                            </a>
+                              <a
+                                href={url}
+                                download={att.file_name}
+                                onClick={(e) => e.stopPropagation()}
+                                aria-label={`Download ${att.file_name}`}
+                                className="p-1.5 rounded-lg hover:bg-black/10 dark:hover:bg-white/10 shrink-0"
+                              >
+                                <Download className="w-4 h-4 text-slate-500" />
+                              </a>
+                            </button>
                           );
                         })}
 
@@ -5820,6 +5851,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           </motion.div>
         )}
       </AnimatePresence>
+
+      <DocumentPreviewModal
+        doc={previewAttachment}
+        onClose={() => setPreviewAttachment(null)}
+      />
     </div>
   );
 };

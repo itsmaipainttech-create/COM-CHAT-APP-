@@ -1,12 +1,17 @@
 import 'dotenv/config';
+import { execFile } from 'child_process';
 import crypto from 'crypto';
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { promisify } from 'util';
 import { createClient } from '@supabase/supabase-js';
 import { GoogleGenAI, Modality, ThinkingLevel, type LiveServerMessage } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
+
+const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1085,6 +1090,218 @@ async function createServer() {
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Unable to resolve sign-in identity.',
+      });
+    }
+  });
+
+  // Super Admin-only Full Source Code ZIP archive management
+  const SOURCE_ARCHIVE_DIR = path.resolve(__dirname, '.private_archives');
+  const SOURCE_ARCHIVE_FILENAME = 'zacast-student-connect-source.zip';
+  const SOURCE_ARCHIVE_PATH = path.join(SOURCE_ARCHIVE_DIR, SOURCE_ARCHIVE_FILENAME);
+  const SOURCE_ARCHIVE_META_PATH = path.join(SOURCE_ARCHIVE_DIR, 'meta.json');
+
+  interface SourceArchiveMeta {
+    fileName: string;
+    sizeBytes: number;
+    fileCount: number;
+    createdAt: string;
+    checksumSha256: string;
+  }
+
+  function readSourceArchiveMeta(): SourceArchiveMeta | null {
+    try {
+      if (!fs.existsSync(SOURCE_ARCHIVE_PATH) || !fs.existsSync(SOURCE_ARCHIVE_META_PATH)) {
+        return null;
+      }
+      const stat = fs.statSync(SOURCE_ARCHIVE_PATH);
+      const parsed = JSON.parse(fs.readFileSync(SOURCE_ARCHIVE_META_PATH, 'utf8')) as Partial<SourceArchiveMeta>;
+      return {
+        fileName: SOURCE_ARCHIVE_FILENAME,
+        sizeBytes: stat.size,
+        fileCount: Number(parsed.fileCount || 0),
+        createdAt: String(parsed.createdAt || stat.mtime.toISOString()),
+        checksumSha256: String(parsed.checksumSha256 || ''),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function buildSourceZipArchive(): Promise<SourceArchiveMeta> {
+    fs.mkdirSync(SOURCE_ARCHIVE_DIR, { recursive: true });
+    const tmpZipPath = `${SOURCE_ARCHIVE_PATH}.tmp`;
+    const pyScript = [
+      'import os, sys, json, zipfile, hashlib',
+      'root = os.path.abspath(sys.argv[1])',
+      'out_zip = os.path.abspath(sys.argv[2])',
+      'skip_dirs = {"node_modules", "dist", ".git", ".aistudio", ".private_archives", "coverage", ".gradle", "build"}',
+      'skip_rel_prefixes = ("android/app/build", "android/build", "android/.gradle", "public/assets/aistudio")',
+      'skip_exts = {".zip", ".jks", ".keystore", ".log", ".pem", ".key"}',
+      'skip_names = {"local.properties", "keystore.properties", ".DS_Store", "google-services.json"}',
+      'count = 0',
+      'with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:',
+      '    for dirpath, dirnames, filenames in os.walk(root):',
+      '        rel_dir = os.path.relpath(dirpath, root).replace("\\\\", "/")',
+      '        if rel_dir == ".": rel_dir = ""',
+      '        dirnames[:] = [d for d in sorted(dirnames) if d not in skip_dirs and not any((f"{rel_dir}/{d}".lstrip("/")).startswith(p) for p in skip_rel_prefixes)]',
+      '        for fname in sorted(filenames):',
+      '            if fname in skip_names: continue',
+      '            if fname.startswith(".env") and fname != ".env.example": continue',
+      '            if os.path.splitext(fname)[1].lower() in skip_exts: continue',
+      '            full_path = os.path.join(dirpath, fname)',
+      '            if os.path.islink(full_path): continue',
+      '            arcname = f"zacast-student-connect/{rel_dir}/{fname}".replace("//", "/") if rel_dir else f"zacast-student-connect/{fname}"',
+      '            zf.write(full_path, arcname)',
+      '            count += 1',
+      'h = hashlib.sha256()',
+      'with open(out_zip, "rb") as f:',
+      '    for chunk in iter(lambda: f.read(65536), b""):',
+      '        h.update(chunk)',
+      'print(json.dumps({"fileCount": count, "checksumSha256": h.hexdigest(), "sizeBytes": os.path.getsize(out_zip)}))',
+    ].join('\n');
+
+    try {
+      const { stdout } = await execFileAsync('python3', ['-c', pyScript, __dirname, tmpZipPath], {
+        timeout: 60_000,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      const result = JSON.parse(stdout.trim()) as {
+        fileCount: number;
+        checksumSha256: string;
+        sizeBytes: number;
+      };
+      fs.renameSync(tmpZipPath, SOURCE_ARCHIVE_PATH);
+      const meta: SourceArchiveMeta = {
+        fileName: SOURCE_ARCHIVE_FILENAME,
+        sizeBytes: result.sizeBytes,
+        fileCount: result.fileCount,
+        createdAt: new Date().toISOString(),
+        checksumSha256: result.checksumSha256,
+      };
+      fs.writeFileSync(SOURCE_ARCHIVE_META_PATH, JSON.stringify(meta, null, 2), 'utf8');
+      return meta;
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpZipPath)) fs.unlinkSync(tmpZipPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
+    }
+  }
+
+  async function requireSuperAdminAuth(
+    req: express.Request,
+    res: express.Response
+  ): Promise<{ userId: string } | null> {
+    const authHeader = String(req.headers.authorization || '');
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) {
+      res.status(401).json({ ok: false, error: 'Authentication required. Please sign in as Super Admin.' });
+      return null;
+    }
+
+    try {
+      const userClient = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+        global: { headers: { Authorization: `Bearer ${token}` } },
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { data: userData, error: userErr } = await userClient.auth.getUser(token);
+      if (userErr || !userData?.user?.id) {
+        res.status(401).json({ ok: false, error: 'Invalid or expired session token.' });
+        return null;
+      }
+
+      const { data: roleRow, error: roleErr } = await userClient
+        .from('user_roles')
+        .select('role')
+        .eq('user_id', userData.user.id)
+        .eq('role', 'super_admin')
+        .maybeSingle();
+
+      if (roleErr || !roleRow) {
+        res.status(403).json({
+          ok: false,
+          error: 'Forbidden: Only verified Super Admins can access the source code ZIP archive.',
+        });
+        return null;
+      }
+
+      return { userId: userData.user.id };
+    } catch {
+      res.status(401).json({ ok: false, error: 'Unable to verify Super Admin authorization.' });
+      return null;
+    }
+  }
+
+  function applyArchiveCorsHeaders(res: express.Response) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Cache-Control', 'no-store');
+  }
+
+  app.options('/api/admin/source-archive*', (_req, res) => {
+    applyArchiveCorsHeaders(res);
+    res.status(204).end();
+  });
+
+  app.get('/api/admin/source-archive', async (req, res) => {
+    applyArchiveCorsHeaders(res);
+    const auth = await requireSuperAdminAuth(req, res);
+    if (!auth) return;
+    const meta = readSourceArchiveMeta();
+    res.json({ ok: true, exists: Boolean(meta), archive: meta });
+  });
+
+  app.post('/api/admin/source-archive/generate', async (req, res) => {
+    applyArchiveCorsHeaders(res);
+    const auth = await requireSuperAdminAuth(req, res);
+    if (!auth) return;
+    try {
+      const meta = await buildSourceZipArchive();
+      res.json({ ok: true, exists: true, archive: meta });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to build source code ZIP archive.',
+      });
+    }
+  });
+
+  app.get('/api/admin/source-archive/download', async (req, res) => {
+    applyArchiveCorsHeaders(res);
+    const auth = await requireSuperAdminAuth(req, res);
+    if (!auth) return;
+    const meta = readSourceArchiveMeta();
+    if (!meta || !fs.existsSync(SOURCE_ARCHIVE_PATH)) {
+      res.status(404).json({ ok: false, error: 'No source code ZIP archive is currently stored.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${SOURCE_ARCHIVE_FILENAME}"`);
+    res.setHeader('Content-Length', String(meta.sizeBytes));
+    const stream = fs.createReadStream(SOURCE_ARCHIVE_PATH);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).json({ ok: false, error: 'Failed to stream archive file.' });
+      }
+    });
+    stream.pipe(res);
+  });
+
+  app.delete('/api/admin/source-archive', async (req, res) => {
+    applyArchiveCorsHeaders(res);
+    const auth = await requireSuperAdminAuth(req, res);
+    if (!auth) return;
+    try {
+      if (fs.existsSync(SOURCE_ARCHIVE_PATH)) fs.unlinkSync(SOURCE_ARCHIVE_PATH);
+      if (fs.existsSync(SOURCE_ARCHIVE_META_PATH)) fs.unlinkSync(SOURCE_ARCHIVE_META_PATH);
+      res.json({ ok: true, deleted: true });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to delete source code ZIP archive.',
       });
     }
   });

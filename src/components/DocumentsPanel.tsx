@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Download,
   Edit3,
-  ExternalLink,
   Eye,
   EyeOff,
   FileSpreadsheet,
@@ -46,6 +45,7 @@ import type {
   DocumentRecord,
   Profile,
 } from '../types/database';
+import { DocumentPreviewModal } from './DocumentPreviewModal';
 
 interface DocumentsPanelProps {
   currentUser: Profile;
@@ -633,7 +633,17 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.2 }}
-                    className="rounded-2xl bg-white dark:bg-slate-900 border border-[#087A45]/30 p-4 flex items-start gap-3 hover:shadow-sm transition-shadow"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => void handlePreviewDocument(doc)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        void handlePreviewDocument(doc);
+                      }
+                    }}
+                    aria-label={`Open ${doc.title}`}
+                    className="rounded-2xl bg-white dark:bg-slate-900 border border-[#087A45]/30 p-4 flex items-start gap-3 hover:shadow-sm hover:border-[#087A45] transition-all cursor-pointer"
                   >
                     <div className={`w-11 h-12 rounded-xl ${badge.bg} flex items-center justify-center text-xs font-bold shrink-0`}>
                       {badge.label}
@@ -641,8 +651,9 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                     <div className="flex-1 min-w-0">
                       <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">{doc.title}</p>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        {formatFileSize(doc.file_size_bytes)} · {formatTimeShort(doc.created_at)}
-                        {!doc.is_published && ' · Unpublished'}
+                        {openingPreviewId === doc.id
+                          ? 'Opening document...'
+                          : `${formatFileSize(doc.file_size_bytes)} · ${formatTimeShort(doc.created_at)}${!doc.is_published ? ' · Unpublished' : ''}`}
                       </p>
                       {doc.description && (
                         <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 line-clamp-2">
@@ -650,17 +661,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                         </p>
                       )}
                     </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        disabled={openingPreviewId === doc.id}
-                        onClick={() => void handlePreviewDocument(doc)}
-                        aria-label={`View ${doc.title}`}
-                        title="View document"
-                        className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-[#007A33] dark:text-emerald-300 hover:bg-slate-200 cursor-pointer"
-                      >
-                        <Eye className="w-4 h-4" />
-                      </button>
+                    <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
                         disabled={downloadingId === doc.id}
@@ -708,7 +709,20 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
               {regularDocs.map((doc) => {
                 const badge = getFormatBadge(doc.original_file_name);
                 return (
-                  <div key={doc.id} className="p-4 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/50">
+                  <div
+                    key={doc.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => void handlePreviewDocument(doc)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        void handlePreviewDocument(doc);
+                      }
+                    }}
+                    aria-label={`Open ${doc.title}`}
+                    className="p-4 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 hover:bg-emerald-50/60 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+                  >
                     <div className="flex items-center gap-3 min-w-0 flex-1">
                       <div className={`w-11 h-12 rounded-xl ${badge.bg} flex items-center justify-center text-xs font-bold shrink-0`}>
                         {badge.label}
@@ -716,6 +730,11 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2">
                           <p className="text-sm font-bold text-[#0B2348] dark:text-white truncate">{doc.title}</p>
+                          {openingPreviewId === doc.id && (
+                            <span className="text-[11px] font-semibold text-[#087A45] dark:text-emerald-400 shrink-0">
+                              Opening...
+                            </span>
+                          )}
                           {!doc.is_published && (
                             <span className="text-[11px] font-semibold text-amber-600 shrink-0">Draft</span>
                           )}
@@ -733,18 +752,10 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                       </div>
                     </div>
 
-                    <div className="w-full sm:w-auto flex flex-wrap items-center justify-end gap-1.5 shrink-0 sm:ml-auto">
-                      <button
-                        type="button"
-                        disabled={openingPreviewId === doc.id}
-                        onClick={() => void handlePreviewDocument(doc)}
-                        aria-label={`View ${doc.title}`}
-                        className="min-w-[40px] min-h-[40px] px-3 rounded-xl bg-[#007A33] hover:bg-[#006128] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Eye className="w-4 h-4" />
-                        <span>{openingPreviewId === doc.id ? 'Loading...' : 'View'}</span>
-                      </button>
-
+                    <div
+                      className="w-full sm:w-auto flex flex-wrap items-center justify-end gap-1.5 shrink-0 sm:ml-auto"
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       <button
                         type="button"
                         disabled={downloadingId === doc.id}
@@ -754,7 +765,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
                       >
                         <Download className="w-4 h-4" />
                         <span className="hidden sm:inline">
-                          {downloadingId === doc.id ? 'Opening...' : 'Download'}
+                          {downloadingId === doc.id ? 'Saving...' : 'Download'}
                         </span>
                       </button>
 
@@ -951,110 +962,21 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({
       </AnimatePresence>
 
       {/* In-App Document Preview Viewer Modal */}
-      <AnimatePresence>
-        {previewDoc && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.16 }}
-            className="fixed inset-0 z-50 bg-black/85 flex flex-col backdrop-blur-xs"
-          >
-            <div className="h-14 px-3 sm:px-5 bg-[#007A33] text-white flex items-center justify-between gap-3 shrink-0">
-              <div className="min-w-0 flex-1">
-                <p className="text-sm font-bold truncate">{previewDoc.doc.title}</p>
-                <p className="text-[11px] text-emerald-100 truncate">
-                  {previewDoc.doc.original_file_name} · {formatFileSize(previewDoc.doc.file_size_bytes)}
-                </p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <a
-                  href={previewDoc.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="min-h-[34px] px-3 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-semibold inline-flex items-center gap-1"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" /> Open
-                </a>
-                <button
-                  type="button"
-                  onClick={() => void handleOpenOrDownload(previewDoc.doc)}
-                  className="min-h-[34px] px-3 rounded-lg bg-[#EAB308] text-[#052E16] text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" /> Download
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPreviewDoc(null)}
-                  aria-label="Close document preview"
-                  className="p-1.5 rounded-lg hover:bg-white/15 cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex-1 min-h-0 bg-slate-900 flex items-center justify-center overflow-hidden p-2 sm:p-4">
-              {(() => {
-                const ext = (previewDoc.doc.original_file_name.split('.').pop() || '').toLowerCase();
-                const isImg = ['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext);
-                const isPdf = ext === 'pdf';
-                const isOffice = ['doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx'].includes(ext);
-
-                if (isImg) {
-                  return (
-                    <img
-                      src={previewDoc.url}
-                      alt={previewDoc.doc.title}
-                      className="max-w-full max-h-full object-contain rounded-xl shadow-2xl"
-                    />
-                  );
-                }
-
-                if (isPdf) {
-                  return (
-                    <iframe
-                      src={previewDoc.url}
-                      title={previewDoc.doc.title}
-                      className="w-full h-full rounded-xl bg-white"
-                    />
-                  );
-                }
-
-                if (isOffice) {
-                  const officeViewerUrl = `https://view.officeapps.live.com/op/embed.aspx?src=${encodeURIComponent(
-                    previewDoc.url
-                  )}`;
-                  return (
-                    <iframe
-                      src={officeViewerUrl}
-                      title={previewDoc.doc.title}
-                      className="w-full h-full rounded-xl bg-white"
-                    />
-                  );
-                }
-
-                return (
-                  <div className="max-w-sm rounded-2xl bg-slate-800 p-6 text-center text-white space-y-3">
-                    <FileText className="w-10 h-10 text-emerald-400 mx-auto" />
-                    <p className="text-sm font-bold">{previewDoc.doc.original_file_name}</p>
-                    <p className="text-xs text-slate-300">
-                      This file type opens best by downloading to your device.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => void handleOpenOrDownload(previewDoc.doc)}
-                      className="min-h-[40px] px-4 rounded-xl bg-[#00843D] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Download className="w-4 h-4" /> Download File
-                    </button>
-                  </div>
-                );
-              })()}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      <DocumentPreviewModal
+        doc={
+          previewDoc
+            ? {
+                title: previewDoc.doc.title,
+                fileName: previewDoc.doc.original_file_name,
+                url: previewDoc.url,
+                mimeType: previewDoc.doc.mime_type,
+                fileSizeBytes: previewDoc.doc.file_size_bytes,
+              }
+            : null
+        }
+        onClose={() => setPreviewDoc(null)}
+        onDownload={previewDoc ? () => void handleOpenOrDownload(previewDoc.doc) : undefined}
+      />
     </div>
   );
 };

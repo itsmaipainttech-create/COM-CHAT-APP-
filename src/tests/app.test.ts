@@ -196,6 +196,14 @@ import { OFFLINE_INDICATOR_DELAY_MS, useOnlineStatus } from '../hooks/useOnlineS
 import { StudentToolsModal } from '../components/StudentToolsModal';
 import { StudentIdCardModal } from '../components/StudentIdCardModal';
 import { HelpFeedbackPanel } from '../components/HelpFeedbackPanel';
+import { DocumentsPanel } from '../components/DocumentsPanel';
+import { DocumentPreviewModal } from '../components/DocumentPreviewModal';
+import {
+  deleteSourceArchive,
+  downloadSourceArchive,
+  generateSourceArchive,
+  syncSourceArchiveToSupabase,
+} from '../lib/sourceArchive';
 import {
   exportSuperAdminFullBackup,
   isFeedbackReportReason,
@@ -3346,6 +3354,13 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
         app_releases: [],
       };
 
+      const fakeChannel = {
+        on: vi.fn().mockReturnThis(),
+        subscribe: vi.fn().mockReturnThis(),
+      };
+      const channelSpy = vi.spyOn(supabase, 'channel').mockReturnValue(fakeChannel as never);
+      const removeSpy = vi.spyOn(supabase, 'removeChannel').mockResolvedValue('ok' as never);
+
       const fromSpy = vi.spyOn(supabase, 'from').mockImplementation((table: string) => {
         const rows = tableData[table] || [];
         const builder: Record<string, unknown> = {
@@ -3390,6 +3405,170 @@ describe('ZACAST STUDENT CONNECT Core Functionality', () => {
       unmountSA();
 
       fromSpy.mockRestore();
+      channelSpy.mockRestore();
+      removeSpy.mockRestore();
+    });
+  });
+
+  describe('Auto-Open Documents & Super Admin Source Code ZIP', () => {
+    const memberUser: Profile = {
+      id: 'doc-u-1',
+      full_name: 'Amina Bello',
+      admission_number: '36601',
+      serial_number: 1,
+      phone_number: '08011112222',
+      department: 'Computer Science',
+      department_id: 'dept-cs',
+      programme_level: 'ND 2',
+      avatar_url: null,
+      about: '',
+      is_online: true,
+      last_seen_at: null,
+      account_status: 'active',
+      is_verified: true,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+
+    it('renders DocumentPreviewModal immediately for PDFs and images with close/download controls', () => {
+      const onClose = vi.fn();
+      const { unmount } = render(
+        React.createElement(DocumentPreviewModal, {
+          doc: {
+            title: 'COM 211 Handout',
+            fileName: 'com211-handout.pdf',
+            url: 'https://example.com/com211-handout.pdf',
+            mimeType: 'application/pdf',
+            fileSizeBytes: 204800,
+          },
+          onClose,
+        })
+      );
+
+      expect(screen.getByRole('dialog', { name: 'COM 211 Handout' })).toBeInTheDocument();
+      expect(screen.getByTitle('COM 211 Handout')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Close document preview' }));
+      expect(onClose).toHaveBeenCalledTimes(1);
+      unmount();
+    });
+
+    it('opens a document preview automatically when clicking anywhere on a document card in DocumentsPanel', async () => {
+      const sampleDoc = {
+        id: 'doc-auto-1',
+        title: 'CSC 201 Lecture Note',
+        description: 'Automatic open test',
+        category_id: null,
+        storage_path: 'dept/csc201.pdf',
+        original_file_name: 'csc201.pdf',
+        mime_type: 'application/pdf',
+        file_size_bytes: 102400,
+        uploaded_by: 'doc-u-1',
+        download_count: 3,
+        is_pinned: false,
+        is_published: true,
+        department_id: 'dept-cs',
+        programme_level: 'ND 2',
+        created_at: '2026-12-18T10:00:00Z',
+        updated_at: '2026-12-18T10:00:00Z',
+      };
+
+      const fromSpy = vi.spyOn(supabase, 'from').mockImplementation((table: string) => {
+        const rows = table === 'documents' ? [sampleDoc] : [];
+        return {
+          select: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          order: vi.fn().mockReturnThis(),
+          limit: vi.fn().mockReturnThis(),
+          maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+          then: (resolve: (val: unknown) => void) => resolve({ data: rows, error: null }),
+        } as never;
+      });
+      const storageSpy = vi.spyOn(supabase.storage, 'from').mockReturnValue({
+        createSignedUrl: vi.fn().mockResolvedValue({
+          data: { signedUrl: 'https://example.com/signed-csc201.pdf' },
+          error: null,
+        }),
+        createSignedUrls: vi.fn().mockResolvedValue({
+          data: [{ path: 'dept/csc201.pdf', signedUrl: 'https://example.com/signed-csc201.pdf' }],
+          error: null,
+        }),
+      } as never);
+
+      const { unmount } = render(
+        React.createElement(DocumentsPanel, {
+          currentUser: memberUser,
+          globalRole: 'user',
+          isOnline: true,
+        })
+      );
+
+      await vi.waitFor(() => {
+        expect(screen.getByText('CSC 201 Lecture Note')).toBeInTheDocument();
+      });
+
+      // Clicking the document title itself opens the preview directly — no separate View button needed
+      fireEvent.click(screen.getByText('CSC 201 Lecture Note'));
+      await vi.waitFor(() => {
+        expect(screen.getByRole('dialog', { name: 'CSC 201 Lecture Note' })).toBeInTheDocument();
+      });
+      expect(screen.getByTitle('CSC 201 Lecture Note')).toBeInTheDocument();
+
+      unmount();
+      fromSpy.mockRestore();
+      storageSpy.mockRestore();
+    });
+
+    it('strictly blocks non-super-admins from source code ZIP operations and renders card only for super_admin', async () => {
+      await expect(generateSourceArchive('user')).rejects.toThrow(/Only Super Admins/i);
+      await expect(generateSourceArchive('admin')).rejects.toThrow(/Only Super Admins/i);
+      await expect(downloadSourceArchive('admin')).rejects.toThrow(/Only Super Admins/i);
+      await expect(syncSourceArchiveToSupabase('admin')).rejects.toThrow(/Only Super Admins/i);
+      await expect(deleteSourceArchive('admin')).rejects.toThrow(/Only Super Admins/i);
+
+      const fakeChannel = {
+        on: vi.fn().mockReturnThis(),
+        subscribe: vi.fn().mockReturnThis(),
+      };
+      const channelSpy = vi.spyOn(supabase, 'channel').mockReturnValue(fakeChannel as never);
+      const removeSpy = vi.spyOn(supabase, 'removeChannel').mockResolvedValue('ok' as never);
+      const fromSpy = vi.spyOn(supabase, 'from').mockImplementation(() => ({
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        in: vi.fn().mockReturnThis(),
+        order: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockResolvedValue({ data: [], error: null }),
+        maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+        single: vi.fn().mockResolvedValue({ data: null, error: null }),
+        then: (resolve: (val: unknown) => void) => resolve({ data: [], error: null }),
+      }) as never);
+
+      const { unmount: unmountAdmin } = render(
+        React.createElement(AdminDashboard, {
+          currentUser: memberUser,
+          globalRole: 'admin',
+          onRefreshProfiles: vi.fn(),
+        })
+      );
+      expect(
+        screen.queryByText(/Full App Source Code ZIP/i)
+      ).not.toBeInTheDocument();
+      unmountAdmin();
+
+      const { unmount: unmountSA } = render(
+        React.createElement(AdminDashboard, {
+          currentUser: memberUser,
+          globalRole: 'super_admin',
+          onRefreshProfiles: vi.fn(),
+        })
+      );
+      expect(
+        screen.getByText(/Full App Source Code ZIP \(Super Admin Only\)/i)
+      ).toBeInTheDocument();
+      unmountSA();
+
+      fromSpy.mockRestore();
+      channelSpy.mockRestore();
+      removeSpy.mockRestore();
     });
   });
 });
